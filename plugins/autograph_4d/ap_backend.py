@@ -1,0 +1,3874 @@
+"""Backend of the Attributes panel: follows the timeline selection, turns the selected
+layers' Params into a flat row model for QML, and applies edits back to Autograph.
+
+Design notes:
+- State is polled on a timer rather than through Param callbacks: callbacks handed to Autograph
+  cannot be unregistered and must outlive every object they touch.
+- Wrappers are borrowed views. Rows are rebuilt from the selection whenever a handle goes stale
+  (empty unique name) or the structure changes; nothing is cached across a rebuild.
+- A multi-dimensional Param's modifier list is only read when the user asks for it: the first
+  read fixes the list's arity for the Param's current dimension mode.
+"""
+import os
+import time
+import traceback
+
+import Autograph
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QMetaObject, QModelIndex, QObject, Property, Qt,
+                            QTimer, QUrl, Q_ARG, Q_RETURN_ARG, Signal, Slot)
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlComponent
+
+import ap_hints as hints
+import ap_icons
+import ap_native
+from ap_catalog import Catalog, effect_icon, make_effect
+from ap_log import log
+from ap_presets import Presets
+from ap_projsel import ProjectSelection, resolve_item
+
+INV = Autograph.KeyFrame.InvalidTime
+DM = Autograph.Param.DimensionMode
+MODE_UNIFIED, MODE_SEPARATED, MODE_SINGLE = 0, 1, 2
+_MODES = {MODE_UNIFIED: DM.Unified, MODE_SEPARATED: DM.Separated, MODE_SINGLE: DM.Single}
+
+NUMERIC_CLASSES = {"DoubleParamBase", "DoubleParam2DBase", "DoubleParam3DBase", "DoubleParam4DBase",
+                   "Numeric2DParam", "Numeric3DParam"}
+VALUE_CLASSES = NUMERIC_CLASSES | {"BoolParamBase", "StringParamBase", "ChoiceParam", "FileParam"}
+TRANSFORM_CLASSES = {"Transform2DParam", "Transform3DParam"}
+SLOT_TYPES = {"Numeric", "Image", "Boolean", "String", "Transform2D", "Transform3D"}
+MAX_EFFECT_DEPTH = 12       # how deep modifiers on modifiers are followed (a guard against endless nesting)
+LAYER_IMAGE_ID = "Autograph.GetLayerImageGenerator"
+MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
+# Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
+# on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
+DRAGGED = {"time": 0.0, "layers": []}
+PARENT_MODS = {      # (child transform class, parent transform class) -> modifier class
+    ("Transform2DParam", "Transform2DParam"): "Autograph.ParentTransform2DModifier",
+    ("Transform2DParam", "Transform3DParam"): "Autograph.ParentTransform3DTo2DModifier",
+    ("Transform3DParam", "Transform2DParam"): "Autograph.ParentTransform2DTo3DModifier",
+    ("Transform3DParam", "Transform3DParam"): "Autograph.ParentTransform3DModifier",
+}
+MAX_PARAM_DEPTH = 9
+# Not part of a preset: where the layer sits in time (its strip), which belongs to the
+# composition it is in, not to the layer's look.
+# Params shown with Autograph's own editors (qml/components/NativeParam.qml) instead of rows
+# of ours: what they hold is edited by a widget, not by a few values.
+NATIVE_CLASSES = {"GradientParam", "FCurveParam", "Path2DParam", "Geom2DParam", "GeomGroup2DParam", "DashPatternParam",
+                  "TextAnimatorListParam", "TextSelectorListParam", "ShapeGroupParam", "ShapeInstancerParam"}
+PRESET_SKIP = {"animatedVisibility", "time_offset", "timeRemap"}
+POLL_MS = 120
+NL = chr(10)
+# The bridge to the Timeline's own right-click menu, for the commands of a parameter's row
+# that have no Python API (attributes-panel.md "Shared and exposed parameters").
+TL_MENU_QML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qml", "components", "OlNativeMenu.qml")
+TL_COMMANDS = {"unshare": "unshare", "expose": "exposeAsCompositionParam"}
+
+
+def _cls(obj):
+    return type(obj).__name__
+
+
+def _alive(obj):
+    try:
+        return obj is not None and obj.getUniqueName() != ""
+    except Exception:
+        return False
+
+
+def _dtype(param):
+    try:
+        return param.dataType.name
+    except Exception:
+        return ""
+
+
+def _eff_icon(kind, eff):
+    """Icon of an applied generator / modifier."""
+    try:
+        return effect_icon(kind, eff.getDisplayName(), eff.dataType.name)
+    except Exception:
+        return ""
+
+
+def source_icon(gen):
+    """Icon of what feeds an image slot: a generator's own icon, or the media icon when it is
+    a project item (a composition, footage), which the plug-in list has no icon for."""
+    if gen is None:
+        return ""
+    try:
+        if not (gen.getDisplayName() or gen.getUniqueName()):
+            return ""
+        icon = effect_icon("gen", gen.getDisplayName(), gen.dataType.name)
+        if icon:
+            return icon
+        if isinstance(gen, Autograph.Composition):
+            return MEDIA_ICONS + "Composition"
+        if gen.getProjectItem() is not None:
+            return MEDIA_ICONS + "Video"
+    except Exception:
+        pass
+    return ""
+
+
+def _children(param):
+    """Child Params in display order. Form tabs and groups keep theirs in a ParamList; other
+    list-like Params (path groups, animator lists) have fixed children plus list entries."""
+    try:
+        if _cls(param) in ("FormParam", "FormGroupParam"):
+            return list(param.getParamList())
+        kids = list(param.getParams())
+        if hasattr(param, "getParamList"):
+            names = {k.getUniqueName() for k in kids}
+            kids.extend(k for k in param.getParamList() if k.getUniqueName() not in names)
+        return kids
+    except Exception:
+        return []
+
+
+def _child(owner, name):
+    """The child Param of an Effect or a Param with this unique name, or None. Asks the owner
+    first; a Param that is only a group does not always answer, so its children are searched as
+    well."""
+    try:
+        found = owner.param(name)
+        if found is not None:
+            return found
+    except Exception:
+        pass
+    for c in _children(owner) if not isinstance(owner, Autograph.Effect) else []:
+        try:
+            if c.getUniqueName() == name:
+                return c
+        except Exception:
+            pass
+    return None
+
+
+def _resolve(effect, path):
+    """Walk a path recorded on the primary target on another target. None when it does not fit."""
+    cur = effect
+    try:
+        for step in path:
+            if cur is None:
+                return None
+            if isinstance(step, str):
+                cur = _child(cur, step)
+            elif step[0] == "gen":
+                cur = cur.getGeneratorEffect(step[1])
+            elif step[0] == "mod":
+                cur = cur.getModifiersList(step[1]).getModifierAtIndex(step[2])
+        return cur
+    except Exception:
+        return None
+
+
+def _owning_effect(param):
+    """The Effect a Param belongs to (a layer, a generator, a modifier), found by walking up its
+    parents."""
+    p = param
+    for _ in range(32):
+        if p is None:
+            return None
+        try:
+            eff = p.getParentEffect()
+            if eff is not None:
+                return eff
+            p = p.getParentParam()
+        except Exception:
+            return None
+    return None
+
+
+class Row:
+    __slots__ = ("id", "kind", "depth", "parent", "key", "static", "state", "params", "effects",
+                 "collapsed", "hidden", "match", "sig", "tabkey")
+
+    def __init__(self, rid, kind, depth, parent, key, static):
+        self.id = rid
+        self.kind = kind          # section | group | value | effect | info
+        self.depth = depth
+        self.parent = parent      # Row or None
+        self.key = key            # stable string for collapse state
+        self.static = static      # dict handed to QML once
+        self.state = {}           # dict refreshed by polling
+        self.params = []          # one Param per target (None where it does not resolve)
+        self.effects = []         # effect rows: one Effect per target
+        self.collapsed = False
+        self.hidden = False
+        self.match = True
+        self.sig = None           # (generator names, modifier count) seen at build time
+        self.tabkey = None        # (tab bar key, tab id) for a row that sits in a nested tab
+
+
+class RowModel(QAbstractListModel):
+    RowRole = Qt.UserRole + 1
+    StateRole = Qt.UserRole + 2
+    HiddenRole = Qt.UserRole + 3
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows = []
+
+    def roleNames(self):
+        return {self.RowRole: QByteArray(b"row"), self.StateRole: QByteArray(b"st"),
+                self.HiddenRole: QByteArray(b"rowHidden")}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index, role=Qt.DisplayRole):
+        """The three roles QML reads for a row: what never changes (row), what the poll
+        refreshes (st), and whether it is folded away."""
+        if not index.isValid() or not (0 <= index.row() < len(self.rows)):
+            return None
+        row = self.rows[index.row()]
+        if role == self.RowRole:
+            return row.static
+        if role == self.StateRole:
+            return row.state
+        if role == self.HiddenRole:
+            return row.hidden
+        return None
+
+    def reset(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def touch(self, i, role):
+        idx = self.index(i, 0)
+        self.dataChanged.emit(idx, idx, [role])
+
+
+class Backend(QObject):
+    targetChanged = Signal()
+    tabsChanged = Signal()
+    overviewChanged = Signal()
+    sectionsChanged = Signal()
+    filterChanged = Signal()
+    activeChanged = Signal()
+    catalogChanged = Signal(str)
+    message = Signal(str)
+    nativeChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._model = RowModel(self)
+        self._tree = RowModel(self)
+        self._tree_hidden = set()      # target keys switched off with the chips
+        self._tree_scan_ticks = 0
+        self._tree_driven_sig = {}
+        self._tree_other_sig = {}
+        self._can_customize = False
+        self._catalog = Catalog(self)
+        self._catalog.changed.connect(self.catalogChanged)
+        self._presets = Presets()
+        self._native_host = None    # the Inspector's QML items (ap_native.find_inspector)
+        self._native_docks = []
+        self._native_serial = 0
+        self._native_scans = 0      # look-ups left after the targets changed
+        self._native_at = 0.0
+        self._targets = []          # selected Effects, primary first
+        self._target_sig = None
+        self._primary_name = ""
+        self._tabs = []             # [{id, label}]
+        self._active_tabs = ["position"]
+        self._tab_items = {}        # tab id -> [top-level Params of the primary]
+        self._collapse = {}         # row key -> bool, user overrides
+        self._rows_by_id = {}
+        self._next_id = 1
+        self._filter_text = ""
+        self._filter_type = "all"
+        self._show_overview = True
+        self._show_properties = True
+        self._overview = []
+        self._title = ""
+        self._count = 0
+        self._active = True
+        self._macro = False
+        self._secs = 0.0
+        self._tl = None
+        self._rebuild_wanted = False
+        self._projsel = ProjectSelection()
+        self._source = "timeline"   # timeline | project | composition: where the targets come from
+        self._last_tl_sig = ()
+        self._last_pj_sig = ()
+        self._kind = ""
+        self._icon = ""
+        self._overview_ratio = 0.3
+        self._reselect_ticks = 0    # >0: an edit of ours may have cleared the timeline selection
+        self._focus = []            # breadcrumb below the primary target: [{effect, label, icon, kind}]
+        self._focus_owner = ""      # unique name of the target the focus belongs to
+        self._tag_sel = []          # modifiers selected in the Selection Overview (the last one is the focus)
+        self._tag_base = None       # the selection a rectangle started from, while one is drawn
+        self._saved_tabs = None     # the target's active tabs while a modifier is focused
+        self._ptargets = []         # what the Properties show: the focused effect, or the targets
+        self._tree_split = 170.0    # width of the tree's name column (unscaled pixels)
+        self._read_lists = set()    # multi-dimensional Params whose modifier lists are safe to read
+        self._remap = None          # layer shown in place of a selected generator / modifier
+        self._sel_targets = []      # the selection as it was read, before that replacement
+        self._clip = None           # "Copy" of the value menu: {vals, editor, param, dim}
+        self._tl_menu = None        # components/OlNativeMenu.qml, made on first use (_timeline_menu)
+        self._tl_menu_comp = None
+        self._tl_menu_failed = False
+        self._tl_item = None        # the Timeline's QML item the bridge works on
+        self._defaults = {}         # (effect kind, Param path) -> default values, or None
+        self._nested = {}           # nested tab bar key -> ids of its active tabs
+        self._timer = QTimer(self)
+        self._timer.setInterval(POLL_MS)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    # ------------------------------------------------------------------ properties for QML
+
+    def _get_model(self):
+        return self._model
+
+    model = Property(QObject, _get_model, constant=True)
+
+    targetName = Property(str, lambda self: self._title, notify=targetChanged)
+    targetCount = Property(int, lambda self: self._count, notify=targetChanged)
+    # how many selected modifiers the Properties edit at once (0 when a layer is shown)
+    focusCount = Property(int, lambda self: getattr(self, "_focus_count", 0), notify=targetChanged)
+    targetKind = Property(str, lambda self: self._kind, notify=targetChanged)
+    targetIcon = Property(str, lambda self: self._icon, notify=targetChanged)
+
+    def _set_overview_ratio(self, v):
+        v = max(0.05, min(0.9, float(v)))
+        if abs(v - self._overview_ratio) > 1e-4:
+            self._overview_ratio = v
+            self.sectionsChanged.emit()
+
+    # Share of the panel's height given to the Selection Overview (the divider's position).
+    overviewRatio = Property(float, lambda self: self._overview_ratio, _set_overview_ratio, notify=sectionsChanged)
+    tabs = Property("QVariantList", lambda self: [dict(t, active=t["id"] in self._active_tabs) for t in self._tabs],
+                    notify=tabsChanged)
+    overview = Property("QVariantList", lambda self: self._overview, notify=overviewChanged)
+    appVersion = Property(str, lambda self: Autograph.VERSION_STRING, constant=True)
+
+    def _set_show_overview(self, v):
+        if bool(v) != self._show_overview:
+            self._show_overview = bool(v)
+            self.sectionsChanged.emit()
+
+    def _set_show_properties(self, v):
+        if bool(v) != self._show_properties:
+            self._show_properties = bool(v)
+            self.sectionsChanged.emit()
+
+    def _set_tree_split(self, v):
+        v = max(60.0, min(2000.0, float(v)))
+        if abs(v - self._tree_split) > 0.01:
+            self._tree_split = v
+            self.sectionsChanged.emit()
+
+    # Width of the layer tree's name column (the vertical divider), in unscaled pixels.
+    treeSplit = Property(float, lambda self: self._tree_split, _set_tree_split, notify=sectionsChanged)
+
+    def _get_crumbs(self):
+        out = [{"label": self._title, "icon": ""}]
+        out.extend({"label": f["label"], "icon": f["icon"]} for f in self._focus)
+        return out
+
+    # The path shown above the tabs: the target, then the generator / modifier opened inside it.
+    crumbs = Property("QVariantList", _get_crumbs, notify=targetChanged)
+    focused = Property(bool, lambda self: bool(self._focus), notify=targetChanged)
+    # The Inspector's own items, for rows drawn with Autograph's editors (NativeParam.qml).
+    nativeHost = Property(QObject, lambda self: self._native_host if ap_native.alive(self._native_host) else None, notify=nativeChanged)
+    nativeDocks = Property("QVariantList", lambda self: [d for d in self._native_docks if ap_native.alive(d)], notify=nativeChanged)
+    nativeSerial = Property(int, lambda self: self._native_serial, notify=nativeChanged)
+    targetUnique = Property(str, lambda self: self._target_unique(), notify=targetChanged)
+
+    def _target_unique(self):
+        try:
+            return self._targets[0].getUniqueName() if self._targets else ""
+        except Exception:
+            return ""
+
+    def _native_scan(self):
+        """Look the Inspector's items up again (they are rebuilt when its selection changes)."""
+        host, docks = ap_native.find_inspector()
+        if (host is None) != (self._native_host is None):
+            self._rebuild_wanted = True     # rows are built differently with the Inspector there
+        self._native_host, self._native_docks = host, docks
+        self._native_serial += 1
+        self.nativeChanged.emit()
+
+    def _native_tick(self):
+        if self._native_scans > 0 and time.monotonic() >= self._native_at:
+            self._native_scans -= 1
+            self._native_at = time.monotonic() + 0.6
+            self._guard("native scan", self._native_scan)
+
+    def _native_steps(self, parent, p):
+        """Steps from the primary target to Param p in the Inspector's node tree (see
+        NativeParam.qml), or None when the way is not known. ``parent`` is p's parent row."""
+        try:
+            if not self._targets or not isinstance(self._targets[0], Autograph.LayerBase):
+                return None
+            steps = [p.getUniqueName()]
+            a = parent
+            while a is not None:
+                if a.kind == "effect" and a.effects:
+                    owner = self._rows_by_id.get(a.static.get("owner"))
+                    e = a.effects[0]
+                    if owner is None or not owner.params:
+                        return None
+                    steps[0:0] = [owner.params[0].getUniqueName(), "@%s|%s" % (e.getUniqueName(), e.getDisplayName())]
+                a = a.parent
+            prefix = []
+            for f in self._focus:
+                if not f.get("owner"):
+                    return None
+                e = f["effect"]
+                prefix += [f["owner"], "@%s|%s" % (e.getUniqueName(), e.getDisplayName())]
+            return prefix + steps
+        except Exception:
+            return None
+
+    # Whether the star button has something to save: a layer, a generator or a modifier.
+    canPreset = Property(bool, lambda self: bool(self._preset_key()), notify=targetChanged)
+
+    showOverview = Property(bool, lambda self: self._show_overview, _set_show_overview, notify=sectionsChanged)
+    showProperties = Property(bool, lambda self: self._show_properties, _set_show_properties, notify=sectionsChanged)
+
+    def _set_filter_text(self, v):
+        v = str(v or "")
+        if v != self._filter_text:
+            self._filter_text = v
+            self.filterChanged.emit()
+            self._apply_visibility(refresh_all=self._filter_type != "all")
+
+    def _set_filter_type(self, v):
+        v = str(v or "all")
+        if v != self._filter_type:
+            self._filter_type = v
+            self.filterChanged.emit()
+            self._apply_visibility(refresh_all=True)
+
+    filterText = Property(str, lambda self: self._filter_text, _set_filter_text, notify=filterChanged)
+    filterType = Property(str, lambda self: self._filter_type, _set_filter_type, notify=filterChanged)
+
+    def _set_active(self, v):
+        if bool(v) != self._active:
+            self._active = bool(v)
+            self.activeChanged.emit()
+            if self._active:
+                self._poll()
+
+    # QML sets this to the panel's visibility, so a hidden panel costs nothing.
+    active = Property(bool, lambda self: self._active, _set_active, notify=activeChanged)
+
+    # ------------------------------------------------------------------ workspace state
+
+    def save_state(self):
+        return {"showOverview": self._show_overview, "showProperties": self._show_properties,
+                "activeTabs": list(self._saved_tabs if self._saved_tabs is not None else self._active_tabs),
+                "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split}
+
+    def load_state(self, data):
+        """Take back what the workspace kept: which sections show, where the dividers sit, the
+        chosen tabs."""
+        data = data or {}
+        self._show_overview = bool(data.get("showOverview", True))
+        self._show_properties = bool(data.get("showProperties", True))
+        try:
+            self._overview_ratio = max(0.05, min(0.9, float(data.get("overviewRatio", 0.3))))
+        except (TypeError, ValueError):
+            self._overview_ratio = 0.3
+        try:
+            self._tree_split = max(60.0, min(2000.0, float(data.get("treeSplit", 170.0))))
+        except (TypeError, ValueError):
+            self._tree_split = 170.0
+        tabs = data.get("activeTabs")
+        if isinstance(tabs, list) and tabs:
+            self._active_tabs = [str(t) for t in tabs]
+        self.sectionsChanged.emit()
+        self._rebuild_wanted = True
+
+    # ------------------------------------------------------------------ lifetime
+
+    def release_handles(self):
+        """Drop every Autograph handle. Called when the project closes, so nothing here outlives it."""
+        self._end_macro()
+        self._tl = None
+        self._projsel.release()
+        self._last_tl_sig = ()
+        self._last_pj_sig = ()
+        self._source = "timeline"
+        self._targets = []
+        self._ptargets = []
+        self._remap = None
+        self._sel_targets = []
+        self._clip = None
+        self._native_host, self._native_docks = None, []
+        self._native_scans = 0
+        self._tl_item = None
+        if self._tl_menu is not None:
+            try:
+                self._tl_menu.setProperty("timelineItem", None)
+                self._tl_menu.setParentItem(None)
+            except Exception:
+                pass
+        self._clear_focus()
+        self._target_sig = None
+        self._tab_items = {}
+        self._tabs = []
+        self._rows_by_id = {}
+        self._overview = []
+        self._title = ""
+        self._count = 0
+        self._model.reset([])
+        self._tree.reset([])
+        self._tree_driven_sig = {}
+        self.tabsChanged.emit()
+        self.overviewChanged.emit()
+        self.targetChanged.emit()
+
+    def shutdown(self):
+        """Autograph is quitting: stop the timers before the handles go away."""
+        self._timer.stop()
+        self._catalog.stop()
+        self.release_handles()
+        self._tl_menu = None
+        self._tl_menu_comp = None
+
+    # ------------------------------------------------------------------ polling
+
+    def _guard(self, what, fn, *args):
+        try:
+            return fn(*args)
+        except Exception:
+            log("%s failed:\n%s" % (what, traceback.format_exc()))
+            return None
+
+    def _timeline(self, project):
+        """The Timeline panel to follow: the one used last, else any."""
+        try:
+            tl = project.getLastFocusedTimelinePanel()
+            if tl is not None:
+                return tl
+            for p in project.getPanels():
+                if isinstance(p, Autograph.TimelinePanel):
+                    return p
+        except Exception:
+            pass
+        return None
+
+    def _poll(self):
+        if not self._active:
+            return
+        self._guard("poll", self._poll_impl)
+
+    def _poll_impl(self):
+        """One tick of the timer, and the heart of the panel. It decides what the panel shows:
+        the layers selected in the Timeline, else the items selected in the Project panel
+        (whichever selection changed last wins), else the composition that is open. A generator
+        or modifier selected on its own is shown inside its layer. When the targets changed, or
+        something asked for a rebuild, every row is built anew; otherwise only the rows' values
+        are read again."""
+        project = Autograph.app.getActiveProject()
+        if project is not None and not project.isClosingProject() and project.loadingSerialization:
+            # Also true for a moment after a paste in the Timeline (seen after
+            # applyClipboardToSelection). Wait; do not drop everything as for a closing project.
+            return
+        if project is None or project.isClosingProject():
+            if self._target_sig != ():
+                self._set_targets([])
+            return
+        if ap_icons.load():
+            self._rebuild_wanted = True     # rows drawn before the list was read get their icons
+        self._native_tick()
+        tl = self._timeline(project)
+        self._tl = tl
+        targets = []
+        if tl is not None:
+            try:
+                self._secs = tl.timecodeToSeconds(tl.currentTime)
+            except Exception:
+                self._secs = 0.0
+            seen = set()
+            for row in tl.getSelectedRows():
+                eff, par = row.model
+                if eff is None and par is not None:
+                    eff = _owning_effect(par)
+                if eff is None or not _alive(eff):
+                    continue
+                key = (_cls(eff), eff.getUniqueName())
+                if key not in seen:
+                    seen.add(key)
+                    targets.append(eff)
+        # The Project panel is the second place a selection can come from (compositions,
+        # footage). Whichever selection changed last is the one shown, as in the Inspector.
+        proj_targets = self._project_targets(project)
+        tl_sig = tuple((_cls(t), t.getUniqueName()) for t in targets)
+        pj_sig = tuple((_cls(t), t.getUniqueName()) for t in proj_targets)
+        if pj_sig != self._last_pj_sig:
+            self._last_pj_sig = pj_sig
+            if pj_sig:
+                self._source = "project"
+        if tl_sig != self._last_tl_sig:
+            self._last_tl_sig = tl_sig
+            if tl_sig:
+                self._source = "timeline"
+        if self._source == "project" and proj_targets and self._reselect_ticks <= 0:
+            targets = proj_targets
+        elif targets or self._reselect_ticks > 0:
+            self._source = "timeline"
+        elif proj_targets:
+            self._source = "project"
+            targets = proj_targets
+        else:
+            # Nothing selected anywhere: show the composition the timeline has open.
+            self._source = "composition"
+            try:
+                comp = tl.activeComposition if tl is not None else None
+            except Exception:
+                comp = None
+            if comp is not None and _alive(comp):
+                targets = [comp]
+        if self._reselect_ticks > 0:
+            # Adding or removing a generator / modifier rebuilds timeline rows, which can drop the
+            # selection. Put it back so the panel keeps showing what the user is working on.
+            self._reselect_ticks -= 1
+            sel = self._sel_targets or self._targets
+            if not targets and tl is not None and sel and all(_alive(t) for t in sel):
+                try:
+                    tl.setSelectedRows([tl.getRow(t) for t in sel])
+                    targets = list(sel)
+                    self._rebuild_wanted = True
+                    log("restored the timeline selection after an edit")
+                except Exception:
+                    log("could not restore the selection:\n" + traceback.format_exc())
+            if targets:
+                self._reselect_ticks = 0
+        sig = (self._source,) + tuple((_cls(t), t.getUniqueName()) for t in targets)
+        # A generator or modifier selected on its own (a click on the source in the Inspector, a
+        # modifier row in the timeline) is shown inside its layer: the layer becomes the target
+        # and the effect the focus, so the breadcrumb leads back to the layer.
+        raw = targets
+        pending = None
+        if sig != self._target_sig:
+            self._remap = None
+            if (len(targets) == 1 and self._source == "timeline"
+                    and not isinstance(targets[0], (Autograph.LayerBase, Autograph.Composition))):
+                found = self._guard("find owner", self._find_owner, targets[0])
+                if found:
+                    self._remap, pending = found
+        if self._remap is not None:
+            if len(targets) == 1 and _alive(self._remap):
+                targets = [self._remap]
+            else:
+                self._remap = None
+        if sig != self._target_sig:
+            self._sel_targets = list(raw)
+            if pending:
+                self._clear_focus()
+                self._saved_tabs = list(self._active_tabs)
+                self._focus = pending
+                self._focus_owner = targets[0].getUniqueName()
+                self._primary_name = self._focus_owner
+                self._active_tabs = []
+            self._set_targets(targets, sig)
+        elif (self._rebuild_wanted or any(not _alive(t) for t in self._targets)
+              or any(not _alive(f["effect"]) for f in self._focus)):
+            self._set_targets(targets, sig)
+        else:
+            self._refresh_states()
+            self._refresh_overview()
+            if self._rebuild_wanted:
+                self._set_targets(targets, sig)
+
+    # ------------------------------------------------------------------ targets and rows
+
+    def _project_targets(self, project):
+        """The effects of the items selected in the Project panel (compositions, footage)."""
+        out = []
+        try:
+            for path in self._projsel.paths():
+                item = resolve_item(project, path)
+                eff = item.getMainEffectInstance() if item is not None else None
+                if eff is not None and _alive(eff):
+                    out.append(eff)
+        except Exception:
+            log("project selection failed:\n" + traceback.format_exc())
+        return out
+
+    def _describe_target(self):
+        """Kind label and icon for the name row."""
+        primary = self._targets[0] if self._targets else None
+        icons = "image://plugin-res/com.leftangle.AppLib/Icons/"
+        if primary is None:
+            return "", ""
+        if self._focus:
+            f = self._focus[-1]
+            return f["kind"], f["icon"] or icons + ("Params/Generators_Button" if f["kind"] == "Generator"
+                                                    else "Params/Modifiers_Button")
+        if isinstance(primary, Autograph.Composition):
+            return ("Composition" if self._source != "composition" else "Active composition"), icons + "Medias_Types/Composition"
+        if isinstance(primary, Autograph.Layer2D):
+            icon = icons + "Generators/Null"
+            try:
+                gen = primary.param("source").getGeneratorEffect(0)
+                if gen is not None:
+                    icon = _eff_icon("gen", gen) or icons + "Layer/Layer_2D"
+            except Exception:
+                pass
+            return "Layer", icon
+        if isinstance(primary, Autograph.CameraLayer):
+            return "Camera", icons + "Medias_Types/Camera"
+        if isinstance(primary, Autograph.LightLayer):
+            return "Light", icons + "Medias_Types/Light_3D"
+        if isinstance(primary, Autograph.LayerBase):
+            return "3D layer", icons + "Layer/Layer_3D"
+        name = primary.getDisplayName()
+        return "Effect", (_eff_icon("mod", primary) or _eff_icon("gen", primary))
+
+    def _structural_edit(self):
+        """Call after an edit that changes the Param tree."""
+        self._rebuild_wanted = True
+        self._reselect_ticks = 8 if self._source == "timeline" else 0
+
+    def _set_targets(self, targets, sig=()):
+        """Show these objects: remember them, work out what the Properties show (the targets, or
+        the generator / modifier opened in the breadcrumb), then build the tabs, the rows and
+        the layer tree from scratch."""
+        self._end_macro()
+        self._rebuild_wanted = False
+        # Keep the user's primary pick when it is still part of the selection.
+        if self._primary_name:
+            for i, t in enumerate(targets):
+                if t.getUniqueName() == self._primary_name:
+                    targets.insert(0, targets.pop(i))
+                    break
+        self._targets = targets
+        if self._focus and (not targets or targets[0].getUniqueName() != self._focus_owner
+                            or any(not _alive(f["effect"]) for f in self._focus)):
+            self._clear_focus()
+        if self._focus:
+            shown = self._focus[-1]["effect"]
+            self._tag_sel = self._guard("selected tags", self._present_tags) or []
+            key = self._preset_key(shown)
+            # Selected modifiers of the same kind are edited together with the one shown.
+            self._ptargets = [shown] + [e for e in self._tag_sel
+                                        if e is not shown and key and self._preset_key(e) == key]
+        else:
+            self._ptargets = targets
+        self._target_sig = tuple(sig)
+        self._count = len(targets)
+        self._focus_count = len(self._ptargets) if self._focus else 0
+        self._title = targets[0].getDisplayName() if targets else ""
+        self._kind, self._icon = self._guard("describe target", self._describe_target) or ("", "")
+        # the Inspector follows the selection a moment later: look its items up a few times
+        self._native_scans = 4
+        self._native_at = time.monotonic() + 0.25
+        self._build_tabs()
+        self._build_rows()
+        self._refresh_overview(force=True)
+        self.targetChanged.emit()
+        self.tagSelChanged.emit()
+
+    def _build_tabs(self):
+        """The tabs of the Properties. Autograph groups an object's Params into "forms". A 2D
+        layer has one long form, so its Params are sorted into tabs like the Inspector's by the
+        tables in ap_hints; any other object gets one tab per form, and an effect may get the
+        tabs ap_hints defines for it."""
+        self._tab_items = {}
+        tabs = []
+        primary = self._ptargets[0] if self._ptargets else None
+        self._can_customize = bool(primary is not None and self._guard("supportsCustomParams", primary.supportsCustomParams))
+        if primary is not None:
+            forms = self._guard("getForms", primary.getForms) or []
+            if isinstance(primary, Autograph.Layer2D):
+                top = []
+                for form in forms:
+                    top.extend(_children(form))
+                claimed = set()
+                for tab_id, label, names in hints.LAYER2D_TABS:
+                    if names is None:
+                        items = [p for p in top if p.getUniqueName() not in claimed]
+                    else:
+                        items = [p for p in top if p.getUniqueName() in names]
+                        claimed.update(names)
+                    tabs.append({"id": tab_id, "label": label, "custom": False})
+                    self._tab_items[tab_id] = items
+            else:
+                for tab_id, label, items, whole in self._effect_tabs(primary):
+                    tabs.append({"id": tab_id, "label": label,
+                                 "custom": whole and tab_id[5:] not in Backend.BUILTIN_FORMS})
+                    self._tab_items[tab_id] = items
+        ids = [t["id"] for t in tabs]
+        if tabs and not any(t in ids for t in self._active_tabs):
+            self._active_tabs = ["position" if "position" in ids else ids[0]]
+        self._tabs = tabs
+        self.tabsChanged.emit()
+
+    def _effect_tabs(self, eff):
+        """Tabs of an Effect that is not a 2D layer: [(tab id, label, [Params], whole form)].
+        One per form, except that ap_hints may split a generator's / modifier's main form."""
+        out = []
+        splittable = not isinstance(eff, (Autograph.LayerBase, Autograph.Composition))
+        for i, form in enumerate(self._guard("getForms", eff.getForms) or []):
+            fname = form.getUniqueName()
+            kids = _children(form)
+            spec = hints.effect_tabs([k.getUniqueName() for k in kids]) if (splittable and i == 0) else None
+            if spec:
+                for tid, tlabel, names in spec:
+                    out.append(("form:%s/%s" % (fname, tid), tlabel,
+                                [k for k in kids if k.getUniqueName() in names], False))
+                continue
+            label = form.getDisplayName() or "General"
+            if " " not in label:   # some built-in tabs only carry an internal name
+                label = hints.humanize(label)
+                if label.endswith(" Form"):
+                    label = label[:-5]
+            out.append(("form:" + fname, label, kids, True))
+        return out
+
+    def _new_row(self, rows, kind, depth, parent, key, static):
+        """Make a row, give it the next id and register it, so that the slots QML calls can find
+        it by that id."""
+        rid = self._next_id
+        self._next_id += 1
+        static = dict(static)
+        static.update({"id": rid, "kind": kind, "depth": depth})
+        row = Row(rid, kind, depth, parent, key, static)
+        rows.append(row)
+        self._rows_by_id[rid] = row
+        return row
+
+    def _build_rows(self):
+        """Build the rows of the Properties: for each active tab a heading and the Params of
+        that tab."""
+        self._rows_by_id = {}
+        rows = []
+        primary = self._ptargets[0] if self._ptargets else None
+        if primary is not None:
+            is_layer2d = isinstance(primary, Autograph.Layer2D)
+            enable3d = False
+            if is_layer2d:
+                p3 = _child(primary, "enable3D")
+                try:
+                    enable3d = bool(p3.getValues(INV)[0]) if p3 is not None else False
+                except Exception:
+                    enable3d = False
+            for tab in self._tabs:
+                if tab["id"] not in self._active_tabs:
+                    continue
+                custom = bool(tab.get("custom")) and self._can_customize
+                section = self._new_row(rows, "section", 0, None, "tab:" + tab["id"], {
+                    "label": tab["label"], "customTab": tab["id"] if custom else ""})
+                items = []
+                for p in self._tab_items.get(tab["id"], []):
+                    name = p.getUniqueName()
+                    if is_layer2d and ((name == "transform" and enable3d) or (name == "transform3D" and not enable3d)):
+                        continue
+                    items.append(p)
+
+                def added(first, rows=rows, custom=custom, tab=tab):
+                    if custom and len(rows) > first:
+                        rows[first].static["customTab"] = tab["id"]
+                self._add_params(rows, items, 0, section, (), tab["id"], "", 0, added)
+                if is_layer2d and tab["id"] == "position":
+                    self._add_parenting(rows, primary, section)
+        for row in rows:
+            row.collapsed = self._collapse.get(row.key, row.static.get("defaultCollapsed", False))
+            row.static["collapsed"] = row.collapsed
+        self._model.reset(rows)
+        self._apply_visibility(refresh_all=True, reset_done=True)
+        self._guard("build tree", self._build_tree)
+
+    def _add_parenting(self, rows, layer, section):
+        """The Parenting group of the Position tab (today only the 2D / 3D switch)."""
+        p3 = _child(layer, "enable3D")
+        if p3 is None:
+            return
+        group = self._new_row(rows, "group", 0, section, "position/parenting", {"label": "Parenting"})
+        row = self._new_row(rows, "value", 1, group, "position/parenting/dimension", {
+            "label": "Dimension", "editor": "seg", "nd": 1, "options": [
+                {"label": "2D", "value": False}, {"label": "3D", "value": True}],
+            "canKey": False, "canGen": False, "canMod": False, "canDim": False, "structural": True})
+        row.params = [_child(t, "enable3D") for t in self._targets]
+
+    def _slot_type(self, param, mode):
+        """EffectType name of the generators/modifiers that fit this Param in its current mode."""
+        dt = _dtype(param)
+        if dt not in SLOT_TYPES:
+            return ""
+        if dt == "Numeric":
+            nd = param.numDimensions
+            return "Numeric" if nd == 1 or mode != MODE_UNIFIED else "Numeric%dD" % nd
+        return dt
+
+    def _add_param(self, rows, p, depth, parent, path, key_prefix, parent_class, eff_depth):
+        """Add the row or rows for one Param. A Param that holds a value becomes a value row;
+        anything else becomes a group with its children below it, or a row drawn by Autograph's
+        own editor when the panel has none for it."""
+        name = p.getUniqueName()
+        if not name or name in hints.HIDDEN:
+            return
+        cls = _cls(p)
+        key = "%s/%s" % (key_prefix, "/".join(str(s) for s in path))
+        label = p.getDisplayName() or name
+        if cls in VALUE_CLASSES:
+            self._add_value(rows, p, cls, depth, parent, path, key, label, key_prefix, parent_class, eff_depth)
+            return
+        # Anything else is shown as a group when it has children or takes a generator /
+        # modifiers (image inputs, transforms, path groups, animator lists, materials...).
+        kids = _children(p) if depth < MAX_PARAM_DEPTH else []
+        slot = _dtype(p) in SLOT_TYPES
+        steps = self._native_steps(parent, p) if (cls in NATIVE_CLASSES or (not kids and not slot)) else None
+        if cls in NATIVE_CLASSES and steps and self._native_host is not None:
+            # drawn by Autograph's own editors; our rows for its children would only repeat them
+            row = self._new_row(rows, "info", depth, parent, key, {
+                "label": label, "text": "Shown when the Inspector shows this layer", "nativePath": steps})
+            row.params = [p]
+            return
+        if not kids and not slot:
+            row = self._new_row(rows, "info", depth, parent, key, {
+                "label": label, "text": "Edit in the Inspector", "nativePath": steps or []})
+            row.params = [p]
+            return
+        row = self._new_row(rows, "group", depth, parent, key, {
+            "label": label, "canGen": slot, "canMod": slot,
+            "slotType": _dtype(p) if slot else "", "nd": 1,
+            "defaultCollapsed": depth > 0})
+        row.params = [p] + [_resolve(t, path) for t in self._ptargets[1:]]
+        self._add_params(rows, kids, depth + 1, row, path, key_prefix, cls, eff_depth)
+        if slot:
+            self._add_slot_effects(rows, row, p, depth + 1, path, key_prefix, eff_depth, 1)
+
+    # ---- siblings, and the "Channels" row
+
+    def _channel_run(self, params, i):
+        """The Params from index ``i`` on that are channel checkboxes (Red, Green, Blue, Alpha
+        following each other), or [] when there are fewer than hints.CHANNEL_RUN_MIN."""
+        run, seen = [], set()
+        for p in params[i:]:
+            try:
+                label = (p.getDisplayName() or "").strip().lower()
+                if _cls(p) != "BoolParamBase" or label not in hints.CHANNEL_LABELS or label in seen or not p.getUniqueName():
+                    break
+            except Exception:
+                break
+            seen.add(label)
+            run.append(p)
+        return run if len(run) >= hints.CHANNEL_RUN_MIN else []
+
+    def _add_params(self, rows, params, depth, parent, path, key_prefix, parent_class, eff_depth, added=None):
+        """Sibling Params in order; ``path`` is the path of what holds them. A run of channel
+        checkboxes becomes one "Channels" row. ``added(first)`` is called after each Param with
+        the index of its first row."""
+        i = 0
+        while i < len(params):
+            first = len(rows)
+            run = self._guard("channel run", self._channel_run, params, i) or []
+            if run:
+                self._guard("add channels", self._add_channels, rows, run, depth, parent, path, key_prefix, parent_class, eff_depth)
+                i += len(run)
+            else:
+                c = params[i]
+                i += 1
+                try:
+                    name = c.getUniqueName()
+                except Exception:
+                    continue
+                self._guard("add " + name, self._add_param, rows, c, depth, parent, path + (name,), key_prefix, parent_class, eff_depth)
+            if added is not None:
+                added(first)
+
+    def _add_channels(self, rows, run, depth, parent, path, key_prefix, parent_class, eff_depth):
+        """One row with a button per channel (as in the design), to save height. The
+        checkboxes themselves hang below it, folded away by default: unfolded they are the
+        usual rows with keyframe, generator and modifier buttons. Their keys and paths are
+        what they would be without the Channels row."""
+        key = "%s/%s" % (key_prefix, "/".join(str(s) for s in path + ("@channels:" + run[0].getUniqueName(),)))
+        row = self._new_row(rows, "value", depth, parent, key, {
+            "label": "Channels", "editor": "channels", "nd": 1, "canKey": False, "canGen": False, "canMod": False,
+            "canDim": False, "defaultCollapsed": True, "hasKids": True})
+        first = len(rows)
+        for c in run:
+            self._add_param(rows, c, depth + 1, row, path + (c.getUniqueName(),), key_prefix, parent_class, eff_depth)
+        kids = [r for r in rows[first:] if r.parent is row and r.kind == "value"]
+        row.params = kids       # the checkbox Rows, not Params: _channels_state reads them
+        row.static["chans"] = [{"id": r.id, "label": r.static["label"]} for r in kids]
+        row.static["filterLabel"] = "Channels " + " ".join(r.static["label"] for r in kids)
+
+    def _channels_state(self, row):
+        """The state of a Channels row, put together from its Red / Green / Blue / Alpha
+        checkbox rows."""
+        chans = []
+        for kid in row.params:
+            st = self._value_state(kid)
+            if st is None:
+                return None
+            chans.append({"on": bool(st["vals"][0]), "stored": bool(st["stored"][0]), "mixed": bool(st["mixed"]),
+                          "key": st["key"],
+                          "driven": bool(st["driven"] or st.get("gen") or (st.get("nmods") or 0) > 0)})
+        return {"chans": chans, "vals": [c["on"] for c in chans], "stored": [c["stored"] for c in chans],
+                "key": max([c["key"] for c in chans] or [0]), "driven": any(c["driven"] for c in chans),
+                "mixed": any(c["mixed"] for c in chans), "mode": MODE_SINGLE, "gen": "", "nmods": 0}
+
+    @Slot(int, int, bool)
+    def setChannel(self, rid, index, on):
+        """A button of a Channels row: set that channel's checkbox."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.static.get("editor") != "channels" or not (0 <= index < len(row.params)):
+            return
+        self.setValue(row.params[index].id, 0, bool(on))
+        self._refresh_one(row)
+
+    def _add_value(self, rows, p, cls, depth, parent, path, key, label, key_prefix, parent_class, eff_depth):
+        """A value row: which editor it gets (number, checkbox, dropdown, text), how its numbers
+        are shown, whether it can be keyframed and take a generator or modifiers, and below it
+        the rows of what is applied to it."""
+        name = p.getUniqueName()
+        nd = p.numDimensions
+        separated = False
+        if nd > 1 and cls in NUMERIC_CLASSES:
+            try:
+                separated = p.getDimensionMode() == DM.Separated
+            except Exception:
+                separated = False
+        static = {"label": label, "nd": nd, "canKey": True, "canDim": nd > 1 and cls in NUMERIC_CLASSES,
+                  "separated": separated}
+        slot = cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase")
+        # Separated: every dimension gets its own row below, with its own keyframe, generator
+        # and modifier buttons.
+        static["canGen"] = slot and not separated
+        static["canMod"] = slot and not separated
+        if cls in NUMERIC_CLASSES:
+            static["editor"] = "num"
+            static.update(hints.numeric_hint(name, parent_class, nd))
+            static["dimLabels"] = hints.dim_labels(name, label, nd, parent_class)
+            static["isColor"] = hints.is_color(name, label, nd)
+        elif cls == "BoolParamBase":
+            static["editor"] = "bool"
+        elif cls == "ChoiceParam":
+            static["editor"] = "choice"
+            static["choices"] = self._choices(p)
+        else:
+            static["editor"] = "string"
+        row = self._new_row(rows, "value", depth, parent, key, static)
+        row.params = [p] + [_resolve(t, path) for t in self._ptargets[1:]]
+        first = len(rows)
+        if separated:
+            labels = static.get("dimLabels") or []
+            for d in range(nd):
+                dl = labels[d] if d < len(labels) and labels[d] else ("XYZW"[d] if d < 4 else str(d + 1))
+                sub = self._new_row(rows, "value", depth + 1, row, "%s/d%d" % (key, d), dict(
+                    static, label=dl, nd=1, canDim=False, canGen=True, canMod=True, separated=False,
+                    subDim=d, dimLabels=[""], isColor=False, filterLabel="%s %s" % (label, dl),
+                    fullLabel="%s %s" % (label, dl)))
+                sub.params = row.params
+                n = len(rows)
+                self._add_slot_effects(rows, sub, p, depth + 2, path, key_prefix, eff_depth, nd, d)
+                sub.static["hasKids"] = len(rows) > n
+        elif slot:
+            self._add_slot_effects(rows, row, p, depth + 1, path, key_prefix, eff_depth, nd)
+        row.static["hasKids"] = len(rows) > first
+
+    def _choices(self, param):
+        """The entries of a dropdown Param: [{id, label, sep}], headings and separators marked
+        with sep."""
+        out = []
+        if not _alive(param):
+            return out
+        # Keep the owner referenced while the menu is read: a stale menu read crashes Autograph.
+        menu = param.getMenu()
+        self._collect_entries(menu, out, 0)
+        return out
+
+    def _collect_entries(self, menu, out, depth):
+        """Flatten one level of a dropdown's menu into `out`; a sub-menu becomes a heading
+        followed by its entries."""
+        if depth > 3:
+            return
+        for entry in menu.getEntries():
+            eid = entry.entryID
+            label = getattr(entry, "label", None)
+            if hasattr(entry, "getEntries"):
+                out.append({"id": eid, "label": label or hints.humanize(eid), "sep": True})
+                self._collect_entries(entry, out, depth + 1)
+                continue
+            sep = _cls(entry) == "ChoiceParamSeparator" or (label is None and hints.looks_like_separator(eid))
+            text = label or hints.humanize(eid[3:] if sep else eid)
+            out.append({"id": eid, "label": text, "sep": bool(sep)})
+
+    def _slot_signature(self, p, nd, only=None):
+        """What sits on the Param's generator/modifier slots, as far as it can be read safely.
+        ``only`` limits it to one dimension (the sub-rows of a separated Param)."""
+        gens = []
+        try:
+            mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
+            dims = range(nd) if (nd > 1 and mode == MODE_SEPARATED) else (0,)
+            if only is not None:
+                dims = (only,)
+            for d in dims:
+                gens.append((d, self._gen_name(p, d)))
+        except Exception:
+            gens = []
+        nmods = -1
+        try:
+            mdims = self._mod_dims(p, nd)
+            if only is not None and mdims is not None:
+                mdims = (only,) if only in mdims else None
+            if mdims is not None:
+                nmods = 0
+                for d in mdims:
+                    lst = p.getModifiersList(d)
+                    nmods += lst.getNumModifiers() if lst is not None else 0
+        except Exception:
+            nmods = -1
+        return tuple(gens), nmods
+
+    def _gen_name(self, p, d):
+        """Name of what feeds dimension ``d``: a generator, or a link to another Param (which
+        shows up as a nameless generator)."""
+        try:
+            drv = p.getDriverParam(d)[0]
+            if drv is not None:
+                eff = _owning_effect(drv)
+                return "Link: %s > %s" % (eff.getDisplayName() if eff is not None else "?",
+                                          drv.getDisplayName() or drv.getUniqueName())
+        except Exception:
+            pass
+        g = p.getGeneratorEffect(d)
+        if g is None:
+            return ""
+        return g.getDisplayName() or "Link"
+
+    def _param_key(self, p):
+        """Identity of a layer's or composition's Param across rebuilds; None for anything else."""
+        parts = []
+        cur = p
+        try:
+            for _ in range(32):
+                parts.append(cur.getUniqueName())
+                eff = cur.getParentEffect()
+                if eff is not None:
+                    if not isinstance(eff, (Autograph.LayerBase, Autograph.Composition)):
+                        return None
+                    parts.append("%s:%s" % (_cls(eff), eff.getUniqueName()))
+                    return "/".join(reversed(parts))
+                cur = cur.getParentParam()
+                if cur is None:
+                    return None
+        except Exception:
+            return None
+        return None
+
+    def _mark_read(self, p):
+        """Remember that the panel has read this multi-dimensional Param's modifier lists. The
+        first read fixes how many lists the Param has for its current dimension mode, so the
+        panel only reads them when the user asks (a popup, an edit), and only shows the tags of
+        Params noted here."""
+        try:
+            if p.numDimensions > 1:
+                key = self._param_key(p)
+                if key:
+                    self._read_lists.add(key)
+        except Exception:
+            pass
+
+    def _mod_dims(self, p, nd):
+        """Dimensions whose modifier list may be read now; None when reading would pin the list
+        of a multi-dimensional Param the panel has not touched yet."""
+        if nd == 1:
+            return (0,)
+        if self._param_key(p) in self._read_lists:
+            return tuple(range(nd)) if p.getDimensionMode() == DM.Separated else (0,)
+        return None
+
+    def _add_slot_effects(self, rows, owner, p, depth, path, key_prefix, eff_depth, nd, only=None):
+        """Below a value's row: a row for its generator and one for each of its modifiers, each
+        with its own Params below it."""
+        owner.sig = self._slot_signature(p, nd, only)
+        if eff_depth >= MAX_EFFECT_DEPTH:
+            return
+        gens, nmods = owner.sig
+        for d, gname in gens:
+            if not gname:
+                continue
+            g = p.getGeneratorEffect(d)
+            if _alive(g):       # a link to another Param has no settings of its own
+                self._add_effect(rows, owner, g, "gen", d, 0, depth, path + (("gen", d),), key_prefix, eff_depth)
+        if nmods > 0:
+            for d in self._mod_dims(p, nd) or ():
+                if only is not None and d != only:
+                    continue
+                lst = p.getModifiersList(d)
+                for i, m in enumerate(lst.getModifiers() if lst is not None else []):
+                    self._add_effect(rows, owner, m, "mod", d, i, depth, path + (("mod", d, i),), key_prefix, eff_depth)
+
+    def _add_effect(self, rows, owner, eff, kind, dim, index, depth, path, key_prefix, eff_depth):
+        """A row for one generator or modifier, with the rows of its Params below it. With
+        several targets, the same effect is looked up on each of them by its path, so that an
+        edit reaches them all."""
+        if eff is None:
+            return
+        name = eff.getDisplayName() or eff.getUniqueName()
+        key = "%s/%s" % (key_prefix, "/".join(str(s) for s in path))
+        row = self._new_row(rows, "effect", depth, owner, key, {
+            "label": name, "effKind": kind, "dim": dim, "index": index, "owner": owner.id,
+            "icon": _eff_icon(kind, eff), "defaultCollapsed": kind == "mod" or eff_depth > 0})
+        row.effects = [eff]
+        for t in self._ptargets[1:]:
+            other = _resolve(t, path)
+            if other is not None and _alive(other) and other.getDisplayName() == name:
+                row.effects.append(other)
+        tabs = self._effect_tabs(eff)
+        nested = len(tabs) > 1
+        if nested:
+            # Tabs inside the list, as Cinema 4D shows an object that is opened in place.
+            ids = [t[0] for t in tabs]
+            if not any(a in ids for a in self._nested.get(key, ())):
+                self._nested[key] = [ids[0]]
+            self._new_row(rows, "tabs", depth + 1, row, key + "/tabs", {
+                "label": "", "group": key, "tabs": [{"id": t[0], "label": t[1]} for t in tabs]})
+        for tab_id, _label, items, _whole in tabs:
+            def added(first, tab_id=tab_id):
+                if nested:
+                    for r in rows[first:]:
+                        if r.parent is row:
+                            r.tabkey = (key, tab_id)
+            self._add_params(rows, [c for c in items if c.getUniqueName() != "enabled"], depth + 1, row, path,
+                             key_prefix, "", eff_depth + 1, added)
+
+    # ------------------------------------------------------------------ visibility
+
+    def _apply_visibility(self, refresh_all=False, reset_done=False):
+        """Decide which rows are shown: a row is hidden when something above it is folded, or
+        when a filter is on and neither it nor anything below it matches. Only rows whose
+        visibility changed are reported to QML."""
+        rows = self._model.rows
+        if refresh_all:
+            for i, row in enumerate(rows):
+                if self._refresh_row(row):
+                    self._model.touch(i, RowModel.StateRole)
+        text = self._filter_text.strip().lower()
+        ftype = self._filter_type
+        filtering = bool(text) or ftype != "all"
+        # A value/info row matches the filter itself; containers match through their children.
+        for row in rows:
+            if row.kind in ("value", "info"):
+                ok = (not text) or text in row.static.get("filterLabel", row.static["label"]).lower()
+                if ok and ftype == "animated":
+                    ok = row.state.get("key", 0) > 0
+                elif ok and ftype == "driven":
+                    ok = bool(row.state.get("driven"))
+                row.match = ok
+            else:
+                row.match = False
+        if filtering:
+            for row in rows:
+                if row.kind in ("value", "info") and row.match:
+                    a = row.parent
+                    while a is not None and not a.match:
+                        a.match = True
+                        a = a.parent
+        changed = []
+        for i, row in enumerate(rows):
+            if filtering:
+                hidden = not row.match
+            else:
+                hidden = self._tab_hidden(row)
+                a = row.parent
+                while a is not None and not hidden:
+                    if a.collapsed or self._tab_hidden(a):
+                        hidden = True
+                    a = a.parent
+            if hidden != row.hidden:
+                row.hidden = hidden
+                changed.append(i)
+        if not reset_done or changed:
+            for i in changed:
+                self._model.touch(i, RowModel.HiddenRole)
+
+    def _tab_hidden(self, row):
+        return row.tabkey is not None and row.tabkey[1] not in self._nested.get(row.tabkey[0], ())
+
+    @Slot(int, str, bool)
+    def clickNestedTab(self, rid, tab_id, additive):
+        """A tab of a tab bar inside the list. Ctrl / Shift + click shows several, as on top."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "tabs":
+            return
+        group = row.static["group"]
+        ids = [t["id"] for t in row.static["tabs"]]
+        if tab_id not in ids:
+            return
+        active = [a for a in self._nested.get(group, []) if a in ids]
+        if additive:
+            if tab_id in active:
+                if len(active) > 1:
+                    active.remove(tab_id)
+            else:
+                active.append(tab_id)
+        else:
+            active = [tab_id]
+        self._nested[group] = active
+        self._apply_visibility(refresh_all=True)
+
+    # ------------------------------------------------------------------ live state
+
+    def _ptime(self, param):
+        """The current time in a Param's own time (a layer's offset and speed shift it)."""
+        try:
+            if self._tl is not None:
+                return self._tl.mapTimelineToParamTime(param, self._secs)
+        except Exception:
+            pass
+        return self._secs
+
+    def _value_state(self, row):
+        """What a value row shows right now: the value at the current time (after generators and
+        modifiers), the stored value an edit changes, the keyframe state, the dimension mode,
+        and what is applied to it. With several targets, whether they differ."""
+        p = row.params[0]
+        if not _alive(p):
+            return None
+        sd = row.static.get("subDim")
+        if sd is not None:
+            return self._sub_state(row, p, sd)
+        t = self._ptime(p)
+        vals = list(p.getValues(t))
+        nd = len(vals)
+        stored, keys, onkey = [], 0, 0
+        for d in range(nd):
+            curve = p.getCurve(d)
+            stored.append(curve.getValueAtTime(t))
+            if curve.getKeyFrameCount() > 0:
+                keys += 1
+                if curve.hasKeyFrameAtTime(t):
+                    onkey += 1
+        numeric = row.static.get("editor") == "num"
+        mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
+        if nd > 1 and "separated" in row.static and (mode == MODE_SEPARATED) != bool(row.static["separated"]):
+            self._rebuild_wanted = True     # the rows below follow the dimension mode
+        if numeric and mode == MODE_SINGLE:
+            # One value drives every dimension; only the first curve holds it.
+            driven = abs(float(vals[0]) - float(stored[0])) > 1e-9
+            stored = [stored[0]] * nd
+        elif numeric:
+            driven = any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(vals, stored))
+        else:
+            driven = vals != stored
+        mixed = False
+        for other in row.params[1:]:
+            if other is None or not _alive(other):
+                continue
+            try:
+                ov = list(other.getValues(self._ptime(other)))
+            except Exception:
+                continue
+            if numeric:
+                if any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(vals, ov)):
+                    mixed = True
+            elif ov != vals:
+                mixed = True
+        state = {"vals": vals, "stored": stored, "key": 2 if (keys and onkey == keys) else (1 if keys else 0),
+                 "driven": driven, "mixed": mixed, "mode": mode}
+        self._slot_state(row, p, nd, state)
+        return state
+
+    def _sub_state(self, row, p, sd):
+        """State of one dimension of a separated Param."""
+        nd = p.numDimensions
+        if sd >= nd or p.getDimensionMode() != DM.Separated:
+            self._rebuild_wanted = True
+            return row.state
+        t = self._ptime(p)
+        val = p.getValues(t)[sd]
+        curve = p.getCurve(sd)
+        stored = curve.getValueAtTime(t)
+        key = 0
+        if curve.getKeyFrameCount() > 0:
+            key = 2 if curve.hasKeyFrameAtTime(t) else 1
+        mixed = False
+        for other in row.params[1:]:
+            if other is None or not _alive(other):
+                continue
+            try:
+                if abs(float(other.getValues(self._ptime(other))[sd]) - float(val)) > 1e-9:
+                    mixed = True
+            except Exception:
+                continue
+        state = {"vals": [val], "stored": [stored], "key": key,
+                 "driven": abs(float(val) - float(stored)) > 1e-9, "mixed": mixed, "mode": MODE_SINGLE}
+        self._slot_state(row, p, nd, state)
+        return state
+
+    def _slot_state(self, row, p, nd, state):
+        """Add to a row's state what sits on its generator and modifier slots (names, icon,
+        count)."""
+        if row.sig is None:
+            state["gen"] = ""
+            state["nmods"] = 0
+            return
+        sig = self._slot_signature(p, nd, row.static.get("subDim"))
+        gens, nmods = sig
+        names = [n for _, n in gens if n]
+        state["gen"] = ", ".join(names)
+        state["genIcon"] = (effect_icon("gen", names[0], _dtype(p))
+                            or source_icon(self._guard("source", p.getGeneratorEffect, 0))) if names else ""
+        state["nmods"] = nmods
+        if sig != row.sig:
+            self._rebuild_wanted = True
+
+    def _row_state(self, row):
+        """The state of a row of any kind. None means the row's object is gone and the rows must
+        be rebuilt."""
+        if row.kind == "value":
+            if row.static.get("editor") == "channels":
+                return self._channels_state(row)
+            return self._value_state(row)
+        if row.kind == "group":
+            if not row.params:
+                return {}
+            p = row.params[0]
+            if not _alive(p):
+                return None
+            state = {}
+            self._slot_state(row, p, 1, state)
+            return state
+        if row.kind == "effect":
+            eff = row.effects[0]
+            if not _alive(eff):
+                return None
+            return {"enabled": bool(eff.enabled)}
+        if row.kind == "tabs":
+            return {"active": list(self._nested.get(row.static["group"], []))}
+        return {}
+
+    def _refresh_row(self, row):
+        """Read a row's state again. True when it changed (QML is then told); a vanished object
+        asks for a rebuild."""
+        try:
+            state = self._row_state(row)
+        except Exception:
+            log("state of %r failed:\n%s" % (row.static.get("label"), traceback.format_exc()))
+            state = row.state
+        if state is None:
+            self._rebuild_wanted = True
+            return False
+        if state != row.state:
+            row.state = state
+            return True
+        return False
+
+    def _refresh_states(self):
+        """Read the state of every visible row again: the regular work of a tick."""
+        check_filter = self._filter_type != "all"
+        for i, row in enumerate(self._model.rows):
+            if row.hidden and not check_filter:
+                continue
+            if self._refresh_row(row):
+                self._model.touch(i, RowModel.StateRole)
+        if check_filter:
+            self._apply_visibility()
+        self._guard("tree states", self._refresh_tree_states)
+
+    def _refresh_overview(self, force=False):
+        """The chips at the top of the Selection Overview: one per selected object, with its
+        colour, name and number."""
+        out = []
+        comp = None
+        try:
+            comp = self._tl.activeComposition if self._tl is not None else None
+            total = comp.getNumLayers() if comp is not None else 0
+        except Exception:
+            total = 0
+        for i, t in enumerate(self._targets):
+            if not _alive(t):
+                continue
+            item = {"index": i, "name": t.getDisplayName(), "primary": i == 0, "number": "",
+                    "color": "#808080", "isLayer": isinstance(t, Autograph.LayerBase),
+                    "shown": self._target_key(t) not in self._tree_hidden, "order": self._overview_order(t)}
+            if item["isLayer"]:
+                try:
+                    item["number"] = "%03d" % (total - t.getIndexInComposition()) if total else ""
+                    c = t.param("uiColor").getValues(INV)
+                    item["color"] = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v * 255)))) for v in c[:3])
+                    for flag in ("visible", "solo", "locked"):
+                        fp = t.param(flag)
+                        item[flag] = bool(fp.getValues(INV)[0]) if fp is not None else False
+                except Exception:
+                    pass
+            out.append(item)
+        out.sort(key=lambda item: item["order"])
+        if force or out != self._overview:
+            self._overview = out
+            title = next((o["name"] for o in out if o["primary"]), "")
+            if title != self._title:
+                self._title = title
+                self.targetChanged.emit()
+            self.overviewChanged.emit()
+
+    # ------------------------------------------------------------------ undo grouping
+
+    def _project(self):
+        return Autograph.app.getActiveProject()
+
+    def _begin_macro(self, text):
+        """Open an undo step that the next edits go into. Returns True when this call opened it
+        (the caller then closes it); False when one is already open, so that steps do not nest."""
+        if not self._macro:
+            try:
+                self._project().beginUndoMacro(text)
+                self._macro = True
+            except Exception:
+                self._macro = False
+            return self._macro
+        return False
+
+    def _end_macro(self):
+        """Close the undo step opened by _begin_macro."""
+        if self._macro:
+            self._macro = False
+            try:
+                self._project().endUndoMacro()
+            except Exception:
+                pass
+
+    @Slot(int)
+    def beginEdit(self, rid):
+        """A drag on a control starts: everything written until endEdit is one undo step."""
+        row = self._rows_by_id.get(rid)
+        self._begin_macro("Edit %s" % (row.static["label"] if row else "value"))
+
+    @Slot()
+    def endEdit(self):
+        """The drag is over: close its undo step."""
+        self._end_macro()
+
+    # ------------------------------------------------------------------ slots: tabs, groups, overview
+
+    @Slot(str, bool)
+    def clickTab(self, tab_id, additive):
+        """A click on a tab: show it alone, or with Ctrl add it to or take it from the tabs
+        shown."""
+        ids = [t["id"] for t in self._tabs]
+        if tab_id not in ids:
+            return
+        if additive:
+            if tab_id in self._active_tabs:
+                if len([t for t in self._active_tabs if t in ids]) > 1:
+                    self._active_tabs.remove(tab_id)
+            else:
+                self._active_tabs.append(tab_id)
+        else:
+            self._active_tabs = [tab_id]
+        self.tabsChanged.emit()
+        self._guard("build rows", self._build_rows)
+
+    @Slot(int)
+    def toggleCollapsed(self, rid):
+        """Fold or unfold a group, an effect or a value's rows. The choice is remembered by the
+        row's key, across rebuilds."""
+        row = self._rows_by_id.get(rid)
+        if row is None:
+            return
+        row.collapsed = not row.collapsed
+        self._collapse[row.key] = row.collapsed
+        row.static = dict(row.static, collapsed=row.collapsed)
+        i = self._model.rows.index(row)
+        self._model.touch(i, RowModel.RowRole)
+        if not row.collapsed:
+            for r in self._model.rows:
+                if r.parent is row:
+                    self._refresh_row(r)
+        self._apply_visibility()
+
+    @Slot(int)
+    def setPrimary(self, index):
+        """A click on a layer's strip: the Properties show that layer first (edits still reach
+        every selected layer)."""
+        if 0 <= index < len(self._targets):
+            self._clear_focus()
+            self._primary_name = self._targets[index].getUniqueName()
+            self._rebuild_wanted = True
+            self._poll()
+
+    # ------------------------------------------------------------------ focus (breadcrumb)
+    #
+    # Clicking a modifier's tag or row in the layer tree opens that modifier alone in the
+    # Properties: "Layer > Blur". The stack can go deeper (a modifier on a modifier's input).
+
+    def _clear_focus(self):
+        """Leave the breadcrumb: show the layer again, with the tabs it had."""
+        self._tag_sel = []
+        if self._focus:
+            self._focus = []
+            self._focus_owner = ""
+            if self._saved_tabs is not None:
+                self._active_tabs = self._saved_tabs
+        self._saved_tabs = None
+
+    def _focus_entry(self, eff, kind, owner=None):
+        """owner: the Param the effect sits on (its unique name is needed to find the effect
+        in the Inspector's node tree)."""
+        name = eff.getDisplayName() or eff.getUniqueName()
+        oname = ""
+        try:
+            oname = owner.getUniqueName() if owner is not None else ""
+        except Exception:
+            pass
+        return {"effect": eff, "label": name, "icon": _eff_icon(kind, eff),
+                "kind": "Generator" if kind == "gen" else "Modifier", "owner": oname}
+
+    def _row_owner(self, row):
+        o = self._rows_by_id.get(row.static.get("owner")) if row is not None else None
+        return o.params[0] if o is not None and o.params else None
+
+    def _enter_focus(self, target_index, entries):
+        """Open a generator or modifier in the breadcrumb: the Properties then show that effect
+        instead of the layer. `entries` is the path from the layer down to it."""
+        if not entries or not (0 <= target_index < len(self._targets)):
+            return
+        if not self._focus:
+            self._saved_tabs = list(self._active_tabs)
+        owner = self._targets[target_index].getUniqueName()
+        self._primary_name = owner
+        self._focus = entries
+        self._focus_owner = owner
+        self._active_tabs = []
+        self._rebuild_wanted = True
+        self._poll()
+
+    def _row_chain(self, row):
+        """(index of the tree's layer or None, focus entries of the effect rows above ``row``)."""
+        entries, index = [], None
+        a = row.parent
+        while a is not None:
+            if a.kind == "effect" and a.effects and _alive(a.effects[0]):
+                entries.insert(0, self._focus_entry(a.effects[0], a.static.get("effKind", "mod"), self._row_owner(a)))
+            elif a.kind == "tlayer":
+                index = a.static.get("index")
+            a = a.parent
+        return index, entries
+
+    @Slot(int, int, int)
+    def focusTag(self, rid, dim, index):
+        """A tag in the layer tree was clicked: show that modifier in the Properties."""
+        self.focusSlot(rid, "mod", dim, index)
+
+    @Slot(int, str, int, int)
+    def focusSlot(self, rid, kind, dim, index):
+        """Open the generator ("gen") or the index-th modifier ("mod") of a row's slot on its
+        own in the Properties. Used by the tags and by the list of applied effects."""
+        row = self._rows_by_id.get(rid)
+        p = self._slot_param(row)
+        if p is None:
+            return
+        dim = self._dim(row, dim)
+        self._tag_sel = []
+
+        def run():
+            if kind == "gen":
+                eff = p.getGeneratorEffect(dim)
+            else:
+                lst = p.getModifiersList(dim)
+                eff = lst.getModifierAtIndex(index) if lst is not None and 0 <= index < lst.getNumModifiers() else None
+            if not _alive(eff):         # nothing there, or a link (which has no settings)
+                return
+            layer_index, entries = self._row_chain(row)
+            entries.append(self._focus_entry(eff, kind, p))
+            if layer_index is None:     # a row of the Properties: go deeper from where we are
+                self._enter_focus(0, list(self._focus) + entries)
+            else:
+                self._enter_focus(layer_index, entries)
+        self._guard("focusSlot", run)
+
+    # ---- selected tags
+    #
+    # The modifiers picked in the Selection Overview: a click on a tag or on a modifier's row,
+    # Ctrl + click, or a rectangle. Kept by identity (the API hands out one wrapper per object).
+    # The last one is what the Properties show; the others of the same kind are edited with
+    # it; Delete removes them all.
+
+    tagSelChanged = Signal()
+    # how many modifiers are marked as selected (the one shown counts when nothing else is)
+    tagSelCount = Property(int, lambda self: len(self._tag_sel) or (1 if self._focus_mod() is not None else 0),
+                           notify=tagSelChanged)
+
+    def _mod_rows(self):
+        """(tree row, dimension, index, modifier) of every modifier the tree shows as a tag."""
+        out = []
+        for row in self._tree.rows:
+            if row.kind not in ("tslot", "tparam") or not row.params or not _alive(row.params[0]):
+                continue
+            p = row.params[0]
+            try:
+                for d in self._mod_dims(p, row.static.get("nd", 1)) or ():
+                    lst = p.getModifiersList(d)
+                    out.extend((row, d, i, m) for i, m in enumerate(lst.getModifiers() if lst is not None else []))
+            except Exception:
+                continue
+        return out
+
+    def _present_tags(self):
+        """The selected modifiers that still exist, in the order they were picked."""
+        if not self._tag_sel:
+            return []
+        there = [m for _, _, _, m in self._mod_rows()]
+        return [e for e in self._tag_sel if any(e is m for m in there)]
+
+    def _focus_mod(self):
+        """The modifier the Properties show, when it is one."""
+        if self._focus and self._focus[-1]["kind"] == "Modifier":
+            return self._focus[-1]["effect"]
+        return None
+
+    def _tag_selected(self, m):
+        if self._tag_sel or self._tag_base is not None:
+            return any(m is e for e in self._tag_sel)
+        return m is self._focus_mod()
+
+    def _touch_tags(self):
+        for i, row in enumerate(self._tree.rows):
+            if not row.hidden and row.kind in ("tslot", "tparam", "effect") and self._refresh_tree_row(row):
+                self._tree.touch(i, RowModel.StateRole)
+        self.tagSelChanged.emit()
+
+    def _show_selected_tag(self):
+        """Make the last selected modifier the one the Properties show."""
+        sel = self._present_tags()
+        self._tag_sel = sel
+        if sel:
+            for row, d, i, m in self._mod_rows():
+                if m is sel[-1]:
+                    layer_index, entries = self._row_chain(row)
+                    if layer_index is None:
+                        break
+                    entries.append(self._focus_entry(m, "mod", row.params[0]))
+                    self._enter_focus(layer_index, entries)     # rebuilds; _set_targets reads _tag_sel
+                    self.tagSelChanged.emit()
+                    return
+            self._tag_sel = []
+        if self._focus_mod() is not None:
+            self.focusLevel(0)          # nothing selected: back to the layer
+        else:
+            self._touch_tags()
+        self.tagSelChanged.emit()
+
+    def _tag_at(self, rid, dim, index):
+        """The modifier behind a tag: the index-th of the row's modifier list in that dimension."""
+        row = self._rows_by_id.get(int(rid))
+        p = self._slot_param(row)
+        if p is None:
+            return None
+        lst = p.getModifiersList(self._dim(row, int(dim)))
+        m = lst.getModifierAtIndex(int(index)) if lst is not None and 0 <= int(index) < lst.getNumModifiers() else None
+        return m if _alive(m) else None
+
+    def _pick_mod(self, m, ctrl):
+        """Select a modifier (a click on its tag or row): alone, or with Ctrl toggled in the
+        selection."""
+        if ctrl:
+            base = list(self._tag_sel) or ([self._focus_mod()] if self._focus_mod() is not None else [])
+            if any(m is e for e in base):
+                base = [e for e in base if e is not m]
+            else:
+                base.append(m)
+            self._tag_sel = base
+        else:
+            self._tag_sel = [m]
+        self._show_selected_tag()
+
+    @Slot(int, int, int, bool)
+    def selectTag(self, rid, dim, index, ctrl):
+        """A tag was clicked: select its modifier and show it in the Properties. Ctrl adds it
+        to the selection, or takes it out."""
+        def run():
+            m = self._tag_at(rid, dim, index)
+            if m is not None:
+                self._pick_mod(m, bool(ctrl))
+        self._guard("selectTag", run)
+
+    @Slot(int, bool)
+    def selectEffectRow(self, rid, ctrl):
+        """A modifier's own row in the tree was clicked: the same as a click on its tag."""
+        row = self._rows_by_id.get(rid)
+        if (row is not None and row.kind == "effect" and row in self._tree.rows
+                and row.static.get("effKind") == "mod" and row.effects and _alive(row.effects[0])):
+            self._guard("selectEffectRow", self._pick_mod, row.effects[0], bool(ctrl))
+        else:
+            self.focusEffect(rid)
+
+    @Slot("QVariantList", bool)
+    def marqueeTags(self, picks, additive):
+        """What a rectangle covers now: the tags as a flat list (row id, dimension, index, row
+        id, ...). With ``additive`` (Ctrl) they are added to what was selected when the
+        rectangle started."""
+        def run():
+            if self._tag_base is None:
+                had = list(self._tag_sel) or ([self._focus_mod()] if self._focus_mod() is not None else [])
+                self._tag_base = had if additive else []
+            hit = []
+            flat = [int(v) for v in picks]
+            for k in range(0, len(flat) - 2, 3):
+                m = self._tag_at(flat[k], flat[k + 1], flat[k + 2])
+                if m is not None and not any(m is h for h in hit):
+                    hit.append(m)
+            sel = [e for e in self._tag_base if not any(e is h for h in hit)] + hit
+            if len(sel) != len(self._tag_sel) or any(a is not b for a, b in zip(sel, self._tag_sel)):
+                self._tag_sel = sel
+                self._touch_tags()
+        self._guard("marqueeTags", run)
+
+    @Slot()
+    def marqueeTagsEnd(self):
+        """The rectangle over the tags was let go: show the modifier selected last in the
+        Properties."""
+        if self._tag_base is None:
+            return
+        self._tag_base = None
+        self._guard("marqueeTagsEnd", self._show_selected_tag)
+
+    @Slot()
+    def clearTagSelection(self):
+        """A click on an empty spot of the tree."""
+        if self._tag_sel or self._focus_mod() is not None:
+            self._tag_sel = []
+            self._guard("clearTagSelection", self._show_selected_tag)
+
+    @Slot(result=int)
+    def removeSelectedTags(self):
+        """Delete: remove every selected modifier in one undo step. Returns how many."""
+        sel = list(self._tag_sel) or ([self._focus_mod()] if self._focus_mod() is not None else [])
+        found = [(row, d, m) for row, d, _, m in self._mod_rows() if any(m is e for e in sel)]
+        if not found:
+            return 0
+        self._clear_focus()
+        done = [0]
+
+        def run():
+            own = len(found) > 1 and self._begin_macro("Remove modifiers")
+            try:
+                # from the bottom up: a modifier on another modifier's input goes first
+                for row, d, m in reversed(found):
+                    try:
+                        p = row.params[0]
+                        lst = p.getModifiersList(d) if _alive(p) else None
+                        for i, x in enumerate(lst.getModifiers() if lst is not None else []):
+                            if x is m:
+                                lst.removeModifier(i, True)
+                                done[0] += 1
+                                break
+                    except Exception:
+                        log("removing a selected modifier failed:" + NL + traceback.format_exc())
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("removeSelectedTags", run)
+        self._structural_edit()
+        self._poll()
+        self.tagSelChanged.emit()
+        return done[0]
+
+    # ---- where a generator / modifier lives
+
+    def _slot_effects(self, p):
+        """(kind, Effect) for everything applied to a Param, as far as it can be read safely."""
+        out = []
+        try:
+            if _dtype(p) not in SLOT_TYPES:
+                return out
+            nd = p.numDimensions
+            dims = range(nd) if (nd > 1 and p.getDimensionMode() == DM.Separated) else (0,)
+            for d in dims:
+                g = p.getGeneratorEffect(d)
+                if _alive(g):
+                    out.append(("gen", g))
+            for d in self._mod_dims(p, nd) or ():
+                lst = p.getModifiersList(d)
+                out.extend(("mod", m) for m in (lst.getModifiers() if lst is not None else []))
+        except Exception:
+            pass
+        return out
+
+    def _walk(self, container, depth=0):
+        for c in _children(container):
+            yield c
+            if depth < 6 and _cls(c) not in VALUE_CLASSES:
+                yield from self._walk(c, depth + 1)
+
+    def _find_in(self, effect, target, depth):
+        """The path from an effect down to `target` through generators and modifiers, as
+        breadcrumb entries, or None."""
+        if depth > 3:
+            return None
+        for form in self._guard("forms", effect.getForms) or []:
+            for p in self._walk(form):
+                for kind, e in self._slot_effects(p):
+                    if e is target:     # the API hands out one wrapper per object
+                        return [self._focus_entry(e, kind, p)]
+                    sub = self._find_in(e, target, depth + 1)
+                    if sub is not None:
+                        return [self._focus_entry(e, kind, p)] + sub
+        return None
+
+    def _find_owner(self, target):
+        """(layer, focus entries) for a generator / modifier of the active composition."""
+        comp = self._tl.activeComposition if self._tl is not None else None
+        if comp is None:
+            return None
+        for layer in comp.getLayers():
+            chain = self._find_in(layer, target, 0)
+            if chain:
+                return layer, chain
+        return None
+
+    @Slot(int)
+    def focusEffect(self, rid):
+        """Open the generator / modifier of an effect row (tree or Properties) on its own."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "effect" or not row.effects or not _alive(row.effects[0]):
+            return
+        self._tag_sel = []
+
+        def run():
+            layer_index, entries = self._row_chain(row)
+            entries.append(self._focus_entry(row.effects[0], row.static.get("effKind", "mod"), self._row_owner(row)))
+            if layer_index is None:          # a row of the Properties: go deeper from where we are
+                self._enter_focus(0, list(self._focus) + entries)
+            else:
+                self._enter_focus(layer_index, entries)
+        self._guard("focusEffect", run)
+
+    @Slot(int)
+    def focusLevel(self, level):
+        """A breadcrumb was clicked: 0 is the target itself, 1 the first effect below it..."""
+        if level < 0 or level >= len(self._focus):
+            return
+        if level == 0:
+            self._clear_focus()
+        else:
+            self._tag_sel = []
+            self._focus = self._focus[:level]
+            self._active_tabs = []
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot()
+    def focusUp(self):
+        """One level up in the breadcrumb."""
+        self.focusLevel(len(self._focus) - 1)
+
+    @Slot(int, str)
+    def toggleLayerFlag(self, index, flag):
+        """A switch on a layer's strip: visible, solo or locked."""
+        if not (0 <= index < len(self._targets)) or flag not in ("visible", "solo", "locked"):
+            return
+
+        def run():
+            p = self._targets[index].param(flag)
+            p.setValue(not bool(p.getValues(INV)[0]), INV, 0, True)
+        self._guard("toggle " + flag, run)
+        self._refresh_overview()
+
+    # ------------------------------------------------------------------ slots: values
+
+    def _dim(self, row, dim):
+        """The dimension an edit goes to: a separated Param's sub-row always edits its own."""
+        sd = row.static.get("subDim") if row is not None else None
+        return dim if sd is None else sd
+
+    def _dims(self, row, p):
+        sd = row.static.get("subDim")
+        return (sd,) if sd is not None else tuple(range(p.numDimensions))
+
+    def _coerce(self, row, value):
+        """Turn the value QML sent into the type the row's editor stands for."""
+        editor = row.static.get("editor")
+        if editor == "num":
+            return float(value)
+        if editor in ("bool", "seg"):
+            return bool(value)
+        return str(value)
+
+    def _write(self, param, value, dim):
+        """Set a value the way the Inspector does: on a keyed dimension it sets a key at the
+        current time, otherwise it sets the constant."""
+        t = self._ptime(param) if param.hasKeyFrames(dim) else INV
+        param.setValue(value, t, dim, True)
+
+    @Slot(int, int, "QVariant")
+    def setValue(self, rid, dim, value):
+        """An edit of a value row: write the value to dimension `dim` of every target's Param.
+        One undo step when there are several targets."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "value":
+            return
+
+        def run():
+            v = self._coerce(row, value)
+            params = [p for p in row.params if p is not None and _alive(p)]
+            own = len(params) > 1 and self._begin_macro("Edit %s" % row.static["label"])
+            try:
+                for p in params:
+                    d = self._dim(row, dim)
+                    if p.numDimensions > 1 and p.getDimensionMode() == DM.Single:
+                        d = 0
+                    self._write(p, v, d)
+            finally:
+                if own:
+                    self._end_macro()
+        try:
+            run()
+        except Exception as e:
+            log("setValue %s failed:\n%s" % (row.static.get("label"), traceback.format_exc()))
+            self.message.emit("%s: %s" % (row.static.get("label"), e))
+        if row.static.get("structural"):
+            self._structural_edit()
+        self._refresh_one(row)
+
+    def _refresh_one(self, row):
+        if self._refresh_row(row):
+            try:
+                self._model.touch(self._model.rows.index(row), RowModel.StateRole)
+            except ValueError:
+                pass
+
+    @Slot(int)
+    def toggleKey(self, rid):
+        """The keyframe button: add a keyframe at the current time, or remove the one that is
+        there, on every target and every dimension the row stands for."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "value":
+            return
+
+        def run():
+            params = [p for p in row.params if p is not None and _alive(p)]
+            if not params:
+                return
+            first = params[0]
+            t0 = self._ptime(first)
+            on_key = all(first.getCurve(d).hasKeyFrameAtTime(t0) for d in self._dims(row, first))
+            own = self._begin_macro("%s keyframe" % ("Remove" if on_key else "Add"))
+            try:
+                for p in params:
+                    t = self._ptime(p)
+                    for d in self._dims(row, p):
+                        curve = p.getCurve(d)
+                        if on_key:
+                            if curve.hasKeyFrameAtTime(t):
+                                curve.removeKeyFrame(t)   # the Curve API has no undo flag
+                        elif not curve.hasKeyFrameAtTime(t):
+                            p.setValue(curve.getValueAtTime(t), t, d, True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("toggleKey", run)
+        self._refresh_one(row)
+
+    @Slot(int, int)
+    def gotoKey(self, rid, direction):
+        """Move the playhead to the previous (-1) or next (+1) keyframe of the row's Param."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "value" or self._tl is None:
+            return
+
+        def run():
+            p = row.params[0]
+            t = self._ptime(p)
+            best = None
+            for d in self._dims(row, p):
+                curve = p.getCurve(d)
+                k = curve.getNextKeyFrame(t) if direction > 0 else curve.getPreviousKeyFrame(t)
+                kt = getattr(k, "time", None)
+                if kt is None or kt == INV or abs(kt - t) < 1e-9:
+                    continue
+                if (direction > 0 and kt > t) or (direction < 0 and kt < t):
+                    if best is None or abs(kt - t) < abs(best - t):
+                        best = kt
+            if best is not None:
+                secs = self._tl.mapParamToTimelineTime(p, best)
+                self._tl.currentTime = self._tl.secondsToTimecode(secs)
+        self._guard("gotoKey", run)
+
+    @Slot(int, int)
+    def setDimensionMode(self, rid, mode):
+        """Switch a multi-dimensional value between unified, separated and single."""
+        row = self._rows_by_id.get(rid)
+        if row is None or mode not in _MODES:
+            return
+
+        def run():
+            params = [p for p in row.params if p is not None and _alive(p) and p.numDimensions > 1]
+            own = len(params) > 1 and self._begin_macro("Dimension mode")
+            try:
+                for p in params:
+                    p.setDimensionMode(_MODES[mode], True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("setDimensionMode", run)
+        self._structural_edit()
+        self._refresh_one(row)
+
+    # ------------------------------------------------------------------ value context menu
+    #
+    # The Inspector's right-click menu is built in C++ and cannot be opened from a plugin. This
+    # is our own, made of what the Python API can do.
+
+    def _param_path(self, p):
+        """A Param as (the effect it belongs to, the unique names from that effect down to it)."""
+        parts = []
+        cur = p
+        for _ in range(32):
+            parts.append(cur.getUniqueName())
+            eff = cur.getParentEffect()
+            if eff is not None:
+                return eff, tuple(reversed(parts))
+            cur = cur.getParentParam()
+            if cur is None:
+                break
+        return None, ()
+
+    def _default_values(self, p):
+        """Default values of a Param, read from a freshly made object of the same kind
+        (Param.resetToDefault does nothing from Python). None when no such object can be made."""
+        try:
+            eff, path = self._param_path(p)
+            if eff is None:
+                return None
+            is_item = isinstance(eff, (Autograph.LayerBase, Autograph.Composition))
+            kind = _cls(eff) if is_item else "%s|%s|%s" % (eff.getDisplayName(), eff.dataType, eff.dataTypeArity)
+            key = (kind, path)
+            if key in self._defaults:
+                return self._defaults[key]
+            fresh = None
+            if is_item:
+                fresh = type(eff)()
+            else:
+                for cid in self._catalog.ids_named(eff.getDisplayName()):
+                    cand = make_effect(cid)
+                    if cand is not None and cand.dataType == eff.dataType and cand.dataTypeArity == eff.dataTypeArity:
+                        fresh = cand
+                        break
+            vals = None
+            if fresh is not None:
+                q = _resolve(fresh, path)
+                if q is not None and _cls(q) == _cls(p):
+                    vals = list(q.getValues(0.0))
+            self._defaults[key] = vals
+            return vals
+        except Exception:
+            return None
+
+    def _write_values(self, row, values, title):
+        """values: {dimension: value}, written to every target's Param as one undo step."""
+        params = [p for p in row.params if p is not None and _alive(p)]
+        own = self._begin_macro(title)
+        try:
+            for p in params:
+                single = p.numDimensions > 1 and p.getDimensionMode() == DM.Single
+                for d, v in sorted(values.items()):
+                    if d < p.numDimensions and not (single and d > 0):
+                        self._write(p, v, d)
+        finally:
+            if own:
+                self._end_macro()
+
+    @Slot(int, result="QVariantList")
+    def valueMenu(self, rid):
+        """Entries of the right-click menu of a value row: [{label, arg, enabled, sep}]."""
+        row = self._rows_by_id.get(rid)
+        out = []
+        if row is None or not row.params or not _alive(row.params[0]):
+            return out
+        if row.kind != "value":
+            # a custom parameter that is not a plain value (an image, a group): rename / remove
+            if row.static.get("customTab") and row.kind in ("group", "info"):
+                return [{"label": "Rename\u2026", "arg": "rename", "enabled": True, "sep": False},
+                        {"label": "Remove parameter", "arg": "remove", "enabled": True, "sep": False}]
+            return out
+
+        def add(label, arg, enabled=True):
+            out.append({"label": label, "arg": arg, "enabled": bool(enabled), "sep": False})
+
+        def sep():
+            if out and not out[-1]["sep"]:
+                out.append({"label": "", "arg": "", "enabled": False, "sep": True})
+
+        def run():
+            """Build the entries for a value; each is offered greyed when it does not apply
+            right now."""
+            p, st, s = row.params[0], row.state, row.static
+            editor = s.get("editor")
+            if editor not in ("num", "bool", "string", "choice"):
+                return
+            whole = s.get("subDim") is None
+            clip = self._clip
+            add("Copy", "copy")
+            add("Paste value", "paste", clip is not None and clip["editor"] == editor)
+            # Autograph's own commands on the parameter's Timeline row; a composition's own
+            # parameters have no row there
+            native = self._tl is not None and not (self._targets and isinstance(self._targets[0], Autograph.Composition))
+            src = clip["param"] if clip else None
+            add("Paste as Shared", "pasteshared", native and clip is not None and _alive(src) and src is not p
+                and _cls(src) == _cls(p) and (clip["dim"] is None) == whole)
+            if s.get("canGen") and whole:
+                ok = (clip is not None and clip["dim"] is None and clip["editor"] == editor and _alive(src)
+                      and src is not p and src.numDimensions == p.numDimensions)
+                add("Paste as link", "pastelink", ok)
+                linked = False
+                try:
+                    linked = p.getDriverParam(0)[0] is not None
+                except Exception:
+                    pass
+                if linked:
+                    add("Remove link", "unlink")
+            add("Unshare", "unshare", native and self._is_shared(row))
+            sep()
+            add("Reset to default", "reset", self._default_values(p) is not None)
+            sep()
+            if s.get("canKey"):
+                key = st.get("key", 0)
+                add("Remove keyframe" if key == 2 else "Set keyframe", "key", not st.get("gen"))
+                add("Go to previous keyframe", "prevkey", key > 0)
+                add("Go to next keyframe", "nextkey", key > 0)
+                add("Remove animation", "clearanim", key > 0)
+                sep()
+            if st.get("nmods", 0) > 0:
+                add("Remove all modifiers", "clearmods")
+                sep()
+            add("Show in timeline", "reveal", self._tl is not None)
+            add("Expose as Composition Parameter", "expose", native)
+            if s.get("customTab"):
+                sep()
+                add("Rename\u2026", "rename")
+                add("Remove parameter", "remove")
+        self._guard("valueMenu", run)
+        return out
+
+    @Slot(int, str)
+    def menuAction(self, rid, arg):
+        """Run the entry of a value's right-click menu that was chosen (the args are the ones
+        valueMenu gave)."""
+        row = self._rows_by_id.get(rid)
+        if row is not None and arg == "remove" and row.static.get("customTab"):
+            self.removeParam(rid)
+            return
+        if row is None or row.kind != "value" or not row.params or not _alive(row.params[0]):
+            return
+        p = row.params[0]
+        sd = row.static.get("subDim")
+        label = row.static.get("fullLabel", row.static["label"])
+        structural = False
+
+        def run():
+            nonlocal structural
+            if arg == "reset":
+                vals = self._default_values(p)
+                if vals is not None:
+                    dims = (sd,) if sd is not None else range(len(vals))
+                    self._write_values(row, {d: vals[d] for d in dims if d < len(vals)}, "Reset %s" % label)
+            elif arg == "key":
+                self.toggleKey(rid)
+            elif arg in ("prevkey", "nextkey"):
+                self.gotoKey(rid, -1 if arg == "prevkey" else 1)
+            elif arg == "clearanim":
+                # Curve.clear has no undo flag; the value at the current time is kept.
+                for q in self._each_slot_param(row):
+                    t = self._ptime(q)
+                    for d in self._dims(row, q):
+                        curve = q.getCurve(d)
+                        if curve.getKeyFrameCount() > 0:
+                            v = curve.getValueAtTime(t)
+                            curve.clear()
+                            q.setValue(v, INV, d, True)
+            elif arg == "copy":
+                stored = list(row.state.get("stored") or [])
+                self._clip = {"vals": stored, "editor": row.static.get("editor"), "param": p, "dim": sd}
+                try:
+                    QGuiApplication.clipboard().setText(", ".join(str(v) for v in stored))
+                except Exception:
+                    pass
+            elif arg == "paste":
+                clip = self._clip
+                if clip is not None and clip["editor"] == row.static.get("editor"):
+                    vals = clip["vals"]
+                    if sd is not None:
+                        values = {sd: vals[0]}
+                    elif len(vals) == 1 and row.static.get("nd", 1) > 1:
+                        values = {d: vals[0] for d in range(row.static["nd"])}
+                    else:
+                        values = dict(enumerate(vals))
+                    self._write_values(row, values, "Paste %s" % label)
+            elif arg == "pastelink":
+                src = self._clip["param"] if self._clip else None
+                if _alive(src):
+                    own = self._begin_macro("Link %s" % label)
+                    try:
+                        for q in self._each_slot_param(row):
+                            if q is not src and q.numDimensions == src.numDimensions:
+                                q.setDriverParam(src, -1, -1, True)
+                    finally:
+                        if own:
+                            self._end_macro()
+                    structural = True
+            elif arg == "unlink":
+                own = self._begin_macro("Unlink %s" % label)
+                try:
+                    for q in self._each_slot_param(row):
+                        q.setDriverParam(None, -1, -1, True)
+                finally:
+                    if own:
+                        self._end_macro()
+                structural = True
+            elif arg in ("pasteshared", "unshare", "expose"):
+                why = self._row_command(row, arg)
+                if why:
+                    self.message.emit("%s: %s" % (label, why))
+                structural = True
+            elif arg == "clearmods":
+                own = self._begin_macro("Remove modifiers of %s" % label)
+                try:
+                    for q in self._each_slot_param(row):
+                        for d in self._mod_dims(q, q.numDimensions) or ():
+                            if sd is not None and d != sd:
+                                continue
+                            lst = q.getModifiersList(d)
+                            for i in reversed(range(lst.getNumModifiers() if lst is not None else 0)):
+                                lst.removeModifier(i, True)
+                finally:
+                    if own:
+                        self._end_macro()
+                structural = True
+            elif arg == "reveal" and self._tl is not None:
+                trow = self._tl.getRow(p, sd if sd is not None else 0)
+                self._tl.revealItem(trow)
+                self._tl.setSelectedRows([trow])
+            elif arg == "remove":
+                self.removeParam(rid)
+        try:
+            run()
+        except Exception as e:
+            log("menu %s on %s failed:\n%s" % (arg, label, traceback.format_exc()))
+            self.message.emit("%s: %s" % (label, e))
+        if structural:
+            self._structural_edit()
+        elif arg in ("reset", "paste", "clearanim"):
+            self._refresh_one(row)
+
+    # ------------------------------------------------------------------ commands of the Timeline's row menu
+
+    def _timeline_menu(self):
+        """The bridge to the Timeline's own right-click menu, placed in the Timeline's
+        window; None when the Timeline panel is not in the workspace. Made from Python like
+        the Sources panel's bridge, so the panel's QML does not depend on it."""
+        if self._tl_menu is None and not self._tl_menu_failed:
+            comp = QQmlComponent(Autograph.app.getQmlEngine(), QUrl.fromLocalFile(TL_MENU_QML))
+            obj = None if comp.isError() else comp.create()
+            if obj is None:
+                self._tl_menu_failed = True
+                log("the bridge to the Timeline's menu did not load: %s" % comp.errorString())
+                return None
+            self._tl_menu_comp, self._tl_menu = comp, obj
+        b = self._tl_menu
+        if b is None:
+            return None
+        if not ap_native.alive(self._tl_item):
+            self._tl_item = ap_native.find_timeline()
+            b.setProperty("timelineItem", self._tl_item)
+            if self._tl_item is not None:
+                b.setParentItem(self._tl_item.window().contentItem())
+        return b if self._tl_item is not None and b.property("ready") else None
+
+    def _timeline_run(self, eid, pairs):
+        """Run the entry ``eid`` of the Timeline's own menu on the rows of the (Param,
+        dimension) pairs. Autograph builds that menu for the selected rows, so the rows are
+        revealed and selected for the length of this call; the selection (and the scroll
+        position) is what it was when the call returns, before any poll sees it. Returns ""
+        or the reason it did not run."""
+        tl = self._tl
+        b = self._timeline_menu() if tl is not None else None
+        if b is None:
+            return "Autograph's Timeline panel is needed for this (a hidden tab is enough)."
+        keep = list(tl.getSelectedRows())
+        tree = scroll = None
+        try:
+            tree = b.property("tree")
+            scroll = tree.property("contentY") if tree is not None else None
+        except Exception:
+            pass
+        try:
+            rows = []
+            for p, d in pairs:
+                r = tl.getRow(p, d)
+                tl.revealItem(r)
+                rows.append(r)
+            tl.setSelectedRows(rows)
+            why = QMetaObject.invokeMethod(b, "run", Q_RETURN_ARG("QVariant"), Q_ARG("QVariant", True), Q_ARG("QVariant", eid))
+            return str(why or "")
+        except Exception:
+            log("Timeline command %s failed:%s%s" % (eid, NL, traceback.format_exc()))
+            return "the Timeline has no row for it (is its composition the one open there?)"
+        finally:
+            try:
+                tl.setSelectedRows(keep)
+                if scroll is not None:
+                    tree.setProperty("contentY", scroll)
+            except Exception:
+                log("could not put the Timeline's selection back:%s%s" % (NL, traceback.format_exc()))
+
+    def _row_pairs(self, p, sd):
+        """The Timeline rows of a Param as (Param, dimension): its own row, or every
+        dimension's row when it is shown separated."""
+        if sd is not None:
+            return [(p, sd)]
+        try:
+            if p.numDimensions > 1 and p.getDimensionMode() == DM.Separated:
+                return [(p, d) for d in range(p.numDimensions)]
+        except Exception:
+            pass
+        return [(p, 0)]
+
+    def _is_shared(self, row):
+        """True when a value of the row shares its value with another Param (Autograph's
+        "shared" paste)."""
+        for q in self._each_slot_param(row):
+            for d in self._dims(row, q):
+                try:
+                    if q.getSharedParams(d):
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _row_command(self, row, arg):
+        """Paste as Shared, Unshare, Expose as Composition Parameter: Autograph's own
+        commands (Param.shareParamWith does nothing, exposing has no API), each one undo step
+        of Autograph's. "Paste as Shared" first runs Autograph's Copy on the row that this
+        panel's Copy remembered, which replaces what Autograph had copied."""
+        sd = row.static.get("subDim")
+        pairs = [x for q in self._each_slot_param(row) for x in self._row_pairs(q, sd)]
+        if arg == "pasteshared":
+            clip = self._clip
+            src = clip["param"] if clip else None
+            if not _alive(src):
+                return "nothing was copied."
+            pairs = [x for x in pairs if x[0] is not src]
+            if not pairs:
+                return "a parameter cannot be shared with itself."
+            return self._timeline_run("copy", self._row_pairs(src, clip["dim"])) or self._timeline_run("pasteShared", pairs)
+        return self._timeline_run(TL_COMMANDS[arg], pairs)
+
+    # ------------------------------------------------------------------ slots: generators and modifiers
+
+    def _slot_param(self, row):
+        if row is None or not row.params or not _alive(row.params[0]):
+            return None
+        return row.params[0]
+
+    @Slot(int, result="QVariantMap")
+    def slotInfo(self, rid):
+        """Everything the generator/modifier popup needs. Reads the modifier lists, which for a
+        multi-dimensional Param is only done here, on request."""
+        row = self._rows_by_id.get(rid)
+        p = self._slot_param(row)
+        info = {"ok": False, "label": row.static["label"] if row else "", "dims": [], "slotType": "",
+                "gens": [], "mods": [], "canGen": False, "canMod": False}
+        if p is None:
+            return info
+
+        def run():
+            """Fill `info`: the dimensions the popup offers, the kind of slot, and what is
+            applied in each dimension."""
+            nd = p.numDimensions
+            mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
+            separated = nd > 1 and mode == MODE_SEPARATED
+            labels = row.static.get("dimLabels") or ["X", "Y", "Z", "W"]
+            dims = list(range(nd)) if separated else [0]
+            if row.static.get("subDim") is not None:
+                dims = [row.static["subDim"]]
+                info["label"] = row.static.get("fullLabel", info["label"])
+            info["dims"] = [{"dim": d, "label": labels[d] if separated and d < len(labels) else ""} for d in dims]
+            info["slotType"] = self._slot_type(p, mode)
+            info["canGen"] = bool(row.static.get("canGen")) and bool(info["slotType"])
+            info["canMod"] = bool(row.static.get("canMod")) and bool(info["slotType"])
+            self._mark_read(p)
+            for d in dims:
+                gname = self._gen_name(p, d)
+                if gname:
+                    info["gens"].append({"dim": d, "index": 0, "name": gname,
+                                         "icon": effect_icon("gen", gname, _dtype(p))})
+                lst = p.getModifiersList(d)
+                if lst is not None:
+                    for i, m in enumerate(lst.getModifiers()):
+                        info["mods"].append({"dim": d, "index": i, "name": m.getDisplayName(),
+                                             "enabled": bool(m.enabled),
+                                             "icon": _eff_icon("mod", m)})
+            info["driven"] = bool(row.state.get("driven"))
+            info["layerImageId"] = LAYER_IMAGE_ID if info["slotType"] == "Image" else ""
+            info["ok"] = True
+        self._guard("slotInfo", run)
+        return info
+
+    @Slot(str, str, result="QVariantMap")
+    def catalog(self, kind, slot_type):
+        """The generators or modifiers that fit a slot, for the add list; `loading` is true
+        while their names are still being looked up."""
+        if not slot_type:
+            return {"entries": [], "loading": False}
+        entries, loading = self._catalog.entries(kind, slot_type)
+        return {"entries": entries, "loading": loading}
+
+    def _each_slot_param(self, row):
+        return [p for p in row.params if p is not None and _alive(p)]
+
+    @Slot(int, int, str)
+    def setGenerator(self, rid, dim, class_id):
+        """Put a generator of this class on the row's value, in every target ("" removes what is
+        there, a link to another Param included). One undo step."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def run():
+            params = self._each_slot_param(row)
+            own = self._begin_macro("Set generator")
+            refused = 0
+            try:
+                for p in params:
+                    eff = make_effect(class_id) if class_id else None
+                    if class_id and eff is None:
+                        refused += 1
+                        continue
+                    if eff is not None and not p.canSetGeneratorEffect(eff, dim):
+                        refused += 1
+                        continue
+                    if eff is None:
+                        try:    # a link to another Param is removed through the driver
+                            if p.getDriverParam(dim)[0] is not None:
+                                p.setDriverParam(None, -1, -1, True)
+                        except Exception:
+                            pass
+                    p.setGeneratorEffect(eff, dim, True)
+            finally:
+                if own:
+                    self._end_macro()
+            if refused:
+                self.message.emit("The generator does not fit %s in its current dimension mode." % row.static["label"])
+        self._guard("setGenerator", run)
+        self._structural_edit()
+
+    @Slot(int, int, str)
+    def addModifier(self, rid, dim, class_id):
+        """Add a modifier of this class to the end of the value's modifier list, in every
+        target. One undo step."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def run():
+            params = self._each_slot_param(row)
+            own = self._begin_macro("Add modifier")
+            refused = 0
+            try:
+                for p in params:
+                    self._mark_read(p)
+                    lst = p.getModifiersList(dim)
+                    eff = make_effect(class_id)
+                    if lst is None or eff is None:
+                        refused += 1
+                        continue
+                    before = lst.getNumModifiers()
+                    lst.addModifier(eff, True)
+                    if lst.getNumModifiers() <= before:   # addModifier has no useful return
+                        refused += 1
+            finally:
+                if own:
+                    self._end_macro()
+            if refused:
+                self.message.emit("The modifier was not accepted by %s in its current dimension mode." % row.static["label"])
+        self._guard("addModifier", run)
+        self._structural_edit()
+
+    @Slot(int, int, int)
+    def removeModifier(self, rid, dim, index):
+        """Remove the index-th modifier of the value's list, in every target."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def run():
+            params = self._each_slot_param(row)
+            own = len(params) > 1 and self._begin_macro("Remove modifier")
+            try:
+                for p in params:
+                    lst = p.getModifiersList(dim)
+                    if lst is not None and 0 <= index < lst.getNumModifiers():
+                        lst.removeModifier(index, True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("removeModifier", run)
+        self._structural_edit()
+
+    @Slot(int, int, int, bool)
+    def setModifierEnabled(self, rid, dim, index, enabled):
+        """Switch one modifier of the value's list on or off."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def run():
+            for p in self._each_slot_param(row):
+                lst = p.getModifiersList(dim)
+                m = lst.getModifierAtIndex(index) if lst is not None else None
+                if m is not None:
+                    self._set_effect_enabled(m, enabled)
+        self._guard("setModifierEnabled", run)
+
+    @Slot(int, bool)
+    def setAllModifiersEnabled(self, rid, enabled):
+        """The FX toggle: enable or disable every modifier on the row's Param."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+
+        def run():
+            """Switch the value's whole modifier list on or off (the list's own switch, so that
+            the modifiers keep their own on / off state)."""
+            own = self._begin_macro("Toggle modifiers")
+            try:
+                for p in self._each_slot_param(row):
+                    nd = p.numDimensions
+                    separated = nd > 1 and p.getDimensionMode() == DM.Separated
+                    dims = range(nd) if separated else (0,)
+                    if row.static.get("subDim") is not None:
+                        dims = (row.static["subDim"],)
+                    for d in dims:
+                        lst = p.getModifiersList(d)
+                        if lst is None:
+                            continue
+                        # the list's own switch: single modifiers keep their own state
+                        self._set_effect_enabled(lst, enabled)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("setAllModifiersEnabled", run)
+
+    def _set_effect_enabled(self, eff, enabled):
+        p = eff.param("enabled")
+        if p is not None:
+            p.setValue(bool(enabled), INV, 0, True)
+        else:
+            eff.enabled = bool(enabled)
+
+    @Slot(int, bool)
+    def setEffectEnabled(self, rid, enabled):
+        """The FX button of a generator's or modifier's row: switch that effect on or off, in
+        every target."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "effect":
+            return
+
+        def run():
+            effs = [e for e in row.effects if _alive(e)]
+            own = len(effs) > 1 and self._begin_macro("Toggle effect")
+            try:
+                for e in effs:
+                    self._set_effect_enabled(e, enabled)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("setEffectEnabled", run)
+        if row in self._model.rows:
+            self._refresh_one(row)
+        else:
+            # A row of the selection overview: its state must go through the tree's own
+            # refresh, or the tree is never told and the button keeps its old look.
+            try:
+                i = self._tree.rows.index(row)
+            except ValueError:
+                return
+            if self._refresh_tree_row(row):
+                self._tree.touch(i, RowModel.StateRole)
+
+    @Slot(int)
+    def removeEffect(self, rid):
+        """The remove button of an effect's row: clear the generator, or remove that modifier."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "effect":
+            return
+        owner = self._rows_by_id.get(row.static["owner"])
+        if owner is None:
+            return
+        if row.static["effKind"] == "gen":
+            self.setGenerator(owner.id, row.static["dim"], "")
+        else:
+            self.removeModifier(owner.id, row.static["dim"], row.static["index"])
+
+    @Slot(int, result="QVariantList")
+    def projectSources(self, rid):
+        """Project items that can feed an image input, for the left list of the generator popup."""
+        row = self._rows_by_id.get(rid)
+        p = self._slot_param(row)
+        out = []
+        if p is None or _dtype(p) != "Image":
+            return out
+
+        def run():
+            """List every project item that can be a source, except the selected objects
+            themselves."""
+            icons = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
+            for item in self._project().getAllProjectItems():
+                eff = item.getMainEffectInstance()
+                if eff is None or not item.getUniqueName():
+                    continue
+                if any(eff.getUniqueName() == t.getUniqueName() and _cls(eff) == _cls(t) for t in self._targets):
+                    continue
+                is_comp = isinstance(eff, Autograph.Composition)
+                out.append({"id": item.getUniqueName(), "name": item.getDisplayName(),
+                            "icon": icons + ("Composition" if is_comp else "Video")})
+            out.sort(key=lambda e: e["name"].lower())
+        self._guard("projectSources", run)
+        return out
+
+    def _dropped_layer(self):
+        """The layer a drop on a slot button brings: what the Outliner said it drags, else
+        the first layer selected in the Timeline (a drag from the Timeline drags those)."""
+        if DRAGGED["layers"] and time.monotonic() - DRAGGED["time"] < 120:
+            layers, DRAGGED["layers"] = DRAGGED["layers"], []
+            for layer in layers:
+                if _alive(layer):
+                    return layer
+        try:
+            tl = self._tl or self._project().getLastFocusedTimelinePanel()
+            for r in (tl.getSelectedRows() if tl is not None else []):
+                eff = r.model[0]
+                if isinstance(eff, Autograph.LayerBase):
+                    return eff
+        except Exception:
+            pass
+        return None
+
+    def _layers_comp(self):
+        """The composition whose layers a Layer Image can point at: the one the targets are
+        in (the Timeline's, unless they were picked elsewhere)."""
+        tl = self._tl or self._project().getLastFocusedTimelinePanel()
+        comp = tl.activeComposition if tl is not None else None
+        layer = next((t for t in self._targets if isinstance(t, Autograph.LayerBase) and _alive(t)), None)
+        if layer is None:
+            return comp
+        cands = [comp] if comp is not None else []
+        for item in self._project().getAllProjectItems():
+            eff = item.getMainEffectInstance()
+            if isinstance(eff, Autograph.Composition) and eff is not comp:
+                cands.append(eff)
+        for c in cands:
+            try:
+                if c.getLayerIndex(layer) >= 0 and c.getLayerByUniqueName(layer.getUniqueName()) is not None:
+                    return c
+            except Exception:
+                pass
+        return comp
+
+    @Slot(int, result="QVariantList")
+    def layerSources(self, rid):
+        """Layers of the same composition, for the generator popup's layer list (the button
+        on its "Layer Image" entry): [{id, name: "003 | Grid", color}], top layer first."""
+        row = self._rows_by_id.get(rid)
+        p = self._slot_param(row)
+        out = []
+        if p is None or _dtype(p) != "Image":
+            return out
+
+        def run():
+            """List the layers of the same composition, top layer first, except the ones the row
+            belongs to."""
+            comp = self._layers_comp()
+            if comp is None:
+                return
+            own = {t.getUniqueName() for t in self._targets if isinstance(t, Autograph.LayerBase) and _alive(t)}
+            eff = _owning_effect(p)
+            if isinstance(eff, Autograph.LayerBase):
+                own.add(eff.getUniqueName())
+            layers = list(comp.getLayers())
+            for layer in layers:
+                u = layer.getUniqueName()
+                if not u or u in own:
+                    continue
+                color = "#808080"
+                try:
+                    c = layer.param("uiColor").getValues(INV)
+                    color = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v * 255)))) for v in c[:3])
+                except Exception:
+                    pass
+                number = len(layers) - layer.getIndexInComposition()
+                out.append({"id": u, "name": "%03d  |  %s" % (number, layer.getDisplayName()), "color": color, "order": number})
+            out.sort(key=lambda e: e["order"])
+        self._guard("layerSources", run)
+        return out
+
+    @Slot(int, int, str)
+    def setLayerImageFrom(self, rid, dim, layer_id):
+        """The popup's layer list: a Layer Image linked to that layer of the composition."""
+        layer = None
+        try:
+            comp = self._layers_comp()
+            layer = comp.getLayerByUniqueName(layer_id) if comp is not None else None
+        except Exception:
+            log("setLayerImageFrom: no layer %s:%s%s" % (layer_id, NL, traceback.format_exc()))
+        if layer is not None:
+            self._link_layer(rid, dim, layer)
+
+    @Slot(int, int)
+    def setLayerImage(self, rid, dim):
+        """A layer was dropped on a slot button."""
+        layer = self._dropped_layer()
+        if layer is None:
+            self.message.emit("Select the layer to reference in the Timeline or the Outliner, then drag it here.")
+            return
+        self._link_layer(rid, dim, layer)
+
+    def _link_layer(self, rid, dim, layer):
+        """On an image input (a source, a mask) the slot gets a Layer Image generator set to
+        "Linked Layer" and pointing at the layer, showing its source with its effects. On a
+        transform the layer becomes the parent."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def as_parent(p):
+            """On a transform: make the dropped layer the parent, with the parent modifier that
+            fits the two transforms (2D or 3D on either side). An existing parent link is
+            replaced."""
+            owner = p.getParentEffect()
+            ptr = layer.param("transform")
+            cid = PARENT_MODS.get((_cls(p), _cls(ptr))) if ptr is not None else None
+            if cid is None or (owner is not None and owner.getUniqueName() == layer.getUniqueName()):
+                return False
+            ml = p.getModifiersList(0)
+            for mod in list(ml.getModifiers()):
+                link = mod.param("parent")
+                if link is not None:
+                    link.setDriverParam(None, -1, -1, True)
+                    ml.removeModifier(mod, True)
+            n = ml.getNumModifiers()
+            ml.addModifier(make_effect(cid), True)
+            if ml.getNumModifiers() != n + 1:
+                return False
+            ml.getModifierAtIndex(n).param("parent").setDriverParam(ptr, -1, -1, True)
+            return True
+
+        def as_image(p):
+            """On an image input: a Layer Image generator that is linked to the dropped layer."""
+            gen = make_effect(LAYER_IMAGE_ID)
+            if gen is None or not p.canSetGeneratorEffect(gen, dim):
+                return False
+            p.setGeneratorEffect(gen, dim, True)
+            g = p.getGeneratorEffect(dim)
+            link = g.param("layer")
+            if link is None or not link.canSetGeneratorEffect(layer, 0):
+                return False
+            link.setGeneratorEffect(layer, 0, True)
+            # The generator's defaults are "Previous Layer" and "Post Blend": without these two
+            # it ignores the link (the values are the entry IDs of the generator's two dropdowns).
+            for name, value in (("layerSource", "LinkedLayer"), ("which", "SourceWithEffects")):
+                try:
+                    g.param(name).setValue(value, INV, 0, True)
+                except Exception:
+                    log("layer image: setting %s=%s failed:%s%s" % (name, value, NL, traceback.format_exc()))
+            return True
+
+        def run():
+            """Do one or the other for every target's Param, as one undo step."""
+            own = self._begin_macro("Drop layer")
+            done = 0
+            try:
+                for p in self._each_slot_param(row):
+                    if _cls(p) in ("Transform2DParam", "Transform3DParam"):
+                        done += 1 if as_parent(p) else 0
+                    else:
+                        done += 1 if as_image(p) else 0
+            finally:
+                if own:
+                    self._end_macro()
+            if not done:
+                self.message.emit("This input does not take a layer.")
+        self._guard("link layer", run)
+        self._structural_edit()
+
+    # ------------------------------------------------------------------ presets
+    # A preset is a snapshot of what the Properties show (a layer, or the generator / modifier
+    # opened in the breadcrumb): the values of its Params at the current time, their dimension
+    # modes, and the generators and modifiers on them, recursively. Keyframes are not stored.
+
+    def _preset_key(self, t=None):
+        """What kind of object a preset is for: "item:<layer class>" for a layer, or
+        "fx:<name>|<data type>|<arity>" for a generator or modifier. A preset is only offered
+        for objects with the same key. Compositions have no presets ("")."""
+        t = t if t is not None else (self._ptargets[0] if self._ptargets else None)
+        try:
+            if t is None or not _alive(t):
+                return ""
+            if isinstance(t, Autograph.LayerBase):
+                return "item:" + _cls(t)
+            if isinstance(t, Autograph.Composition) or not isinstance(t, Autograph.Effect):
+                return ""
+            return "fx:%s|%s|%s" % (t.getDisplayName(), t.dataType.name, int(t.dataTypeArity))
+        except Exception:
+            return ""
+
+    def _walk_params(self, eff):
+        """(path, Param) of every Param below an effect's forms; path = unique names."""
+        out = []
+
+        def walk(p, path, depth):
+            path = path + (p.getUniqueName(),)
+            out.append((path, p))
+            if depth < MAX_PARAM_DEPTH + 4:
+                for c in _children(p):
+                    walk(c, path, depth + 1)
+        for form in eff.getForms():
+            walk(form, (), 0)
+        return out
+
+    def _snap_time(self, p):
+        try:
+            return self._ptime(p) if p.hasKeyFrames() else INV
+        except Exception:
+            return INV
+
+    def _snap_source(self, g, depth):
+        """What a preset keeps of a generator: a layer or project item by name, an effect whole."""
+        if isinstance(g, Autograph.LayerBase):
+            return {"layer": g.getUniqueName(), "name": g.getDisplayName()}
+        item = None
+        try:
+            item = g.getProjectItem()
+        except Exception:
+            pass
+        if item is not None or isinstance(g, Autograph.Composition):
+            return {"item": item.getUniqueName() if item is not None else "", "name": g.getDisplayName()}
+        return self._snap_effect(g, depth + 1)
+
+    def _snap_effect(self, eff, depth=0):
+        """A snapshot of an object for a preset: for each of its Params the values at the
+        current time, the dimension mode, and what sits on its slots (a generator and the
+        modifiers, each snapshot the same way, to MAX_EFFECT_DEPTH). Keyframes and links are not
+        kept."""
+        snap = {"name": eff.getDisplayName(), "cls": _cls(eff), "params": []}
+        if not isinstance(eff, (Autograph.LayerBase, Autograph.Composition)):
+            snap.update(dtype=eff.dataType.name, arity=int(eff.dataTypeArity), classIds=self._catalog.ids_named(eff.getDisplayName()))
+        if depth > MAX_EFFECT_DEPTH:
+            return snap
+        for path, p in self._walk_params(eff):
+            if path[-1] in PRESET_SKIP:
+                continue
+            e = {}
+            cls = _cls(p)
+            nd = 1
+            try:
+                nd = p.numDimensions
+            except Exception:
+                pass
+            separated = False
+            if cls in VALUE_CLASSES:
+                try:
+                    if nd > 1:
+                        e["mode"] = p.getDimensionMode().value
+                        separated = e["mode"] == MODE_SEPARATED
+                    e["values"] = list(p.getValues(self._snap_time(p)))
+                except Exception:
+                    e.pop("values", None)
+            gens = {}
+            for d in (range(nd) if separated else (0,)):
+                try:
+                    if p.getDriverParam(d)[0] is not None:
+                        continue                 # a link to another Param is not part of a preset
+                    g = p.getGeneratorEffect(d)
+                except Exception:
+                    break
+                gens[str(d)] = self._snap_source(g, depth) if _alive(g) else None
+            if gens:
+                e["gens"] = gens                 # "no generator" is a setting too
+            mods = {}
+            try:
+                for d in self._mod_dims(p, nd) or ():
+                    lst = p.getModifiersList(d)
+                    if lst is None:
+                        continue
+                    # a parent link belongs to the scene, not to the layer's settings
+                    mods[str(d)] = {"enabled": bool(lst.enabled),
+                                    "list": [self._snap_effect(m, depth + 1) for m in lst.getModifiers() if m.param("parent") is None]}
+            except Exception:
+                mods = {}
+            if mods:
+                e["mods"] = mods
+            if e:
+                e["path"] = list(path)
+                e["cls"] = cls
+                snap["params"].append(e)
+        return snap
+
+    def _same_effect(self, eff, snap):
+        """True when an applied effect is the kind a snapshot describes, so that its values can
+        simply be overwritten."""
+        try:
+            return (_alive(eff) and not isinstance(eff, (Autograph.LayerBase, Autograph.Composition)) and eff.getProjectItem() is None
+                    and eff.getDisplayName() == snap.get("name") and eff.dataType.name == snap.get("dtype")
+                    and int(eff.dataTypeArity) == int(snap.get("arity", -1)))
+        except Exception:
+            return False
+
+    def _apply_source(self, p, d, want, depth, miss):
+        """Make a value's generator what a preset wants: keep and overwrite the one that is
+        there when it is the same kind, else replace it (or remove it). A source that is a
+        project item or a layer is left alone: a preset does not carry footage."""
+        cur = p.getGeneratorEffect(d)
+        cur = cur if _alive(cur) else None
+        cur_item = None
+        if cur is not None:
+            try:
+                cur_item = cur.getProjectItem()
+            except Exception:
+                pass
+        linked = cur is not None and (cur_item is not None or isinstance(cur, (Autograph.LayerBase, Autograph.Composition)))
+        if want is None:
+            if cur is not None and not linked:      # footage and compositions stay
+                p.setGeneratorEffect(None, d, True)
+        elif "item" in want:
+            item = self._project().getItemByName(want["item"]) if want["item"] else None
+            if item is None:
+                miss.append(want.get("name") or want["item"])
+            elif cur_item is None or cur_item.getUniqueName() != want["item"]:
+                p.setGeneratorEffect(item, d, True)
+        elif "layer" in want:
+            comp = self._layers_comp()
+            layer = comp.getLayerByUniqueName(want["layer"]) if comp is not None else None
+            if layer is None or not p.canSetGeneratorEffect(layer, d):
+                miss.append(want.get("name") or want["layer"])
+            else:
+                p.setGeneratorEffect(layer, d, True)
+        else:
+            if not self._same_effect(cur, want):
+                new = self._catalog.make_like("gen", want["name"], want["dtype"], want["arity"], want.get("classIds") or ())
+                if new is None or not p.canSetGeneratorEffect(new, d):
+                    miss.append(want["name"])
+                    return
+                p.setGeneratorEffect(new, d, True)
+                cur = p.getGeneratorEffect(d)
+            self._apply_snap(cur, want, depth + 1, miss)
+
+    def _apply_mods(self, p, d, want, depth, miss):
+        """Make a value's modifier list what a preset wants. When the list already holds the
+        same effects in the same order they are overwritten in place; otherwise it is rebuilt.
+        Parent modifiers are not a preset's business and stay."""
+        self._mark_read(p)
+        lst = p.getModifiersList(d)
+        if lst is None:
+            return
+        own = [(i, m) for i, m in enumerate(lst.getModifiers()) if m.param("parent") is None]
+        snaps = want.get("list", [])
+        if len(own) == len(snaps) and all(self._same_effect(m, sn) for (_i, m), sn in zip(own, snaps)):
+            for (_i, m), sn in zip(own, snaps):
+                self._apply_snap(m, sn, depth + 1, miss)
+        else:
+            for i, _m in reversed(own):
+                lst.removeModifier(i, True)
+            for sn in snaps:
+                new = self._catalog.make_like("mod", sn["name"], sn["dtype"], sn["arity"], sn.get("classIds") or ())
+                n = lst.getNumModifiers()
+                if new is not None:
+                    lst.addModifier(new, True)
+                if new is None or lst.getNumModifiers() != n + 1:
+                    miss.append(sn["name"])
+                    continue
+                self._apply_snap(lst.getModifierAtIndex(n), sn, depth + 1, miss)
+        try:
+            if bool(lst.enabled) != bool(want.get("enabled", True)):
+                self._set_effect_enabled(lst, bool(want.get("enabled", True)))
+        except Exception:
+            pass
+
+    def _apply_snap(self, eff, snap, depth, miss):
+        """Make eff's settings those of the snapshot. Names of what could not be made or
+        found (an effect that is not installed, footage of another project) go to miss."""
+        if eff is None or depth > MAX_EFFECT_DEPTH:
+            return
+        params = dict(self._walk_params(eff))
+        for e in snap.get("params", []):
+            p = params.get(tuple(e.get("path", ())))
+            if p is None or _cls(p) != e.get("cls"):
+                continue
+            try:
+                nd = p.numDimensions
+                if "mode" in e and nd > 1 and e["mode"] in _MODES and p.getDimensionMode().value != e["mode"]:
+                    p.setDimensionMode(_MODES[e["mode"]], True)
+                for d, want in sorted(e.get("gens", {}).items()):
+                    if int(d) < nd:
+                        self._apply_source(p, int(d), want, depth, miss)
+                if "values" in e:
+                    single = nd > 1 and p.getDimensionMode() == DM.Single
+                    now = list(p.getValues(self._snap_time(p)))
+                    for d, v in enumerate(e["values"]):
+                        if d < nd and not (single and d > 0) and (d >= len(now) or now[d] != v):
+                            self._write(p, v, d)
+                for d, want in sorted(e.get("mods", {}).items()):
+                    if int(d) < nd:
+                        self._apply_mods(p, int(d), want, depth, miss)
+            except Exception:
+                log("preset: %s failed:%s%s" % ("/".join(e.get("path", [])), NL, traceback.format_exc()))
+                miss.append(e.get("path", ["?"])[-1])
+
+    @Slot(result="QVariantList")
+    def presets(self):
+        """The presets that fit what the Properties show: [{id, name, icon}]."""
+        key = self._preset_key()
+        return [{"id": p["id"], "name": p["name"], "icon": p.get("icon", "")} for p in self._presets.for_key(key)] if key else []
+
+    @Slot(str, result=str)
+    def savePreset(self, name):
+        """Save what the Properties show as a preset. An empty name gets "<Name> <n>"; a name
+        that exists for this kind of object replaces that preset. Returns the name used."""
+        key = self._preset_key()
+        if not key:
+            return ""
+        t = self._ptargets[0]
+        name = str(name or "").strip() or self._presets.free_name(key, t.getDisplayName() or "Preset")
+        snap = self._guard("savePreset", self._snap_effect, t)
+        if not snap:
+            self.message.emit("The preset could not be read.")
+            return ""
+        icon = self._focus[-1]["icon"] if self._focus else self._icon
+        if not self._presets.add(key, name, icon or "", snap):
+            self.message.emit("The preset could not be saved.")
+            return ""
+        return name
+
+    @Slot(int)
+    def applyPreset(self, pid):
+        """Apply a preset to every shown object of its kind. One undo step; what could not be
+        re-created is reported."""
+        preset = self._presets.get(pid)
+        if preset is None:
+            return
+        targets = [t for t in self._ptargets if self._preset_key(t) == preset["key"]]
+        miss = []
+
+        def run():
+            own = self._begin_macro("Apply preset %s" % preset["name"])
+            try:
+                for t in targets:
+                    self._apply_snap(t, preset["data"], 0, miss)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("applyPreset", run)
+        if not targets:
+            self.message.emit("This preset is for another kind of object.")
+        elif miss:
+            seen = []
+            for m in miss:
+                if m not in seen:
+                    seen.append(m)
+            self.message.emit("Preset applied, except: %s." % ", ".join(seen[:6]))
+        self._structural_edit()
+        self._poll()
+
+    @Slot(int)
+    def removePreset(self, pid):
+        """Delete a preset."""
+        self._presets.remove(pid)
+
+    @Slot(int, int, str)
+    def setGeneratorFromItem(self, rid, dim, item_name):
+        """Make a project item (footage, a composition) the source of the row's value, in every
+        target."""
+        row = self._rows_by_id.get(rid)
+        if self._slot_param(row) is None:
+            return
+        dim = self._dim(row, dim)
+
+        def run():
+            item = self._project().getItemByName(item_name)
+            if item is None:
+                return
+            own = self._begin_macro("Set source")
+            try:
+                for p in self._each_slot_param(row):
+                    p.setGeneratorEffect(item, dim, True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("setGeneratorFromItem", run)
+        self._structural_edit()
+
+    def _dragged_items(self, drag_text):
+        """The project items of a Project panel drag (sp_backend.items_for_drag); without a
+        Sources panel that knows them, what is selected in the Project panel."""
+        import sp_backend
+        project = self._project()
+
+        def selected():
+            return [resolve_item(project, path) for path in self._projsel.paths()]
+        return sp_backend.items_for_drag(project, drag_text, selected)
+
+    @Slot(int, int, str)
+    def dropSource(self, rid, dim, drag_text):
+        """What the drop areas call: the source is set a moment later, once the drop itself
+        is over. (Autograph rebuilds its own rows when a source changes; inside the drop's
+        handler that happens in the middle of the drag.)"""
+        QTimer.singleShot(0, lambda: self._guard("dropSource", self.setGeneratorFromDrag, rid, dim, drag_text))
+
+    @Slot(int, int, str, result=int)
+    def setGeneratorFromDrag(self, rid, dim, drag_text):
+        """A source (footage, a composition) dragged from the Sources or the Project panel
+        was dropped on a generator button: it becomes the source of that image input, for
+        every target the row stands for. Returns 1 when it was set."""
+        row = self._rows_by_id.get(rid)
+        p = self._slot_param(row)
+        if p is None:
+            return 0
+        if _dtype(p) != "Image":
+            self.message.emit("%s is not an image input: a source cannot be dropped on it." % row.static.get("label", "This value"))
+            return 0
+        items = [i for i in (self._guard("dragged items", self._dragged_items, drag_text) or [])
+                 if self._guard("item effect", i.getMainEffectInstance) is not None]
+        if not items:
+            self.message.emit("This drag holds nothing that can be a source.")
+            return 0
+        item = items[0]
+        eff = item.getMainEffectInstance()
+        comp = self._guard("layers' composition", self._layers_comp)
+        if comp is not None and isinstance(eff, Autograph.Composition) and eff.getUniqueName() == comp.getUniqueName():
+            self.message.emit("A composition cannot be the source of one of its own layers.")
+            return 0
+        self.setGeneratorFromItem(rid, dim, item.getUniqueName())
+        if len(items) > 1:
+            self.message.emit("Several items were dragged; \"%s\" is the new source." % item.getDisplayName())
+        return 1
+
+    @Slot(int, str, int, int, result=int)
+    def revealEffect(self, rid, kind, dim, index):
+        """Go to the settings of an applied generator / modifier. Returns the list index of its
+        row when the panel shows it; otherwise selects the effect in the timeline, which makes
+        it the panel's target, and returns -1."""
+        owner = self._rows_by_id.get(rid)
+        if owner is None:
+            return -1
+        for i, row in enumerate(self._model.rows):
+            s = row.static
+            if (row.kind == "effect" and s.get("owner") == rid and s.get("effKind") == kind
+                    and s.get("dim") == dim and (kind == "gen" or s.get("index") == index)):
+                chain = [row]
+                a = row.parent
+                while a is not None:
+                    chain.append(a)
+                    a = a.parent
+                for r in chain:
+                    if r.collapsed:
+                        r.collapsed = False
+                        self._collapse[r.key] = False
+                        r.static = dict(r.static, collapsed=False)
+                        self._model.touch(self._model.rows.index(r), RowModel.RowRole)
+                self._apply_visibility(refresh_all=True)
+                return i
+
+        def run():
+            """Select the effect's row in the Timeline, which makes the panel show it."""
+            p = self._slot_param(owner)
+            if p is None or self._tl is None:
+                return
+            if kind == "gen":
+                eff = p.getGeneratorEffect(dim)
+            else:
+                lst = p.getModifiersList(dim)
+                eff = lst.getModifierAtIndex(index) if lst is not None else None
+            if _alive(eff):
+                self._tl.setSelectedRows([self._tl.getRow(eff)])
+        self._guard("revealEffect", run)
+        return -1
+
+    # ------------------------------------------------------------------ Selection Overview: layer tree
+    #
+    # A second flat row model. It does not mirror the Param tree: per layer it lists Source, Mask
+    # and Transform first (each a generator / modifier slot), then "Other" with every remaining
+    # value that has a generator or modifiers. Tree rows are registered in _rows_by_id like the
+    # Properties rows, so the same slots (popups, FX toggles, setValue) serve both.
+
+    treeModel = Property(QObject, lambda self: self._tree, constant=True)
+
+    def _target_key(self, t):
+        return "%s:%s" % (_cls(t), t.getUniqueName())
+
+    def _tree_row(self, rows, kind, depth, parent, key, static, default_collapsed=False):
+        row = self._new_row(rows, kind, depth, parent, key, dict(static, defaultCollapsed=default_collapsed))
+        row.collapsed = self._collapse.get(key, default_collapsed)
+        row.static["collapsed"] = row.collapsed
+        return row
+
+    def _helper_value_row(self, label, param, static):
+        """A value row that lives in no model: it backs a control embedded in a tree row."""
+        rid = self._next_id
+        self._next_id += 1
+        static = dict(static, id=rid, kind="value", depth=0, label=label)
+        row = Row(rid, "value", 0, None, "", static)
+        row.params = [param]
+        self._rows_by_id[rid] = row
+        return row
+
+    def _is_driven(self, p, nd):
+        """True when something other than the stored value decides what a Param shows: a
+        generator, modifiers, or (where the modifier lists may not be read) a value that differs
+        from its own curve."""
+        gens, nmods = self._slot_signature(p, nd)
+        if nmods > 0 or any(n for _, n in gens):
+            return True
+        if nd > 1:
+            try:
+                t = self._ptime(p)
+                vals = list(p.getValues(t))
+                dims = (0,) if p.getDimensionMode() == DM.Single else range(nd)
+                return any(abs(float(vals[d]) - float(p.getCurve(d).getValueAtTime(t))) > 1e-9 for d in dims)
+            except Exception:
+                return False
+        return False
+
+    def _driven_params(self, container, depth=0, out=None):
+        """Value Params below ``container`` that a generator or modifier drives."""
+        if out is None:
+            out = []
+        if depth > 6:
+            return out
+        for c in _children(container):
+            try:
+                name = c.getUniqueName()
+                if not name or name in hints.HIDDEN:
+                    continue
+                cls = _cls(c)
+                if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
+                    if self._is_driven(c, c.numDimensions):
+                        out.append(c)
+                elif cls not in VALUE_CLASSES:
+                    self._driven_params(c, depth + 1, out)
+            except Exception:
+                continue
+        return out
+
+    def _tree_slot(self, rows, parent, depth, key, label, icon, p, can_gen, default_collapsed=True):
+        """A row of the layer tree for an image input or a transform (Source, Mask, Transform)."""
+        row = self._tree_row(rows, "tslot", depth, parent, key, {
+            "label": label, "icon": icon, "canGen": can_gen, "canMod": True, "nd": 1,
+            "slotType": _dtype(p)}, default_collapsed)
+        row.params = [p]
+        row.sig = self._slot_signature(p, 1)
+        return row
+
+    def _tree_modifiers(self, rows, owner, p, depth, key):
+        """The modifiers on a slot, as child rows (where the lists may be read)."""
+        mods = []
+        try:
+            for d in self._mod_dims(p, p.numDimensions) or ():
+                lst = p.getModifiersList(d)
+                mods.extend((d, j, m) for j, m in enumerate(lst.getModifiers() if lst is not None else []))
+        except Exception:
+            mods = []
+        for i, (d, j, m) in enumerate(mods):
+            name = m.getDisplayName() or m.getUniqueName()
+            row = self._tree_row(rows, "effect", depth, owner, "%s/mod%d" % (key, i), {
+                "label": name, "effKind": "mod", "dim": d, "index": j, "owner": owner.id,
+                "icon": _eff_icon("mod", m), "leaf": True})
+            row.effects = [m]
+            # Image inputs of the modifier (a blur's mask, a merge's foreground) are slots too.
+            for c in self._guard("modifier params", m.getParams) or []:
+                try:
+                    if _dtype(c) == "Image" and _cls(c) not in VALUE_CLASSES and c.getUniqueName():
+                        row.static["leaf"] = False
+                        sub_key = "%s/mod%d/%s" % (key, i, c.getUniqueName())
+                        sub = self._tree_slot(rows, row, depth + 1, sub_key,
+                                              c.getDisplayName() or c.getUniqueName(),
+                                              "image://plugin-res/com.leftangle.AppLib/Icons/Params/Image_Raster", c, True)
+                        before = len(rows)
+                        if depth < 40:
+                            self._tree_modifiers(rows, sub, c, depth + 2, sub_key)
+                        sub.static["leaf"] = len(rows) == before
+                except Exception:
+                    continue
+
+    def _tree_param(self, rows, parent, depth, key, p):
+        """A row of the layer tree for another value that carries a generator or modifiers (the
+        "Other" group)."""
+        nd = p.numDimensions
+        cls = _cls(p)
+        icon = "Params/Numeric" if cls in NUMERIC_CLASSES else ("Params/String" if cls == "StringParamBase" else "Params/Types/Param_Type_Checkbox")
+        row = self._tree_row(rows, "tparam", depth, parent, key, {
+            "label": p.getDisplayName() or p.getUniqueName(),
+            "icon": "image://plugin-res/com.leftangle.AppLib/Icons/" + icon,
+            "canGen": True, "canMod": True, "nd": nd, "leaf": nd > 1,
+            "dimLabels": hints.dim_labels(p.getUniqueName(), p.getDisplayName(), nd, "")}, True)
+        row.params = [p]
+        row.sig = self._slot_signature(p, nd)
+        self._tree_modifiers(rows, row, p, depth + 1, key)
+        row.static["leaf"] = not any(r.parent is row for r in rows)
+        return row
+
+    def _strip_blend_choices(self, blend):
+        """The blend modes as the Outliner (and the Timeline) lists them: SourceOver is
+        called "Normal" and comes first."""
+        out = [dict(c, label="Normal") if c["id"] == "SourceOver" and not c["sep"] else c for c in self._choices(blend)]
+        normal = [c for c in out if c["id"] == "SourceOver" and not c["sep"]]
+        return normal + [c for c in out if not (c["id"] == "SourceOver" and not c["sep"])]
+
+    def _tree_layer(self, rows, layer, index):
+        """The rows of one selected layer in the layer tree: its strip (with blend mode and
+        opacity as helper rows that are edited like any value), its Source, Mask and Transform
+        slots with their modifiers, and the other values that are driven by something."""
+        key = "tree/" + self._target_key(layer)
+        icons = "image://plugin-res/com.leftangle.AppLib/Icons/"
+        static = {"label": layer.getDisplayName(), "index": index, "isLayer2D": True}
+        blend = _child(layer, "blendMode")
+        opacity = _child(layer, "opacity")
+        helpers = {}
+        if blend is not None:
+            helpers["blend"] = self._helper_value_row("Blend mode", blend, {
+                "editor": "choice", "nd": 1, "choices": self._strip_blend_choices(blend)})
+            static["blendRow"] = helpers["blend"].static
+        if opacity is not None:
+            h = dict(hints.numeric_hint("opacity", "", 1), editor="num", nd=1, dimLabels=[""], showRange=False)
+            helpers["opacity"] = self._helper_value_row("Opacity", opacity, h)
+            static["opacityRow"] = helpers["opacity"].static
+        row = self._tree_row(rows, "tlayer", 0, None, key, static)
+        row.effects = [layer]
+        row.params = [helpers.get("blend"), helpers.get("opacity")]   # helper Rows, not Params
+        enable3d = False
+        try:
+            enable3d = bool(layer.param("enable3D").getValues(INV)[0])
+        except Exception:
+            pass
+        slots = (("source", "Source", "Params/Generators_Button", True),
+                 ("mask", "Mask", "Layer/Enable_Mask", True),
+                 ("transform3D" if enable3d else "transform", "Transform", "Params/Transform", True))
+        claimed = set()
+        for name, label, icon, can_gen in slots:
+            p = _child(layer, name)
+            if p is None:
+                continue
+            claimed.add(name)
+            has_mods = False
+            try:
+                has_mods = p.getModifiersList(0).getNumModifiers() > 0
+            except Exception:
+                pass
+            slot = self._tree_slot(rows, row, 1, "%s/%s" % (key, name), label, icons + icon, p, can_gen,
+                                   default_collapsed=not (name == "source" and has_mods))
+            if name == "source":
+                row.static["sourceRow"] = slot.id
+            self._tree_modifiers(rows, slot, p, 2, "%s/%s" % (key, name))
+            slot.static["leaf"] = not any(r.parent is slot for r in rows)
+        # Everything else that is driven goes under "Other".
+        other = []
+        for form in self._guard("layer forms", layer.getForms) or []:
+            for top in _children(form):
+                try:
+                    tname = top.getUniqueName()
+                    if tname in ("source", "mask") or tname == ("transform" if enable3d else "transform3D"):
+                        continue
+                    cls = _cls(top)
+                    if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
+                        if self._is_driven(top, top.numDimensions):
+                            other.append(top)
+                    elif cls not in VALUE_CLASSES:
+                        self._driven_params(top, 0, other)
+                except Exception:
+                    continue
+        if other:
+            group = self._tree_row(rows, "tgroup", 1, row, key + "/other", {"label": "Other"})
+            for dp in other:
+                self._tree_param(rows, group, 2, "%s/other/%s" % (key, dp.getUniqueName()), dp)
+        return tuple(dp.getUniqueName() for dp in other)
+
+    def _build_tree(self):
+        """Build the layer tree of the Selection Overview: the selected layers, top layer first."""
+        rows = []
+        self._tree_other_sig = {}
+        order = list(enumerate(self._targets))
+
+        def sort_key(pair):
+            t = pair[1]
+            try:
+                return -t.getIndexInComposition() if isinstance(t, Autograph.LayerBase) else 0
+            except Exception:
+                return 0
+        order.sort(key=sort_key)
+        for index, t in order:
+            if not _alive(t) or self._target_key(t) in self._tree_hidden:
+                continue
+            if isinstance(t, Autograph.Layer2D):
+                sig = self._guard("tree layer", self._tree_layer, rows, t, index)
+                self._tree_other_sig[self._target_key(t)] = sig
+            else:
+                row = self._tree_row(rows, "tlayer", 0, None, "tree/" + self._target_key(t), {
+                    "label": t.getDisplayName(), "index": index, "isLayer2D": False, "leaf": True})
+                row.effects = [t]
+                row.params = [None, None]
+        self._tree.reset(rows)
+        self._apply_tree_visibility(refresh_all=True)
+
+    def _apply_tree_visibility(self, refresh_all=False):
+        """Hide the tree rows that sit below a folded row."""
+        for i, row in enumerate(self._tree.rows):
+            hidden = False
+            a = row.parent
+            while a is not None:
+                if a.collapsed:
+                    hidden = True
+                    break
+                a = a.parent
+            if hidden != row.hidden:
+                row.hidden = hidden
+                self._tree.touch(i, RowModel.HiddenRole)
+            if refresh_all and not hidden and self._refresh_tree_row(row):
+                self._tree.touch(i, RowModel.StateRole)
+
+    def _tags(self, p, nd):
+        """Icons of the modifiers on a slot, shown next to its name. Only read where it is safe."""
+        out = []
+        try:
+            for d in self._mod_dims(p, nd) or ():
+                lst = p.getModifiersList(d)
+                for i, m in enumerate(lst.getModifiers() if lst is not None else []):
+                    name = m.getDisplayName()
+                    out.append({"name": name, "icon": _eff_icon("mod", m), "enabled": bool(m.enabled),
+                                "dim": d, "index": i, "selected": self._tag_selected(m)})
+        except Exception:
+            pass
+        return out
+
+    def _lists_enabled(self, p, nd):
+        """The FX switch of a value: whether its modifier list(s) are on."""
+        try:
+            for d in self._mod_dims(p, nd) or ():
+                lst = p.getModifiersList(d)
+                if lst is not None and not bool(lst.enabled):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _tree_state(self, row):
+        """What a tree row shows right now: a layer's switches and values, or a slot's
+        generator, tags and FX state."""
+        if row.kind == "tlayer":
+            t = row.effects[0]
+            if not _alive(t):
+                return None
+            state = {"name": t.getDisplayName(), "primary": bool(self._targets) and t is self._targets[0],
+                     "color": "#808080", "number": ""}
+            if isinstance(t, Autograph.LayerBase):
+                try:
+                    comp = self._tl.activeComposition if self._tl is not None else None
+                    total = comp.getNumLayers() if comp is not None else 0
+                    state["number"] = "%03d" % (total - t.getIndexInComposition()) if total else ""
+                    c = t.param("uiColor").getValues(INV)
+                    state["color"] = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v * 255)))) for v in c[:3])
+                    for flag in ("visible", "solo", "locked", "enable3D"):
+                        fp = t.param(flag)
+                        state[flag] = bool(fp.getValues(INV)[0]) if fp is not None else False
+                except Exception:
+                    pass
+            for name, helper in zip(("blend", "opacity"), row.params):
+                if helper is not None:
+                    hs = self._value_state(helper)
+                    if hs is None:
+                        return None
+                    helper.state = hs
+                    state[name] = hs
+            src = self._rows_by_id.get(row.static.get("sourceRow", -1))
+            if src is not None and src.params and _alive(src.params[0]):
+                gens, _ = self._slot_signature(src.params[0], 1)
+                names = [n for _, n in gens if n]
+                state["gen"] = names[0] if names else ""
+                state["genIcon"] = (effect_icon("gen", names[0], "Image") or
+                                    source_icon(self._guard("source", src.params[0].getGeneratorEffect, 0))) if names else ""
+            return state
+        if row.kind in ("tslot", "tparam"):
+            p = row.params[0]
+            if not _alive(p):
+                return None
+            nd = row.static.get("nd", 1)
+            state = {}
+            self._slot_state(row, p, nd, state)
+            tags = self._tags(p, nd)
+            state["tags"] = tags
+            state["fx"] = self._lists_enabled(p, nd)
+            if row.kind == "tparam":
+                state["driven"] = self._is_driven(p, nd)
+            return state
+        if row.kind == "effect":
+            eff = row.effects[0]
+            if not _alive(eff):
+                return None
+            return {"enabled": bool(eff.enabled),
+                    "selected": row.static.get("effKind") == "mod" and self._tag_selected(eff)}
+        return {}
+
+    def _refresh_tree_row(self, row):
+        """Read a tree row's state again. True when it changed; a vanished object asks for a
+        rebuild."""
+        try:
+            state = self._tree_state(row)
+        except Exception:
+            log("tree state of %r failed:\n%s" % (row.static.get("label"), traceback.format_exc()))
+            state = row.state
+        if state is None:
+            self._rebuild_wanted = True
+            return False
+        if state != row.state:
+            row.state = state
+            return True
+        return False
+
+    def _refresh_tree_states(self):
+        """Refresh the visible tree rows. Every tenth tick it also checks whether a value
+        started or stopped being driven outside the panel, which changes the tree's rows."""
+        if not self._show_overview:
+            return
+        for i, row in enumerate(self._tree.rows):
+            if not row.hidden and self._refresh_tree_row(row):
+                self._tree.touch(i, RowModel.StateRole)
+        # Now and then, look for values that became driven (or stopped being) elsewhere.
+        self._tree_scan_ticks += 1
+        if self._tree_scan_ticks >= 10:
+            self._tree_scan_ticks = 0
+            for row in self._tree.rows:
+                if row.kind != "tlayer" or not row.static.get("isLayer2D"):
+                    continue
+                layer = row.effects[0]
+                if not _alive(layer):
+                    continue
+                names = []
+                for form in layer.getForms():
+                    for top in _children(form):
+                        tname = top.getUniqueName()
+                        if tname in ("source", "mask"):
+                            continue
+                        cls = _cls(top)
+                        if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
+                            if self._is_driven(top, top.numDimensions):
+                                names.append(tname)
+                        elif cls not in VALUE_CLASSES:
+                            names.extend(d.getUniqueName() for d in self._driven_params(top))
+                if tuple(names) != self._tree_driven_sig.get(self._target_key(layer)):
+                    known = self._target_key(layer) in self._tree_driven_sig
+                    self._tree_driven_sig[self._target_key(layer)] = tuple(names)
+                    if known:
+                        self._rebuild_wanted = True
+
+    @Slot(int)
+    def toggleTreeCollapsed(self, rid):
+        """Fold or unfold a row of the layer tree."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row not in self._tree.rows:
+            return
+        row.collapsed = not row.collapsed
+        self._collapse[row.key] = row.collapsed
+        row.static = dict(row.static, collapsed=row.collapsed)
+        self._tree.touch(self._tree.rows.index(row), RowModel.RowRole)
+        self._apply_tree_visibility(refresh_all=True)
+
+    @Slot(int)
+    def toggleTreeShown(self, index):
+        """A chip was clicked: show or hide that item in the tree."""
+        if not (0 <= index < len(self._targets)):
+            return
+        key = self._target_key(self._targets[index])
+        if key in self._tree_hidden:
+            self._tree_hidden.discard(key)
+        else:
+            self._tree_hidden.add(key)
+        self._guard("build tree", self._build_tree)
+        self._refresh_overview(force=True)
+
+    @Slot(int)
+    def stepPrimary(self, direction):
+        """The arrows in the overview header: show the previous / next selected item's properties."""
+        n = len(self._targets)
+        if n < 2:
+            return
+        order = sorted(range(n), key=lambda i: self._overview_order(self._targets[i]))
+        pos = order.index(0)
+        self.setPrimary(order[(pos + (1 if direction > 0 else -1)) % n])
+
+    def _overview_order(self, t):
+        try:
+            return -t.getIndexInComposition() if isinstance(t, Autograph.LayerBase) else 0
+        except Exception:
+            return 0
+
+    @Slot(int, bool)
+    def setLayer3D(self, index, enabled):
+        """The 2D / 3D switch on a layer's strip."""
+        if not (0 <= index < len(self._targets)):
+            return
+
+        def run():
+            p = self._targets[index].param("enable3D")
+            if p is not None:
+                p.setValue(bool(enabled), INV, 0, True)
+        self._guard("setLayer3D", run)
+        self._structural_edit()
+
+    # ------------------------------------------------------------------ custom tabs and parameters
+    #
+    # Autograph lets the user add tabs and parameters to an Effect whose supportsCustomParams()
+    # is True (today: compositions). The Inspector's "+" tab and "Add parameter" menu are
+    # reproduced with Effect.createAndAppendForm / FormParam.createAndAddParam.
+
+    PARAM_TYPES = [("NumericParam", "Number"), ("Numeric2DParam", "2D Number"), ("Numeric3DParam", "3D Number"),
+                   ("CheckBoxParam", "Checkbox"), ("ComboBoxParam", "Drop-Down Menu"), ("ColorParam", "Color"),
+                   ("TextFieldParam", "Text"), ("TimeParam", "Time"), ("FileParam", "File"),
+                   ("RectParam", "Rectangle"), ("ImageParam", "Image"), ("GradientParam", "Gradient"),
+                   ("AudioParam", "Audio"), ("LinkParam", "Layer Reference"), ("GeomGroup2DParam", "Path Group"),
+                   ("AffineTransform2DParam", "2D Transform"), ("AffineTransform3DParam", "3D Transform"),
+                   ("Scene3DParam", "3D Scene"), ("CameraParam", "Camera"), ("FormGroupParam", "Group")]
+    BUILTIN_FORMS = {"_mainForm", "renderParams", "colorManagementForm"}
+
+    canCustomize = Property(bool, lambda self: self._can_customize, notify=tabsChanged)
+    paramTypes = Property("QVariantList", lambda self: [{"id": i, "label": l} for i, l in Backend.PARAM_TYPES], constant=True)
+
+    def _form_of_tab(self, tab_id):
+        if not tab_id.startswith("form:") or not self._targets:
+            return None
+        return self._targets[0].getFormByName(tab_id[5:])
+
+    @Slot()
+    def addTab(self):
+        """Add a custom tab to the shown object (compositions take custom tabs and parameters)."""
+        def run():
+            form = self._targets[0].createAndAppendForm(-1, True)
+            self._active_tabs = ["form:" + form.getUniqueName()]
+        if self._targets and self._can_customize:
+            self._guard("addTab", run)
+            self._rebuild_wanted = True
+            self._poll()
+
+    @Slot(str, str)
+    def renameTab(self, tab_id, name):
+        """Rename a custom tab."""
+        def run():
+            form = self._form_of_tab(tab_id)
+            if form is not None and name.strip():
+                form.setDisplayName(name.strip())
+        self._guard("renameTab", run)
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot(str)
+    def removeTab(self, tab_id):
+        """Remove a custom tab with its parameters; Autograph's own tabs cannot be removed."""
+        def run():
+            form = self._form_of_tab(tab_id)
+            if form is not None and form.getUniqueName() not in Backend.BUILTIN_FORMS:
+                self._targets[0].removeForm(form, True)
+                if tab_id in self._active_tabs:
+                    self._active_tabs.remove(tab_id)
+        self._guard("removeTab", run)
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot(str, str)
+    def addParam(self, tab_id, plugin_id):
+        """Add a parameter of the chosen type to a custom tab."""
+        def run():
+            form = self._form_of_tab(tab_id)
+            if form is None:
+                return
+            label = dict(Backend.PARAM_TYPES).get(plugin_id, plugin_id)
+            form.createAndAddParam(plugin_id, label, True)
+        try:
+            run()
+        except Exception as e:
+            log("addParam failed:\n" + traceback.format_exc())
+            self.message.emit("Could not add the parameter: %s" % e)
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot("QVariantList")
+    def removeParams(self, rids):
+        """Delete key: remove the selected custom parameters in one undo step."""
+        pairs = [self._custom_owner(self._rows_by_id.get(int(r))) for r in rids]
+        pairs = [(f, p) for f, p in pairs if f is not None and p is not None]
+        if not pairs:
+            return
+
+        def run():
+            """Remove the selected custom parameters, as one undo step."""
+            own = len(pairs) > 1 and self._begin_macro("Remove parameters")
+            try:
+                for form, p in pairs:
+                    form.removeParam(p, True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("removeParams", run)
+        self._rebuild_wanted = True
+        self._poll()
+
+    def _custom_owner(self, row):
+        """(form, param) when the row is a top-level parameter of a custom tab."""
+        tab_id = row.static.get("customTab") if row is not None else None
+        if not tab_id or not row.params or not _alive(row.params[0]):
+            return None, None
+        return self._form_of_tab(tab_id), row.params[0]
+
+    @Slot(int, str)
+    def renameParam(self, rid, name):
+        """Rename a custom parameter."""
+        def run():
+            form, p = self._custom_owner(self._rows_by_id.get(rid))
+            if p is not None and name.strip():
+                p.setDisplayName(name.strip())
+        self._guard("renameParam", run)
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot(int)
+    def removeParam(self, rid):
+        """Remove one custom parameter."""
+        def run():
+            form, p = self._custom_owner(self._rows_by_id.get(rid))
+            if form is not None and p is not None:
+                form.removeParam(p, True)
+        self._guard("removeParam", run)
+        self._rebuild_wanted = True
+        self._poll()
+
+    # ------------------------------------------------------------------ test hook
+
+    @Slot(result="QVariantList")
+    def debugRows(self):
+        """Plain snapshot of the rows, for the smoke test."""
+        return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
+                 "hidden": r.hidden, "state": r.state, "editor": r.static.get("editor", ""),
+                 "subDim": r.static.get("subDim", -1), "hasKids": bool(r.static.get("hasKids")),
+                 "separated": bool(r.static.get("separated")), "parent": r.parent.id if r.parent else -1,
+                 "tabs": [t["label"] for t in r.static.get("tabs", [])], "icon": r.static.get("icon", ""),
+                 "isColor": bool(r.static.get("isColor")), "nd": r.static.get("nd", 1), "collapsed": bool(r.collapsed),
+                 "nativePath": list(r.static.get("nativePath") or []),
+                 "chans": list(r.static.get("chans") or [])}
+                for r in self._model.rows]
+
+    @Slot(result="QVariantList")
+    def debugTree(self):
+        """Plain snapshot of the layer tree, for the smoke test."""
+        return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
+                 "hidden": r.hidden, "state": r.state} for r in self._tree.rows]
+
+    @Slot()
+    def refreshNow(self):
+        """Poll now instead of on the next tick (used by the tests)."""
+        self._poll()

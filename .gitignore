@@ -1,0 +1,34 @@
+# Only the plugin itself is published: plugins/autograph_4d, the README with its pictures
+# (readme_assets) and, once it exists, the LICENSE. Everything else in this folder is internal
+# working material (notes, mockups, probes, test scripts, tools) and stays out of the
+# repository.
+#
+# The rules below ignore everything at the top level and then let those few paths back in.
+# To publish something else later, add a "!/name" line for it.
+
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/LICENSE.*
+!/readme_assets/
+!/plugins/
+
+# inside plugins/, only the plugin's own folder
+/plugins/*
+!/plugins/autograph_4d/
+
+# never, wherever they turn up
+__pycache__/
+*.py[cod]
+*.log
+*.bak
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.claude/

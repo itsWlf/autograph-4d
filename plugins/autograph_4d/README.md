@@ -1,0 +1,40 @@
+# The plugin's code
+
+All panels of Autograph 4D are one Autograph start-up plugin. Autograph runs `init.py` of every folder in `Documents\Maxon\Autograph\Python` when it starts; this folder is the one to copy there. The folder's name is also part of the names of the files the plugin writes (its log, the presets, the cache), so keep it as it is.
+
+For what the panels do and how to install them, see the [README at the top of the repository](../../README.md).
+
+## How it is built
+
+- **Python + QML.** Each panel is an `Autograph.CustomPanel` registered in `init.py`. A panel owns a backend object (a `QObject`) and hands it to its QML file as `backend`. The QML draws; the backend reads and edits the project through the `Autograph` Python module.
+- **Polling, not callbacks.** A backend polls the selection and the visible rows on a timer (120 ms). Callbacks handed to Autograph cannot be unregistered and must outlive everything they touch, so they are avoided.
+- **A flat row model.** Trees are flattened into one list model (`RowModel` in `ap_backend.py`). Each row is a dict that is set once (`static`) plus a state dict that is refreshed; nothing is cached across a change of structure.
+- **Autograph's own panels as engines.** What the Python API cannot do is done by finding the QML items of the built-in panels in the window and calling their functions. That is why those panels must be in the workspace. The bridges are `RqNativeBridge.qml`, `SpNativeBridge.qml`, `OlNativeMenu.qml`, `OlDropArea.qml` and `NativeParam.qml`.
+- **UI scale.** Every pixel size in QML is multiplied by `UICore.Theme.guiScaleFactor` (`u`).
+
+## Files
+
+| File | Role |
+|---|---|
+| `init.py` | Registers the panels and puts them in the "Autograph 4D" sub-menu. Holds the rules that keep Autograph from crashing on quit (module-level factories, live-panel list, close hooks) |
+| `ap_backend.py` / `qml/Main.qml` | **Attributes**: selection sources, Properties rows, edit slots, generators and modifiers, the layer tree, custom tabs, presets |
+| `ol_backend.py` / `qml/Outliner.qml` | **Outliner**: layers, parent tree, bars, keyframe rows, selection and time through the Timeline panel |
+| `rq_backend.py` / `qml/RenderQueue.qml` | **Render Queue**: entries, outputs and folders, kept in step with Autograph's render manager |
+| `sp_backend.py` / `qml/Sources.qml` | **Sources**: project items as a tree with an order of its own |
+| `tp_backend.py` / `qml/ToolPanel.qml` | **Tool Settings** (switched off, see below) |
+| `ap_native.py` | Finds Autograph's own QML items in the window |
+| `ap_projsel.py` | Reads the Project panel's selection (there is no API for it) |
+| `ap_catalog.py`, `ap_icons.py` | Names and icons of generators and modifiers |
+| `ap_hints.py` | What the API does not tell: tab grouping, units, ranges, dimension labels, tabs per effect |
+| `ap_presets.py`, `rq_presets.py` | The preset files |
+| `ap_store.py` | Packs what a panel keeps in the workspace and project files into numbers (Autograph loses text there) |
+| `ap_log.py` | `log()`: writes to Autograph's log and to the plugin's own log file |
+| `qml/components/` | Shared pieces: rows, popups, small controls, and the bridges to the built-in panels |
+| `qml/icons/` | The plugin's own icons; all others are Autograph's |
+
+## Things to know before changing it
+
+- **Python changes need an Autograph restart.**
+- **Keep Autograph objects referenced.** A Python wrapper that is collected while Autograph still uses the object can crash it. The same goes for QML: an object that a native function returns to our QML becomes the QML engine's to delete, so the bridges pin such objects or avoid keeping them.
+- **Never hand Autograph a text in a panel's saved state.** Autograph 2027.0 gives every text value from `saveInWorkspace` / `saveInProject` back as random bytes, and can end over one when a workspace is loaded. `init.py` therefore packs each backend's state into numbers (`ap_store.py`); a backend's `save_state` / `save_project` may hold any plain values, as long as they go through there.
+- **The Tool Settings panel** is only registered when the environment variable `AG4D_TOOL_PANEL` is `1` (`TOOL_PANEL_ENABLED` in `init.py`).

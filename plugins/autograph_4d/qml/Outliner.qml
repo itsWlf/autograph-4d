@@ -1,0 +1,1653 @@
+// Outliner panel: an alternative to Autograph's Timeline.
+// Left: the composition's layers as a tree (children sit below the layer they are parented
+// to) with the timeline's switches. Right: a strip per layer on the time axis; an opened key
+// folder adds a row per keyframed parameter. Created by init.py with
+// createWithInitialProperties({backend}); all logic is ol_backend.Backend.
+//
+// Time to pixels is done here (tx / xt) from backend.viewStart / viewEnd. Dragging is
+// handled by one MouseArea per row that stays alive while the row's state changes; the
+// strips and keyframes themselves are plain rectangles rebuilt on every change.
+//
+// Mouse rules of a row: the colour dot and the name (with some padding) select the layer and
+// start a drag in the tree; a strip or a keyframe is picked up directly; every other spot
+// starts a rectangle selection (layers, or keyframes when the rectangle covers some).
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.impl
+import QtQuick.Layouts
+import com.leftangle.UICore 1.0 as UICore
+import "components"
+
+Rectangle {
+    id: root
+    objectName: "outlinerRoot"
+
+    required property QtObject backend      // ol_backend.Backend
+
+    property real debugWidth: 0             // test hook: lay out at this width (0 = off)
+
+    readonly property real u: UICore.Theme.guiScaleFactor
+    readonly property real contentWidth: debugWidth > 0 ? Math.min(debugWidth, width) : width
+    readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
+
+    readonly property color barColor: "#181818"
+    readonly property color buttonColor: "#444444"
+    readonly property color listColor: "#151515"
+    readonly property color stripeColor: "#1c1c1c"
+    readonly property color keyRowColor: "#101010"
+    readonly property color selectColor: "#183952"
+    readonly property color fieldColor: "#080808"
+    readonly property color fieldHoverColor: "#1d1d1d"
+    readonly property color fieldBorderColor: "#2c2c2c"
+    readonly property color lineColor: "#3a3a3a"
+    readonly property color playheadColor: "#3b7fd9"
+
+    readonly property real rowHeight: 28 * u
+    readonly property real treeWidth: Math.max(370 * u, Math.min(contentWidth - 120 * u, contentWidth * backend.split))
+    readonly property real switchesWidth: 266 * u       // type, blend icon, blend + opacity, 2D/3D, eye, solo, lock
+    readonly property real stripX: treeWidth + splitter.width
+    readonly property real stripWidth: Math.max(10, contentWidth - stripX)
+    readonly property real span: Math.max(0.001, backend.viewEnd - backend.viewStart)
+    readonly property real pxPerSec: stripWidth / span
+
+    function pad2(n) { return (n >= 0 && n < 10 ? "0" : "") + n }
+    function tx(t) { return (t - backend.viewStart) * pxPerSec }
+    function xt(x) { return backend.viewStart + x / pxPerSec }
+
+    // Dragging layers in the tree.
+    property bool dragging: false
+    property int dragUid: -1
+    property int dropRow: -1            // row id that shows the mark
+    property int dropTarget: -1         // layer uid told to the backend
+    property string dropWhere: ""
+
+    color: listColor
+    clip: true
+
+    Binding { target: root.backend; property: "active"; value: root.visible }
+
+    function focusList() { list.forceActiveFocus() }
+
+    // "up" / "down" / "left" / "right" for an arrow key without Ctrl or Alt, else "".
+    function arrowKey(event) {
+        if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier))
+            return ""
+        var k = event.key === Qt.Key_Up ? "up" : (event.key === Qt.Key_Down ? "down"
+              : (event.key === Qt.Key_Left ? "left" : (event.key === Qt.Key_Right ? "right" : "")))
+        return (k === "left" || k === "right") && !backend.hasSelection() ? "" : k
+    }
+
+    // Whether the list handles this key itself (asked before Autograph's shortcuts get it).
+    function ownKey(event) {
+        var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+        return arrowKey(event) !== "" || event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
+            || event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2
+            || (ctrl && event.key === Qt.Key_A)
+    }
+
+    // A tree drag moved to height y of the list: find the row under it and where a drop would go.
+    // The middle of a layer's row means "make it a child of this layer", the upper and lower edge
+    // "place it above / below"; below the last row is the end of the list.
+    function dragMoved(y) {
+        var cy = y + list.contentY
+        var i = list.indexAt(10, cy)
+        var item = i >= 0 ? list.itemAtIndex(i) : null
+        if (!item) {
+            var last = list.count > 0 && y > 0 ? list.itemAtIndex(list.count - 1) : null
+            dropRow = last ? last.row.id : -1
+            dropTarget = -1
+            dropWhere = last ? "end" : ""
+            return
+        }
+        if (item.row.kind !== "layer" || item.row.uid === dragUid) {
+            dropWhere = ""
+            dropRow = -1
+            return
+        }
+        var rel = (cy - item.y) / Math.max(1, item.height)
+        dropRow = item.row.id
+        dropTarget = item.row.uid
+        // the middle four sixths of a row mean "make it a child"
+        dropWhere = rel < 1 / 6 ? "before" : (rel > 5 / 6 ? "after" : "into")
+    }
+
+    // Rectangle selection, in the coordinates of `content`. Started by whatever MouseArea got
+    // the press on an empty spot; that area keeps reporting the mouse until the release.
+    property bool marquee: false
+    property bool marqueeMoved: false
+    property bool marqueeCtrl: false
+    property real mx0: 0
+    property real my0: 0
+    property real mx1: 0
+    property real my1: 0
+
+    // A press outside a layer's name: it may become a selection rectangle (over layers or over
+    // keyframes).
+    function marqueeBegin(item, x, y, ctrl) {
+        var q = item.mapToItem(content, x, y)
+        mx0 = q.x; my0 = q.y; mx1 = q.x; my1 = q.y
+        marqueeCtrl = ctrl
+        marqueeMoved = false
+        focusList()
+    }
+
+    // The mouse moved with the button down. After a few pixels it is a rectangle: the layer rows it
+    // covers, and the keyframes inside it, are sent to the backend on every move.
+    function marqueeMove(item, x, y) {
+        var q = item.mapToItem(content, x, y)
+        mx1 = q.x; my1 = q.y
+        if (!marqueeMoved && (Math.abs(mx1 - mx0) > 4 || Math.abs(my1 - my0) > 4)) {
+            marqueeMoved = true
+            marquee = true
+            backend.marqueeBegin(marqueeCtrl)
+        }
+        if (!marquee)
+            return
+        var top = Math.min(my0, my1) - list.y + list.contentY
+        var bottom = Math.max(my0, my1) - list.y + list.contentY
+        var t0 = xt(Math.min(mx0, mx1) - stripX)
+        var t1 = xt(Math.max(mx0, mx1) - stripX)
+        var pad = 5 * u / pxPerSec
+        var uids = [], keys = []
+        for (var i = 0; i < list.count; ++i) {
+            var it = list.itemAtIndex(i)
+            if (!it || it.y + it.height < top || it.y > bottom)
+                continue
+            if (it.row.kind === "layer") {
+                uids.push(it.row.uid)
+            } else {
+                var times = it.st.times ? it.st.times : []
+                var hit = []
+                for (var k = 0; k < times.length; ++k)
+                    if (times[k] >= t0 - pad && times[k] <= t1 + pad)
+                        hit.push(times[k])
+                if (hit.length)
+                    keys.push([it.row.id, hit])
+            }
+        }
+        backend.marqueeSelect(uids, JSON.stringify(keys))
+    }
+
+    // The button was let go: finish the rectangle, or, if the mouse never moved, treat it as a
+    // click on empty space.
+    function marqueeEnd() {
+        if (marquee)
+            backend.marqueeEnd()
+        else if (!marqueeCtrl)
+            backend.clearSelection()     // a plain click on an empty spot
+        marquee = false
+        marqueeMoved = false
+    }
+
+    // The plus: the kinds of layer of the Timeline's own "new layer" menu
+    // (backend.nativeAddButton is that button), in an order of our own. An entry of that menu
+    // has entryID, text, icon and trigger(); it is addressed by its place in the menu
+    // ("7/2" = third entry of the eighth), and found by its entryID.
+    readonly property Item addButton: backend.nativeAddButton
+
+    // The add-layer list, in the panel's own order. A string is the entryID of one entry of
+    // Autograph's menu ([id, n]: the n-th with that id, both adjustment layers share one);
+    // {label, items} is a list beside the entry, made of generators (entryID = their plug-in ID
+    // without the prefix below); {menu} is one of Autograph's own sub-menus, kept as it is.
+    // Whatever Autograph offers and this plan does not name ends up under "More".
+    readonly property string addGenPrefix: "com.leftangle.AppLib."
+    readonly property var addPlan: [
+        "newEmptyLayer", ["newAdjustmentLayer", 0], ["newAdjustmentLayer", 1], "-",
+        addGenPrefix + "ShapeLayerRenderEffect",
+        { label: "Shape", items: ["ConstantGenerator", "GradientGenerator", "CircleGenerator", "PolygonGenerator", "GridGenerator", "NoiseGenerator"] },
+        addGenPrefix + "Designer",
+        { label: "Generator", items: ["Instancer", "ShadertoyGenerator", "SpectrumToImageGenerator"] },
+        addGenPrefix + "GetLayerImageGenerator",
+        { label: "Utility", items: ["SwitchGenerator", "ReadImageEffect", "TransformToVectorsModifier", "TransitionGenerator"] }, "-",
+        "newCameraLayer", "newSceneLayer", "newMaterialLayer", { menu: "newLightMenu" }, { menu: "newMeshMenu" } ]
+
+    // Every entry of Autograph's menu: [{eid, id, label, icon, kids, used}]
+    function addNative(model, path, out) {
+        var e = model ? model.entries : null
+        for (var i = 0; e && i < e.length && out.length < 300; ++i) {
+            var x = e[i]
+            var item = { eid: String(x.entryID), id: path + i, label: String(x.text),
+                         icon: x.icon && x.icon.source ? String(x.icon.source) : "", kids: [], used: false }
+            if (x.entries !== undefined && x.entries && x.entries.length > 0)
+                addNative(x, path + i + "/", item.kids)
+            out.push(item)
+        }
+        return out
+    }
+
+    // The add-layer list. The entries are the Timeline's own (read from its "new layer" button),
+    // put into the order and groups that addPlan describes; an entry the plan does not know goes to
+    // the end, so that nothing Autograph adds later is lost.
+    function addMenuEntries() {
+        var all = addButton && addButton.model ? addNative(addButton.model, "", []) : []
+        // The entry of the Timeline's menu with this entryID (the nth, where several share one),
+        // marked as used.
+        function take(eid, nth) {
+            var n = nth === undefined ? 0 : nth
+            for (var i = 0; i < all.length; ++i) {
+                if (all[i].eid === eid && n-- === 0) {
+                    all[i].used = true
+                    return all[i]
+                }
+            }
+            return null
+        }
+        function leaf(x) { return { id: x.id, label: x.label, icon: x.icon, sep: false, sub: [] } }
+        var out = []
+        function line() {
+            if (out.length > 0 && !out[out.length - 1].sep)
+                out.push({ id: "", label: "", icon: "", sep: true, sub: [] })
+        }
+        for (var k = 0; k < addPlan.length; ++k) {
+            var p = addPlan[k]
+            if (p === "-") {
+                line()
+            } else if (typeof p === "string" || Array.isArray(p)) {
+                var x = Array.isArray(p) ? take(p[0], p[1]) : take(p)
+                if (x)
+                    out.push(leaf(x))
+            } else if (p.menu) {
+                var m = take(p.menu)
+                if (m && m.kids.length > 0)
+                    out.push({ id: "sub:" + m.eid, label: m.label, icon: m.icon, sep: false, sub: m.kids.map(leaf) })
+            } else {
+                var sub = []
+                for (var j = 0; j < p.items.length; ++j) {
+                    var y = take(addGenPrefix + p.items[j])
+                    if (y)
+                        sub.push(leaf(y))
+                }
+                if (sub.length > 0)
+                    out.push({ id: "sub:" + p.label, label: p.label, icon: sub[0].icon, sep: false, sub: sub })
+            }
+        }
+        // what this plan does not name: a later Autograph, a generator of another plug-in
+        var rest = []
+        for (var r = 0; r < all.length; ++r) {
+            var a = all[r]
+            if (a.used || a.eid === "")         // "" = Autograph's headings ("3D", "Image Generators")
+                continue
+            if (a.kids.length === 0)
+                rest.push(leaf(a))
+            for (var c = 0; c < a.kids.length; ++c)
+                rest.push({ id: a.kids[c].id, label: a.label + ": " + a.kids[c].label, icon: a.kids[c].icon, sep: false, sub: [] })
+        }
+        if (rest.length > 0) {
+            line()
+            out.push({ id: "sub:More", label: "More", icon: "", sep: false, sub: rest })
+        }
+        return out
+    }
+
+    // Open the add-layer list below `item`.
+    function openAddMenu(item) {
+        var entries = addMenuEntries()
+        if (entries.length === 0) {
+            backend.addLayer()      // no Timeline to borrow the menu from: an empty layer
+            return
+        }
+        openList(item, entries, "", function(id) { root.triggerAdd(id) })
+    }
+
+    // Run the chosen entry of the Timeline's menu; `id` is its path of indices through the
+    // sub-menus.
+    function triggerAdd(id) {
+        var parts = String(id).split("/")
+        var x = addButton ? addButton.model : null
+        for (var k = 0; k < parts.length && x; ++k)
+            x = x.entries[parseInt(parts[k])]
+        if (x && x.trigger)
+            x.trigger()
+        backend.refreshNow()
+    }
+
+    function addMenuJson() {    // for the test
+        return JSON.stringify(addMenuEntries())
+    }
+
+    // A layer is only selected when the click is over (as in the Timeline): while the mouse is
+    // down its row is a shade darker, so that it can be dragged somewhere, also out of the
+    // panel onto an input of the Attributes panel, without the selection changing first.
+    property int pressUid: -1
+
+    // Keyframes being dragged: every selected keyframe is drawn moved by keyDragDt, with a
+    // dim ghost where it still is until the mouse is released.
+    property bool keyDragOn: false
+    property real keyDragDt: 0
+
+    // Right-click menus. The popup hangs below its parent item, so a small anchor is put
+    // where the mouse is.
+    Item { id: menuAnchor; width: 1; height: 1 }
+
+    // Put the invisible anchor item where the mouse is, so that a menu opens there.
+    function placeMenu(item, x, y) {
+        var q = item.mapToItem(root, x, y)
+        menuAnchor.x = q.x
+        menuAnchor.y = q.y
+    }
+
+    // The layer menu is the Timeline's own (components/OlNativeMenu.qml reads it), laid out by
+    // the backend in the Outliner's order. An entry whose id starts with "n:" is one of
+    // Autograph's: "n:<its place in Autograph's menu>|<its entryID>".
+    OlNativeMenu {
+        id: nativeMenu
+        timelineItem: root.backend.nativeTimelineItem
+    }
+
+    // Run an entry of the Timeline's own right-click menu. `id` is "n:<path>|<entryID>", as the
+    // backend wrote it into the menu.
+    function nativeAct(onLayer, id) {
+        var text = String(id)
+        var cut = text.lastIndexOf("|")
+        if (!nativeMenu.trigger(onLayer, text.substring(2, cut), text.substring(cut + 1)))
+            backend.message(nativeMenu.error !== "" ? nativeMenu.error : "Autograph did not run this command.")
+        backend.refreshNow()
+    }
+
+    // The right-click menu of a layer: the Timeline's own menu, read now and arranged by the
+    // backend.
+    function layerMenuEntries(uid) {
+        backend.menuOn(uid)         // a row that is not selected is selected first: the menu is for the selection
+        return backend.layerMenuNative(uid, nativeMenu.ready ? nativeMenu.read(true) : "[]")
+    }
+
+    // Open that menu at the mouse and run the choice: one of the Outliner's own commands, or one of
+    // the Timeline's.
+    function openLayerMenu(item, x, y, rowItem) {
+        placeMenu(item, x, y)
+        var uid = rowItem.row.uid
+        openList(menuAnchor, layerMenuEntries(uid), "", function(id) {
+            if (id === "rename")
+                rowItem.startRename()
+            else if (String(id).indexOf("n:") === 0)
+                root.nativeAct(true, id)
+            else
+                root.backend.layerAction(uid, id)
+        })
+    }
+
+    // The right-click menu of the empty area: Add Layer, the Timeline's Paste, and the selection
+    // commands.
+    function emptyMenuEntries() {
+        var out = [ { id: "add", label: "Add Layer\u2026", icon: root.appIcons + "Params/Add_Element" } ]
+        var native = nativeMenu.ready ? JSON.parse(nativeMenu.read(false)) : []
+        for (var i = 0; i < native.length; ++i) {
+            if (native[i].eid === "paste")
+                out.push({ id: "n:" + native[i].path + "|paste", label: native[i].label, icon: native[i].icon, off: !native[i].enabled })
+        }
+        out.push({ id: "", label: "", sep: true })
+        out.push({ id: "all", label: "Select All", icon: root.appIcons + "Timeline/Select_All" })
+        out.push({ id: "none", label: "Deselect All" })
+        out.push({ id: "fit", label: "Show Whole Composition" })
+        return out
+    }
+
+    // Open that menu at the mouse and run the choice.
+    function openEmptyMenu(item, x, y) {
+        placeMenu(item, x, y)
+        openList(menuAnchor, emptyMenuEntries(), "",
+                 function(id) {
+                     if (id === "add") root.openAddMenu(menuAnchor)
+                     else if (String(id).indexOf("n:") === 0) root.nativeAct(false, id)
+                     else if (id === "all") root.backend.selectAll()
+                     else if (id === "none") root.backend.clearSelection()
+                     else root.backend.fitView()
+                 })
+    }
+
+    // for the test
+    function layerMenuJson(uid) { return JSON.stringify(layerMenuEntries(uid)) }
+    function emptyMenuJson() { return JSON.stringify(emptyMenuEntries()) }
+    function nativeMenuState() { return (nativeMenu.ready ? "ready" : "no timeline") + (nativeMenu.busy ? " busy" : " idle") + " " + nativeMenu.error }
+
+    // Something dragged in from the Project panel (components/OlDropArea.qml): the line shows
+    // between rows; y is relative to the list.
+    property bool extDrag: false
+
+    // Something dragged in from the Project panel moved over the list: show where the new layer
+    // would go.
+    function extMoved(y) {
+        extDrag = true
+        var cy = y + list.contentY
+        var i = list.indexAt(10, cy)
+        var item = i >= 0 ? list.itemAtIndex(i) : null
+        if (!item) {
+            var last = list.count > 0 ? list.itemAtIndex(list.count - 1) : null
+            dropRow = last ? last.row.id : -1
+            dropTarget = -1
+            dropWhere = "end"
+            return
+        }
+        dropRow = item.row.id
+        dropTarget = item.row.uid
+        dropWhere = (cy - item.y) < item.height / 2 ? "before" : "after"
+    }
+
+    // That drag ended; when it was dropped here, tell the backend where the new layer belongs.
+    function extEnd(dropped) {
+        if (dropped)
+            backend.externalDropEnd(dropTarget, dropWhere)
+        extDrag = false
+        dropWhere = ""
+        dropRow = -1
+        dropSlotUid = -1
+    }
+
+    // A source dragged from the Project / Sources panel over a layer's source input: it will
+    // replace that layer's source, and every selected layer's when the layer is selected.
+    property int dropSlotUid: -1
+    property bool dropSlotAll: false
+
+    // The layer whose source input is at (x, y) of the drop area (the list's place), or -1.
+    function sourceSlotAt(x, y) {
+        var i = list.indexAt(10, y + list.contentY)
+        var item = i >= 0 ? list.itemAtIndex(i) : null
+        if (!item || !item.isLayer || !item.st.hasSource || !item.sourceSlotItem || !dropLoader.item)
+            return -1
+        var slot = item.sourceSlotItem
+        var p = slot.mapFromItem(dropLoader.item, x, y)
+        var pad = 5 * root.u
+        if (p.x < -pad || p.x > slot.width + pad || p.y < 0 || p.y > slot.height)
+            return -1
+        dropSlotAll = !!item.st.selected && backend.selectionCount > 1
+        return item.row.uid
+    }
+
+    // The drag is over a layer's source input (uid) or left it (-1): the input is framed instead of
+    // the list showing a line.
+    function slotHovered(uid) {
+        dropSlotUid = uid
+        if (uid >= 0) {             // no "new layer" line while over an input
+            extDrag = false
+            dropWhere = ""
+            dropRow = -1
+        }
+    }
+
+    // for the test: is the source input of this layer found at its own centre?
+    function sourceSlotProbe(uid) {
+        var item = null
+        for (var i = 0; i < list.count && !item; ++i) {
+            var it = list.itemAtIndex(i)
+            if (it && it.isLayer && it.row.uid === uid)
+                item = it
+        }
+        if (!item || !item.sourceSlotItem || !dropLoader.item)
+            return -2
+        var c = item.sourceSlotItem.mapToItem(dropLoader.item, item.sourceSlotItem.width / 2, item.sourceSlotItem.height / 2)
+        return sourceSlotAt(c.x, c.y)
+    }
+
+    // The mouse was let go after a tree drag: move the layers (with Ctrl: duplicate them) to where
+    // the mark is.
+    function dragDropped(copy) {
+        if (dragging && dropWhere !== "") {
+            if (copy)
+                backend.dropLayerCopy(dragUid, dropTarget, dropWhere)      // Ctrl: duplicate
+            else
+                backend.dropLayer(dragUid, dropTarget, dropWhere)
+        }
+        dragging = false
+        dropWhere = ""
+        dropRow = -1
+    }
+
+    // Zoom the time axis around a point of the strip area (factor < 1 zooms in).
+    function zoomAt(x, factor) {
+        var t = xt(x)
+        var s = Math.max(0.05, Math.min(36000, span * factor))
+        var start = t - (x / stripWidth) * s
+        backend.setView(start, start + s)
+    }
+
+    // Scroll the time view by dx pixels.
+    function pan(dx) {
+        var dt = dx / pxPerSec
+        backend.setView(backend.viewStart - dt, backend.viewEnd - dt)
+    }
+
+    // ---------------------------------------------------------------- popups
+    function openList(item, entries, current, done) {
+        listPopup.show(item, entries, current, done, false)
+    }
+
+    // A small text field below `item`; `done(text)` is called when Enter is pressed.
+    function openInput(item, text, done) {
+        inputPopup.parent = item
+        inputPopup.done = done
+        inputField.text = text
+        inputPopup.open()
+        inputField.forceActiveFocus()
+        inputField.selectAll()
+    }
+
+    // Dropdown lists, right-click menus and the add-layer list (entries may have a list beside
+    // them). The icons are Autograph's own and keep their colours.
+    MenuPopup { id: listPopup; namePrefix: "ol"; minWidth: 210 * root.u; matchParentWidth: true; tintIcons: false }
+
+    // Carries the selected layers out of the panel as a system drag. The data says nothing:
+    // whoever takes the drop reads the Timeline's selection, which is the Outliner's.
+    Item {
+        id: dragProxy
+        Drag.dragType: Drag.Automatic
+        Drag.supportedActions: Qt.CopyAction
+        Drag.mimeData: { "application/x-ag4d-layers": "selection" }
+        Drag.onDragFinished: Drag.active = false
+    }
+
+    // Generator list of a layer's source: the Attributes panel's popup.
+    EffectPopup {
+        id: effectPopup
+        backend: root.backend
+    }
+
+    // Tree arrow as in the design: a filled triangle, pointing right when closed.
+    component Tri: Item {
+        id: tri
+        property bool collapsed: false
+        signal clicked()
+        implicitWidth: 18 * root.u
+        implicitHeight: 22 * root.u
+        Canvas {
+            id: triCanvas
+            anchors.centerIn: parent
+            width: 10
+            height: 10
+            scale: root.u
+            rotation: tri.collapsed ? 0 : 90
+            property color fill: triArea.containsMouse ? "white" : "#d8d8d8"
+            onFillChanged: requestPaint()
+            onPaint: {
+                var ctx = getContext("2d")
+                ctx.reset()
+                ctx.fillStyle = fill
+                ctx.beginPath()
+                ctx.moveTo(2, 1)
+                ctx.lineTo(9, 5)
+                ctx.lineTo(2, 9)
+                ctx.closePath()
+                ctx.fill()
+            }
+        }
+        MouseArea { id: triArea; anchors.fill: parent; hoverEnabled: true; onClicked: tri.clicked() }
+    }
+
+    UICore.Popup {
+        id: inputPopup
+        property var done: null
+        x: 0
+        y: parent ? parent.height + 2 : 0
+        padding: 6
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: UICore.TextLineInput {
+            id: inputField
+            implicitWidth: 170 * root.u
+            onAccepted: {
+                var fn = inputPopup.done
+                var text = inputField.text
+                inputPopup.close()
+                if (fn && text.trim() !== "")
+                    fn(text)
+            }
+            UICore.MouseDefocuser.enabled: false
+        }
+    }
+
+    component BarButton: Rectangle {
+        id: bb
+        property alias iconPath: bbBtn.iconPath
+        property alias tip: bbBtn.tip
+        property alias lit: bbBtn.lit
+        signal clicked()
+        implicitWidth: 26 * root.u
+        implicitHeight: 22 * root.u
+        radius: 2 * root.u
+        color: root.buttonColor
+        IconBtn { id: bbBtn; anchors.fill: parent; onClicked: bb.clicked() }
+    }
+
+    component ChoiceBox: Rectangle {
+        id: cb
+        property string text: ""
+        property string iconUrl: ""
+        signal activated()
+        implicitHeight: 22 * root.u
+        radius: 4 * root.u
+        color: cbHover.hovered ? root.fieldHoverColor : root.fieldColor
+        border.width: 1
+        border.color: root.fieldBorderColor
+        HoverHandler { id: cbHover }
+        IconImage {
+            visible: cb.iconUrl !== ""
+            x: 6 * root.u
+            anchors.verticalCenter: parent.verticalCenter
+            source: cb.iconUrl
+            sourceSize: Qt.size(14 * root.u, 14 * root.u)
+            color: UICore.Theme.textColor
+        }
+        UICore.Text {
+            anchors.left: parent.left
+            anchors.leftMargin: (cb.iconUrl !== "" ? 26 : 8) * root.u
+            anchors.right: cbArrow.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: cb.text
+            elide: Text.ElideRight
+        }
+        Chevron { id: cbArrow; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; enabled: false }
+        MouseArea { anchors.fill: parent; onClicked: cb.activated() }
+    }
+
+    Item {
+        id: content
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        width: root.contentWidth
+
+        // ------------------------------------------------------------ header: tools | ruler
+        Rectangle {
+            id: header
+            width: parent.width
+            height: 52 * root.u
+            color: root.barColor
+
+            RowLayout {
+                x: 4 * root.u
+                y: 3 * root.u
+                width: root.treeWidth - 8 * root.u
+                height: 24 * root.u
+                spacing: 4 * root.u
+                BarButton {
+                    id: addBtn
+                    objectName: "olAdd"
+                    iconPath: "Timeline/Add_Layers"
+                    tip: "Add a layer: choose its kind"
+                    enabled: root.backend.hasComposition
+                    onClicked: root.openAddMenu(addBtn)
+                }
+                BarButton {
+                    objectName: "olBack"
+                    iconPath: "Viewer/Go_To_Upper_Composition"
+                    tip: "Back to the composition you came from"
+                    enabled: root.backend.canGoBack
+                    opacity: enabled ? 1 : 0.5
+                    onClicked: root.backend.goBack()
+                }
+                ChoiceBox {
+                    id: compChoice
+                    objectName: "olComposition"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 80 * root.u
+                    Layout.maximumWidth: 200 * root.u
+                    iconUrl: root.appIcons + "Medias_Types/Composition"
+                    text: root.backend.hasComposition ? root.backend.compName : "No composition"
+                    onActivated: root.openList(compChoice, root.backend.compositions, root.backend.compId,
+                                               function(id) { root.backend.setComposition(id) })
+                }
+                BarButton {
+                    objectName: "olUp"
+                    iconPath: Qt.resolvedUrl("icons/ol_order_up.svg")
+                    tip: "Selected layers one place up in the render order"
+                    enabled: root.backend.selectionCount > 0
+                    onClicked: root.backend.moveInRender(1)
+                }
+                BarButton {
+                    objectName: "olDown"
+                    iconPath: Qt.resolvedUrl("icons/ol_order_down.svg")
+                    tip: "Selected layers one place down in the render order"
+                    enabled: root.backend.selectionCount > 0
+                    onClicked: root.backend.moveInRender(-1)
+                }
+                ChoiceBox {
+                    id: linkChoice
+                    objectName: "olLink"
+                    Layout.preferredWidth: 110 * root.u
+                    Layout.minimumWidth: 60 * root.u
+                    iconUrl: root.appIcons + "Panels/Panel_Renderer"
+                    text: root.backend.link !== "" ? root.backend.link : "Not linked"
+                    onActivated: root.openList(linkChoice, root.backend.viewers, root.backend.link,
+                                               function(id) { root.backend.setLink(id) })
+                    UICore.ToolTip {
+                        visible: linkHover.hovered
+                        delay: 800
+                        text: "Follow a viewer: the Outliner shows the composition that viewer shows"
+                    }
+                    HoverHandler { id: linkHover }
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            // current time
+            Row {
+                x: 8 * root.u
+                y: 29 * root.u
+                height: 20 * root.u
+                spacing: 14 * root.u
+                UICore.Text {
+                    id: timecodeText
+                    objectName: "olTimecode"
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.backend.timecode
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: root.openInput(timecodeText, (root.backend.time).toFixed(3),
+                                                  function(text) { var v = parseFloat(text); if (!isNaN(v)) root.backend.setTime(v) })
+                    }
+                    UICore.ToolTip { visible: tcHover.hovered; delay: 800; text: "Current time. Click to type a time in seconds" }
+                    HoverHandler { id: tcHover }
+                }
+                Rectangle { width: 1; height: 12 * root.u; anchors.verticalCenter: parent.verticalCenter; color: root.lineColor }
+                UICore.Text {
+                    id: frameText
+                    objectName: "olFrame"
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: ("00000" + Math.max(0, root.backend.frame)).slice(-5)
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: root.openInput(frameText, String(root.backend.frame),
+                                                  function(text) { var v = parseInt(text); if (!isNaN(v)) root.backend.setTime(v / root.backend.fps) })
+                    }
+                }
+            }
+
+            // ruler: click or drag to set the time
+            Item {
+                id: ruler
+                objectName: "olRuler"
+                x: root.stripX
+                width: root.stripWidth
+                height: parent.height
+                clip: true
+                readonly property var steps: [0.04, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
+                readonly property real step: {
+                    for (var i = 0; i < steps.length; ++i)
+                        if (steps[i] * root.pxPerSec >= 70 * root.u)
+                            return steps[i]
+                    return 3600
+                }
+                readonly property int first: Math.floor(root.backend.viewStart / step)
+                readonly property int count: Math.min(200, Math.ceil(root.span / step) + 2)
+                Repeater {
+                    model: ruler.count
+                    Item {
+                        required property int index
+                        readonly property real t: (ruler.first + index) * ruler.step
+                        x: root.tx(t)
+                        Rectangle { y: 18 * root.u; width: 1; height: 8 * root.u; color: root.lineColor }
+                        UICore.Text {
+                            x: 4 * root.u
+                            y: 6 * root.u
+                            color: UICore.Theme.disabledTextColor
+                            text: ruler.step >= 1 ? root.pad2(Math.round(parent.t)) + "s" : parent.t.toFixed(2) + "s"
+                        }
+                    }
+                }
+                // the composition's range
+                Rectangle {
+                    objectName: "olCompRange"
+                    x: root.tx(root.backend.compStart)
+                    y: 30 * root.u
+                    width: Math.max(2, root.backend.compDuration * root.pxPerSec)
+                    height: 16 * root.u
+                    radius: 2 * root.u
+                    color: "#3a4048"
+                    Rectangle { width: 6 * root.u; height: parent.height; color: "#9aa3ad"; radius: 2 * root.u }
+                    Rectangle { anchors.right: parent.right; width: 6 * root.u; height: parent.height; color: "#9aa3ad"; radius: 2 * root.u }
+                    UICore.ToolTip { visible: rangeHover.hovered; delay: 800; text: "The composition's duration" }
+                    HoverHandler { id: rangeHover }
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    preventStealing: true
+                    onPressed: function(mouse) { root.backend.setTime(root.xt(mouse.x)) }
+                    onPositionChanged: function(mouse) { if (pressed) root.backend.setTime(root.xt(mouse.x)) }
+                    onWheel: function(wheel) {
+                        if (wheel.modifiers & Qt.ShiftModifier) root.pan(wheel.angleDelta.y)
+                        else root.zoomAt(wheel.x, wheel.angleDelta.y > 0 ? 0.8 : 1.25)
+                    }
+                    onDoubleClicked: root.backend.fitView()
+                }
+            }
+        }
+
+        Rectangle {
+            id: banner
+            visible: !root.backend.hasTimeline
+            y: header.height
+            width: parent.width
+            height: visible ? bannerText.implicitHeight + 10 * root.u : 0
+            color: "#4a3a1a"
+            UICore.Text {
+                id: bannerText
+                anchors.fill: parent
+                anchors.margins: 5 * root.u
+                wrapMode: Text.Wrap
+                text: "Open Panels > Timeline once. The Outliner uses it for the current time and the selection; it can stay a hidden tab."
+            }
+        }
+
+        // ------------------------------------------------------------ rows
+        UICore.DesktopListView {
+            id: list
+            objectName: "olList"
+            y: header.height + banner.height
+            width: parent.width
+            height: parent.height - y - footer.height
+            bottomMargin: 0
+            model: root.backend.rows
+            reuseItems: false
+            focus: true
+            delegate: rowDelegate
+            // Keys that Autograph also uses as shortcuts belong to the list while it has the
+            // keyboard. Left / Right only with a layer selected: without one they stay
+            // Autograph's.
+            Keys.onShortcutOverride: function(event) { event.accepted = root.ownKey(event) }
+            Keys.onPressed: function(event) {
+                if (root.arrowKey(event) !== "") {
+                    // Up / Down: the layer above / below. Right opens a layer's children (or
+                    // its key rows), Left closes them.
+                    var at = root.backend.keyNav(root.arrowKey(event), (event.modifiers & Qt.ShiftModifier) !== 0)
+                    if (at >= 0)
+                        Qt.callLater(function() { list.positionViewAtIndex(at, ListView.Contain) })
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) {
+                    root.backend.removeSelected()
+                    event.accepted = true
+                } else if (event.key === Qt.Key_A && (event.modifiers & Qt.ControlModifier)) {
+                    root.backend.selectAll()
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2) {
+                    for (var i = 0; i < list.count; ++i) {
+                        var it = list.itemAtIndex(i)
+                        if (it && it.isLayer && it.st.primary) {
+                            it.startRename()
+                            break
+                        }
+                    }
+                    event.accepted = true
+                }
+            }
+        }
+
+        // Compositions and footage dragged in from the Project panel: handed to the Timeline,
+        // which makes the layer. In a file of its own so that a failure stays there.
+        Loader {
+            id: dropLoader
+            objectName: "olDrop"
+            x: 0
+            y: list.y
+            width: parent.width
+            height: list.height
+            active: root.backend.nativeTimelineItem !== null
+            source: "components/OlDropArea.qml"
+            onLoaded: {
+                item.timelineItem = Qt.binding(function() { return root.backend.nativeTimelineItem })
+                item.slotAt = function(x, y) { return root.sourceSlotAt(x, y) }
+                item.hoverSlot.connect(function(uid) { root.slotHovered(uid) })
+                item.droppedOnSlot.connect(function(uid, data) { root.backend.dropSourceOn(uid, data) })
+                item.hover.connect(function(y) { root.extMoved(y) })
+                item.aboutToDrop.connect(function() { root.backend.externalDropBegin() })
+                item.finished.connect(function(dropped) { root.extEnd(dropped) })
+            }
+        }
+
+        // Below the rows: click clears the selection; wheel zooms on the strip side.
+        MouseArea {
+            x: 0
+            y: list.y + Math.max(0, Math.min(list.height, list.contentHeight - list.contentY))
+            width: parent.width
+            height: Math.max(0, list.y + list.height - y)
+            id: emptyArea
+            preventStealing: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            property bool menu: false
+            onPressed: function(mouse) {
+                menu = mouse.button === Qt.RightButton
+                if (menu)
+                    root.openEmptyMenu(emptyArea, mouse.x, mouse.y)
+                else
+                    root.marqueeBegin(emptyArea, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
+            }
+            onPositionChanged: function(mouse) { if (pressed && !menu) root.marqueeMove(emptyArea, mouse.x, mouse.y) }
+            onReleased: if (!menu) root.marqueeEnd()
+            onCanceled: root.marqueeEnd()
+            onWheel: function(wheel) {
+                if (wheel.x < root.stripX) return
+                if (wheel.modifiers & Qt.ShiftModifier) root.pan(wheel.angleDelta.y)
+                else root.zoomAt(wheel.x - root.stripX, wheel.angleDelta.y > 0 ? 0.8 : 1.25)
+            }
+        }
+
+        UICore.Text {
+            visible: list.count === 0
+            x: 12 * root.u
+            y: list.y + 12 * root.u
+            width: root.treeWidth - 24 * root.u
+            wrapMode: Text.Wrap
+            color: UICore.Theme.disabledTextColor
+            text: !root.backend.hasComposition ? "The project has no composition yet."
+                  : (root.backend.filterText !== "" || root.backend.keyOnly ? "No layer matches the filter."
+                                                                             : "This composition has no layers. Use + to add one.")
+        }
+
+        // strip side: end of the composition, playhead
+        Item {
+            x: root.stripX
+            y: list.y
+            width: root.stripWidth
+            height: list.height
+            clip: true
+            Rectangle {     // after the composition's end
+                x: root.tx(root.backend.compStart + root.backend.compDuration)
+                width: Math.max(0, parent.width - x)
+                height: parent.height
+                color: Qt.rgba(0, 0, 0, 0.28)
+            }
+            Rectangle {     // before its start
+                width: Math.max(0, root.tx(root.backend.compStart))
+                height: parent.height
+                color: Qt.rgba(0, 0, 0, 0.28)
+            }
+        }
+        Rectangle {
+            id: playhead
+            objectName: "olPlayhead"
+            readonly property real px: root.tx(root.backend.time)
+            visible: px >= 0 && px <= root.stripWidth
+            x: root.stripX + px
+            y: 0
+            width: Math.max(1, Math.round(root.u))
+            height: list.y + list.height
+            color: root.playheadColor
+            Rectangle {
+                x: -3 * root.u
+                y: 2 * root.u
+                width: 7 * root.u
+                height: 12 * root.u
+                radius: 2 * root.u
+                color: root.playheadColor
+            }
+        }
+
+        // ------------------------------------------------------------ divider tree | strips
+        Rectangle {
+            id: splitter
+            x: root.treeWidth
+            width: Math.max(2, Math.round(3 * root.u))
+            height: parent.height
+            color: splitArea.containsMouse || splitArea.pressed ? root.playheadColor : "#0a0a0a"
+            MouseArea {
+                id: splitArea
+                anchors.fill: parent
+                anchors.leftMargin: -3
+                anchors.rightMargin: -3
+                hoverEnabled: true
+                cursorShape: Qt.SplitHCursor
+                preventStealing: true
+                onPositionChanged: function(mouse) {
+                    if (pressed && content.width > 0)
+                        root.backend.split = mapToItem(content, mouse.x, mouse.y).x / content.width
+                }
+                onDoubleClicked: root.backend.split = 0.36
+            }
+        }
+
+        // ------------------------------------------------------------ footer: filters | zoom bar
+        Rectangle {
+            id: footer
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 28 * root.u
+            color: root.barColor
+            RowLayout {
+                x: 4 * root.u
+                width: root.treeWidth - 8 * root.u
+                height: parent.height
+                spacing: 4 * root.u
+                UICore.TextLineInput {
+                    id: filterInput
+                    objectName: "olFilter"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 22 * root.u
+                    placeholderText: "Filter Layers by name"
+                    onTextChanged: root.backend.setFilter(text)
+                }
+                BarButton {
+                    objectName: "olKeyOnly"
+                    iconPath: "Timeline/Filter_Keyframe"
+                    lit: root.backend.keyOnly
+                    tip: "Only layers that have keyframes"
+                    onClicked: root.backend.setKeyOnly(!root.backend.keyOnly)
+                }
+                BarButton {
+                    objectName: "olClearFilter"
+                    iconPath: "Timeline/Remove_Filters"
+                    tip: "Clear the filters"
+                    enabled: root.backend.keyOnly || filterInput.text !== ""
+                    onClicked: { filterInput.text = ""; root.backend.setKeyOnly(false) }
+                }
+            }
+            // Zoom bar: the thumb is the visible part of the time axis. Drag it to scroll,
+            // drag its ends to zoom, double click to see the whole composition.
+            Item {
+                id: zoomBar
+                objectName: "olZoomBar"
+                x: root.stripX + 4 * root.u
+                y: 6 * root.u
+                width: Math.max(20, root.stripWidth - 8 * root.u)
+                height: 16 * root.u
+                readonly property real lo: Math.min(root.backend.compStart - root.backend.compDuration * 0.1, root.backend.viewStart)
+                readonly property real hi: Math.max(root.backend.compStart + root.backend.compDuration * 1.3, root.backend.viewEnd)
+                readonly property real k: width / Math.max(0.001, hi - lo)
+                property real lo0: 0
+                property real k0: 1
+                property real v0: 0
+                property real v1: 0
+                Rectangle { anchors.fill: parent; radius: 3 * root.u; color: "#2a2a2a" }
+                Rectangle {
+                    id: thumb
+                    x: (root.backend.viewStart - zoomBar.lo) * zoomBar.k
+                    width: Math.max(18 * root.u, root.span * zoomBar.k)
+                    height: parent.height
+                    radius: 3 * root.u
+                    color: thumbArea.pressed ? "#6a6a6a" : "#505050"
+                    Rectangle { width: 7 * root.u; height: parent.height; radius: 2 * root.u; color: "#d0d0d0" }
+                    Rectangle { anchors.right: parent.right; width: 7 * root.u; height: parent.height; radius: 2 * root.u; color: "#d0d0d0" }
+                }
+                MouseArea {
+                    id: thumbArea
+                    anchors.fill: parent
+                    preventStealing: true
+                    property string mode: ""
+                    property real px: 0
+                    onPressed: function(mouse) {
+                        zoomBar.lo0 = zoomBar.lo; zoomBar.k0 = zoomBar.k
+                        zoomBar.v0 = root.backend.viewStart; zoomBar.v1 = root.backend.viewEnd
+                        px = mouse.x
+                        var rx = mouse.x - thumb.x
+                        mode = rx < 0 || rx > thumb.width ? "jump" : (rx < 9 * root.u ? "in" : (rx > thumb.width - 9 * root.u ? "out" : "pan"))
+                        if (mode === "jump") {
+                            var c = zoomBar.lo0 + mouse.x / zoomBar.k0
+                            var half = (zoomBar.v1 - zoomBar.v0) / 2
+                            root.backend.setView(c - half, c + half)
+                            zoomBar.v0 = c - half; zoomBar.v1 = c + half
+                            mode = "pan"
+                        }
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed) return
+                        var dt = (mouse.x - px) / zoomBar.k0
+                        if (mode === "pan") root.backend.setView(zoomBar.v0 + dt, zoomBar.v1 + dt)
+                        else if (mode === "in") root.backend.setView(Math.min(zoomBar.v0 + dt, zoomBar.v1 - 0.05), zoomBar.v1)
+                        else if (mode === "out") root.backend.setView(zoomBar.v0, Math.max(zoomBar.v1 + dt, zoomBar.v0 + 0.05))
+                    }
+                    onDoubleClicked: root.backend.fitView()
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- one row
+    Component {
+        id: rowDelegate
+        Item {
+            id: r
+            objectName: "olRow"
+            required property var row
+            required property var st
+            required property bool rowHidden
+            required property int index
+
+            readonly property bool isLayer: row.kind === "layer"
+            readonly property bool selected: !!st.selected
+            readonly property Item sourceSlotItem: sourceSlot
+            readonly property real indent: 26 * root.u + row.depth * 18 * root.u
+            readonly property bool dropHere: (root.dragging || root.extDrag) && root.dropWhere !== "" && root.dropRow === row.id
+
+            width: ListView.view ? ListView.view.width : 200
+            height: root.rowHeight
+
+            function startRename() { root.openInput(nameText, r.st.name, function(text) { root.backend.rename(r.row.uid, text) }) }
+
+            Rectangle {
+                anchors.fill: parent
+                color: !r.isLayer ? root.keyRowColor
+                     : r.selected ? root.selectColor
+                     : root.pressUid === r.row.uid ? Qt.darker(root.selectColor, 1.6)
+                     : (r.index % 2 ? root.stripeColor : root.listColor)
+            }
+
+            // ------------------------------------------------ tree side
+            Item {
+                id: left
+                width: root.treeWidth
+                height: parent.height
+                clip: true
+
+                // Anywhere that is not a control: rectangle selection.
+                MouseArea {
+                    id: bandArea
+                    anchors.fill: parent
+                    preventStealing: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    property bool menu: false
+                    onPressed: function(mouse) {
+                        menu = mouse.button === Qt.RightButton
+                        if (menu) {
+                            if (r.isLayer)
+                                root.openLayerMenu(bandArea, mouse.x, mouse.y, r)
+                        } else {
+                            root.marqueeBegin(bandArea, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        }
+                    }
+                    onPositionChanged: function(mouse) { if (pressed && !menu) root.marqueeMove(bandArea, mouse.x, mouse.y) }
+                    onReleased: if (!menu) root.marqueeEnd()
+                    onCanceled: root.marqueeEnd()
+                }
+
+                // key folder
+                Item {
+                    visible: r.isLayer
+                    width: 24 * root.u
+                    height: parent.height
+                    IconBtn {
+                        objectName: "olKeys_" + r.row.uid
+                        anchors.centerIn: parent
+                        iconPath: "ProjectWindow/Folder"
+                        lit: !!r.st.keyed
+                        litColor: "#e5484d"     // keyframes are red
+                        opacity: r.st.keyed ? 1 : 0.4
+                        tip: r.st.keyed ? "Key folder: show or hide the keyframed parameters" : "This layer has no keyframes"
+                        onClicked: if (r.st.keyed || r.st.keysOpen) root.backend.toggleKeys(r.row.uid)
+                    }
+                    Rectangle {     // a small key on the folder
+                        visible: !!r.st.keyed
+                        x: 13 * root.u
+                        y: parent.height / 2 - 1 * root.u
+                        width: 5 * root.u
+                        height: 5 * root.u
+                        rotation: 45
+                        color: root.barColor
+                    }
+                }
+                Rectangle { x: 24 * root.u; width: 1; height: parent.height; color: "#0a0a0a" }
+
+                // tree lines
+                Repeater {
+                    model: r.isLayer ? r.row.lines : []
+                    Rectangle {
+                        required property int index
+                        required property var modelData
+                        readonly property bool own: index === r.row.lines.length - 1
+                        visible: own || !!modelData
+                        x: 26 * root.u + index * 18 * root.u + 8 * root.u
+                        width: 1
+                        height: own && r.row.last ? parent.height / 2 : parent.height
+                        color: root.lineColor
+                    }
+                }
+                Rectangle {
+                    visible: r.isLayer && r.row.depth > 0
+                    x: 26 * root.u + (r.row.depth - 1) * 18 * root.u + 8 * root.u
+                    y: parent.height / 2
+                    width: 10 * root.u
+                    height: 1
+                    color: root.lineColor
+                }
+
+                Tri {
+                    visible: r.isLayer && !!r.st.hasKids
+                    x: r.indent - 2 * root.u
+                    anchors.verticalCenter: parent.verticalCenter
+                    collapsed: !r.st.expanded
+                    onClicked: root.backend.toggleExpanded(r.row.uid)
+                }
+                Rectangle {
+                    id: dot
+                    visible: r.isLayer
+                    x: r.indent + 18 * root.u
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 12 * root.u
+                    height: 12 * root.u
+                    radius: width / 2
+                    color: r.st.color ? r.st.color : "#808080"
+                }
+                UICore.Text {
+                    id: nameText
+                    x: r.isLayer ? dot.x + dot.width + 8 * root.u : r.indent + 36 * root.u
+                    width: Math.max(20, (r.isLayer ? numberText.x : parent.width) - x - 6 * root.u)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: r.isLayer ? (r.st.name ? r.st.name : "") : r.row.label
+                    elide: Text.ElideRight
+                    color: r.isLayer ? UICore.Theme.textColor : UICore.Theme.disabledTextColor
+                    opacity: r.isLayer && r.st.visible === false ? 0.5 : 1
+                }
+
+                // The dot and the name, padded to the row's height and a little to the sides:
+                // click selects, drag moves the layer in the tree, double click renames.
+                MouseArea {
+                    id: nameArea
+                    objectName: "olName_" + r.row.uid
+                    visible: r.isLayer
+                    x: dot.x - 6 * root.u
+                    width: Math.min(nameText.x + Math.min(nameText.implicitWidth, nameText.width) + 10 * root.u, numberText.x - 2 * root.u) - x
+                    height: parent.height
+                    preventStealing: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    property real pressY: 0
+                    property bool moved: false
+                    property bool menu: false
+                    onPressed: function(mouse) {
+                        root.focusList()
+                        moved = false
+                        pressY = mouse.y
+                        menu = mouse.button === Qt.RightButton
+                        if (menu)
+                            root.openLayerMenu(nameArea, mouse.x, mouse.y, r)
+                        else
+                            root.pressUid = r.row.uid       // selected when the click is over
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed || menu)
+                            return
+                        if (!moved && Math.abs(mouse.y - pressY) > 6 * root.u) {
+                            moved = true
+                            root.dragUid = r.row.uid
+                            root.dropWhere = ""
+                            root.dragging = true
+                        }
+                        if (moved) {
+                            var q = nameArea.mapToItem(root, mouse.x, mouse.y)
+                            if (q.x < 0 || q.y < 0 || q.x > root.width || q.y > root.height) {
+                                // out of the panel: hand over to a system drag (Attributes takes it)
+                                root.dragging = false
+                                root.dropWhere = ""
+                                root.pressUid = -1
+                                moved = false
+                                root.backend.beginExternalDrag(r.row.uid)
+                                dragProxy.Drag.active = true
+                            } else {
+                                root.dragMoved(nameArea.mapToItem(list, mouse.x, mouse.y).y)
+                            }
+                        }
+                    }
+                    onReleased: function(mouse) {
+                        root.pressUid = -1
+                        if (menu)
+                            return
+                        var ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0
+                        if (moved)
+                            root.dragDropped(ctrl)
+                        else
+                            root.backend.select(r.row.uid, ctrl, (mouse.modifiers & Qt.ShiftModifier) !== 0)
+                        moved = false
+                    }
+                    onCanceled: { moved = false; root.pressUid = -1; root.dragging = false }
+                    onDoubleClicked: {
+                        if (r.st.compId)
+                            root.backend.openLayer(r.row.uid)       // go into the composition
+                        else
+                            r.startRename()
+                    }
+                }
+
+                // ------------------------------------------------ number and switches
+                UICore.Text {
+                    id: numberText
+                    visible: r.isLayer
+                    x: parent.width - root.switchesWidth - width - 6 * root.u
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: r.st.number ? r.st.number : ""
+                    color: UICore.Theme.disabledTextColor
+                    UICore.ToolTip { visible: numHover.hovered; delay: 800; text: "Place in the render order (001 renders on top)" }
+                    HoverHandler { id: numHover }
+                }
+                Row {
+                    visible: r.isLayer
+                    x: parent.width - root.switchesWidth
+                    height: parent.height
+                    spacing: 2 * root.u
+                    Rectangle { width: 1; height: parent.height; color: "#0a0a0a" }
+                    // The layer's source. Click: choose a generator or a project item.
+                    // Middle click: what is applied (remove it there).
+                    Item {
+                        id: sourceSlot
+                        objectName: "olSource_" + r.row.uid
+                        width: 22 * root.u
+                        height: parent.height
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: 20 * root.u
+                            height: 20 * root.u
+                            radius: 3 * root.u
+                            color: sourceHover.hovered ? "#3a3a3a" : "transparent"
+                            visible: !!r.st.hasSource
+                            border.width: r.st.icon ? 0 : 1
+                            border.color: "#444444"
+                        }
+                        HoverHandler { id: sourceHover }
+                        Rectangle {     // a dragged source would land here (on every selected layer's input)
+                            anchors.centerIn: parent
+                            width: 22 * root.u
+                            height: 20 * root.u
+                            radius: 3 * root.u
+                            color: "transparent"
+                            border.width: 2
+                            border.color: UICore.Theme.highlightColor
+                            visible: root.dropSlotUid >= 0 && !!r.st.hasSource
+                                     && (r.row.uid === root.dropSlotUid || (root.dropSlotAll && r.selected))
+                        }
+                        IconImage {
+                            anchors.centerIn: parent
+                            source: r.st.icon ? r.st.icon : root.appIcons + "Params/Add_Element"
+                            sourceSize: Qt.size(15 * root.u, 15 * root.u)
+                            color: r.st.icon ? "transparent" : UICore.Theme.disabledTextColor
+                            opacity: r.st.icon ? 1 : (r.st.hasSource ? 0.5 : 0)
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !!r.st.hasSource
+                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                            onClicked: function(mouse) {
+                                effectPopup.openFor(sourceSlot, r.row.uid, "gen", mouse.button === Qt.MiddleButton ? "applied" : "add")
+                            }
+                        }
+                        UICore.ToolTip {
+                            visible: sourceHover.hovered && !!r.st.hasSource
+                            delay: 800
+                            text: "Source: click to choose a generator or a project item\nMiddle click: what is applied\nDrop a source from the Project or Sources panel here to replace it (on every selected layer)"
+                        }
+                    }
+                    // Blend mode: the icon opens the list. The box beside it shows the mode's name
+                    // and the opacity, and edits the opacity (as in the Timeline).
+                    IconBtn {
+                        id: blendBtn
+                        objectName: "olBlend_" + r.row.uid
+                        anchors.verticalCenter: parent.verticalCenter
+                        shown: !!r.st.blend
+                        iconPath: Qt.resolvedUrl("icons/ol_blend.svg")
+                        tip: "Blend mode"
+                        onClicked: root.openList(blendBtn, root.backend.blendModes(r.row.uid), "",
+                                                 function(id) { root.backend.setBlend(r.row.uid, id) })
+                    }
+                    OpacityBox {
+                        id: opacityBox
+                        objectName: "olOpacity_" + r.row.uid
+                        anchors.verticalCenter: parent.verticalCenter
+                        value: r.st.opacity >= 0 ? r.st.opacity : -1
+                        label: r.st.blend ? r.st.blend : ""
+                        onMoved: function(value) { root.backend.setOpacity(r.row.uid, value) }
+                        onTypeRequested: root.openInput(opacityBox, (r.st.opacity).toFixed(2),
+                                             function(text) { var v = parseFloat(text.replace(",", ".")); if (!isNaN(v)) root.backend.setOpacity(r.row.uid, v > 1 ? v / 100 : v) })
+                    }
+                    IconBtn {
+                        anchors.verticalCenter: parent.verticalCenter
+                        shown: r.st.threeD !== null && r.st.threeD !== undefined
+                        iconPath: r.st.threeD ? "Layer/Layer_3D" : "Layer/Layer_2D"
+                        lit: !!r.st.threeD
+                        tip: "2D / 3D layer"
+                        onClicked: root.backend.toggleFlag(r.row.uid, "threeD")
+                    }
+                    Rectangle { width: 1; height: parent.height; color: "#0a0a0a" }
+                    IconBtn {
+                        objectName: "olVisible_" + r.row.uid
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconPath: r.st.visible === false ? "Layer/Visibility_OFF" : "Layer/Visibility"
+                        tint: false
+                        tip: "Visible"
+                        onClicked: root.backend.toggleFlag(r.row.uid, "visible")
+                    }
+                    IconBtn {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconPath: r.st.solo ? "Layer/Solo_ON" : "Layer/Solo"
+                        tint: false
+                        tip: "Solo"
+                        onClicked: root.backend.toggleFlag(r.row.uid, "solo")
+                    }
+                    IconBtn {
+                        anchors.verticalCenter: parent.verticalCenter
+                        iconPath: r.st.locked ? "Layer/Lock" : "Layer/Unlock"
+                        tint: false
+                        opacity: r.st.locked ? 1 : 0.55
+                        tip: "Lock"
+                        onClicked: root.backend.toggleFlag(r.row.uid, "locked")
+                    }
+                }
+            }
+
+            // drop mark of a tree drag
+            Rectangle {
+                visible: r.dropHere && root.dropWhere !== "into"
+                x: r.indent
+                y: root.dropWhere === "before" ? 0 : parent.height - height
+                width: (root.extDrag ? parent.width : root.treeWidth) - x
+                height: Math.max(2, Math.round(2 * root.u))
+                color: UICore.Theme.textColor
+            }
+            Rectangle {
+                visible: r.dropHere && root.dropWhere === "into"
+                width: root.treeWidth
+                height: parent.height
+                color: "transparent"
+                border.width: Math.max(1, Math.round(root.u))
+                border.color: UICore.Theme.textColor
+            }
+
+            // ------------------------------------------------ strip side
+            Item {
+                id: lane
+                x: root.stripX
+                width: root.stripWidth
+                height: parent.height
+                clip: true
+
+                // layer strips
+                Repeater {
+                    model: r.isLayer && r.st.segs ? r.st.segs : []
+                    Rectangle {
+                        required property var modelData
+                        x: root.tx(modelData[0])
+                        y: 3 * root.u
+                        width: Math.max(3, (modelData[1] - modelData[0]) * root.pxPerSec)
+                        height: parent.height - 6 * root.u
+                        radius: 2 * root.u
+                        color: Qt.tint("#2e2e2e", Qt.rgba(dot.color.r, dot.color.g, dot.color.b, 0.28))
+                        border.width: 1
+                        border.color: r.selected ? "#c8c8c8" : "#6a6a6a"
+                        opacity: r.st.visible === false ? 0.45 : 1
+                        // an end turns yellow while a Shift-drag is snapped to that time
+                        Rectangle {
+                            width: Math.min(6 * root.u, parent.width / 3); height: parent.height; radius: parent.radius
+                            color: Math.abs(modelData[0] - root.backend.snapTime) < 1e-4 ? "#ffd21f" : "#8a8a8a"
+                        }
+                        Rectangle {
+                            anchors.right: parent.right
+                            width: Math.min(6 * root.u, parent.width / 3); height: parent.height; radius: parent.radius
+                            color: Math.abs(modelData[1] - root.backend.snapTime) < 1e-4 ? "#ffd21f" : "#8a8a8a"
+                        }
+                    }
+                }
+                // keyframes of a key row
+                Repeater {
+                    model: !r.isLayer && r.st.times ? r.st.times : []
+                    Item {
+                        id: keyItem
+                        required property var modelData
+                        readonly property bool picked: {
+                            var sel = r.st.sel ? r.st.sel : []
+                            for (var i = 0; i < sel.length; ++i)
+                                if (Math.abs(sel[i] - modelData) < 1e-5)
+                                    return true
+                            return false
+                        }
+                        readonly property bool moving: root.keyDragOn && picked
+                        height: parent.height
+                        Rectangle {     // ghost: where the keyframe still is while it is dragged
+                            visible: keyItem.moving
+                            x: root.tx(keyItem.modelData) - width / 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 9 * root.u
+                            height: width
+                            rotation: 45
+                            color: "#e5484d"
+                            opacity: 0.3
+                        }
+                        Rectangle {
+                            x: root.tx(keyItem.modelData + (keyItem.moving ? root.keyDragDt : 0)) - width / 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: (keyItem.picked ? 11 : 9) * root.u
+                            height: width
+                            rotation: 45
+                            color: keyItem.picked ? "white" : "#e5484d"
+                            border.width: keyItem.picked ? Math.max(1, Math.round(1.5 * root.u)) : 1
+                            border.color: keyItem.picked ? root.playheadColor : "#2a0808"
+                        }
+                    }
+                }
+
+                // One area for the whole lane, so that a drag survives the strips being redrawn.
+                MouseArea {
+                    id: laneArea
+                    anchors.fill: parent
+                    preventStealing: true
+                    hoverEnabled: r.isLayer
+                    property string mode: ""
+                    property real px: 0
+                    property bool keyDrag: false
+                    property real keyOld: 0
+                    property real keyNew: 0
+                    property bool band: false       // this press is a rectangle selection
+
+                    function hit(x) {       // which part of a strip is at x: "", "in", "out" or "move"
+                        var segs = r.isLayer && r.st.segs ? r.st.segs : []
+                        var grip = 7 * root.u
+                        for (var i = 0; i < segs.length; ++i) {
+                            var a = root.tx(segs[i][0]), b = root.tx(segs[i][1])
+                            if (x < a - 2 || x > b + 2)
+                                continue
+                            if (i === 0 && x <= a + grip && b - a > 2 * grip) return "in"
+                            if (i === segs.length - 1 && x >= b - grip && b - a > 2 * grip) return "out"
+                            return "move"
+                        }
+                        return ""
+                    }
+                    cursorShape: {
+                        if (!r.isLayer) return Qt.ArrowCursor
+                        var h = pressed ? mode : hit(mouseX)
+                        return h === "in" || h === "out" ? Qt.SizeHorCursor : Qt.ArrowCursor
+                    }
+                    onPressed: function(mouse) {
+                        root.focusList()
+                        px = mouse.x
+                        mode = ""
+                        band = false
+                        var ctrlKey = (mouse.modifiers & Qt.ControlModifier) !== 0
+                        if (!r.isLayer) {
+                            var times = r.st.times ? r.st.times : []
+                            var best = -1
+                            for (var i = 0; i < times.length; ++i)
+                                if (Math.abs(root.tx(times[i]) - mouse.x) <= 7 * root.u
+                                        && (best < 0 || Math.abs(root.tx(times[i]) - mouse.x) < Math.abs(root.tx(times[best]) - mouse.x)))
+                                    best = i
+                            if (best >= 0) {
+                                keyOld = times[best]
+                                keyNew = keyOld
+                                keyDrag = true
+                                root.backend.selectKey(r.row.id, keyOld, ctrlKey)
+                                root.keyDragDt = 0
+                                root.keyDragOn = true
+                            } else {
+                                band = true
+                                root.marqueeBegin(laneArea, mouse.x, mouse.y, ctrlKey)
+                            }
+                            return
+                        }
+                        mode = hit(mouse.x)
+                        if (mode === "") {
+                            band = true
+                            root.marqueeBegin(laneArea, mouse.x, mouse.y, ctrlKey)
+                            return
+                        }
+                        if (!r.selected || ctrlKey)
+                            root.backend.select(r.row.uid, ctrlKey, false)
+                        root.backend.stripBegin(r.row.uid, mode)
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed)
+                            return
+                        if (band) {
+                            root.marqueeMove(laneArea, mouse.x, mouse.y)
+                        } else if (keyDrag) {
+                            keyNew = keyOld + Math.round((root.xt(mouse.x) - root.xt(px)) * root.backend.fps) / root.backend.fps
+                            root.keyDragDt = keyNew - keyOld
+                        } else if (mode !== "" && Math.abs(mouse.x - px) > 2) {
+                            var snap = (mouse.modifiers & Qt.ShiftModifier) ? 8 * root.u / root.pxPerSec : 0
+                            root.backend.stripDrag((mouse.x - px) / root.pxPerSec, snap)
+                        }
+                    }
+                    onReleased: {
+                        if (band) {
+                            root.marqueeEnd()
+                            band = false
+                        } else if (keyDrag) {
+                            root.keyDragOn = false
+                            if (Math.abs(keyNew - keyOld) > 1e-6)
+                                root.backend.moveKey(r.row.id, keyOld, keyNew)
+                            keyDrag = false
+                        } else if (mode !== "") {
+                            root.backend.stripEnd()
+                        }
+                        mode = ""
+                    }
+                    onCanceled: { if (band) root.marqueeEnd(); if (mode !== "") root.backend.stripEnd(); mode = ""; keyDrag = false; band = false; root.keyDragOn = false }
+                    onWheel: function(wheel) {
+                        if (wheel.modifiers & Qt.ControlModifier) root.zoomAt(wheel.x, wheel.angleDelta.y > 0 ? 0.8 : 1.25)
+                        else if (wheel.modifiers & Qt.ShiftModifier) root.pan(wheel.angleDelta.y)
+                        else wheel.accepted = false
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        objectName: "olMarquee"
+        visible: root.marquee
+        x: Math.min(root.mx0, root.mx1)
+        y: Math.max(list.y, Math.min(root.my0, root.my1))
+        width: Math.abs(root.mx1 - root.mx0)
+        height: Math.max(0, Math.min(list.y + list.height, Math.max(root.my0, root.my1)) - y)
+        color: Qt.rgba(0.23, 0.5, 0.85, 0.18)
+        border.width: 1
+        border.color: root.playheadColor
+    }
+
+    // Messages from the backend.
+    Rectangle {
+        visible: toastText.text !== ""
+        anchors.left: parent.left
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 28 * root.u
+        width: root.contentWidth
+        height: toastText.implicitHeight + 8
+        color: "#4a3a1a"
+        UICore.Text {
+            id: toastText
+            objectName: "olToast"
+            anchors.fill: parent
+            anchors.margins: 4
+            wrapMode: Text.Wrap
+        }
+        Timer { id: toastTimer; interval: 6000; onTriggered: toastText.text = "" }
+    }
+
+    Connections {
+        target: root.backend
+        // A message from the backend: show it at the bottom of the panel for a few seconds.
+        function onMessage(text) {
+            toastText.text = text
+            toastTimer.restart()
+        }
+    }
+}

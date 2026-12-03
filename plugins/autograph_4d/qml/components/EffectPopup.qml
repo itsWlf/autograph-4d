@@ -1,0 +1,408 @@
+// The two popups behind the generator and modifier buttons.
+//   mode "add"      left click: what the Inspector opens. A name filter and the list of
+//                   generators (plus the project's sources for an image input) or modifiers;
+//                   choosing one applies it and closes the popup.
+//                   The "Layer Image" entry has a button that opens a third list, the layers
+//                   of the composition: choosing one makes a Layer Image linked to it.
+//   mode "applied"  middle click: the list of what is applied. Click a name to open it on its
+//                   own in the Properties (breadcrumb), the round button to remove it.
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.impl
+import QtQuick.Layouts
+import com.leftangle.UICore 1.0 as UICore
+
+UICore.Popup {
+    id: pop
+
+    property QtObject backend: null
+    property int rowId: -1
+    property string kind: "mod"          // "gen" | "mod"
+    property string mode: "add"          // "add" | "applied"
+    property var info: ({})
+    property var entries: []
+    property var sources: []
+    property var layers: []              // layers of the composition, for the Layer Image shortcut
+    property bool showLayers: false
+    property string layerFilter: ""
+    property bool loading: false
+    property int slotDim: 0
+    property string filter: ""
+    property string sourceFilter: ""
+    readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
+
+    readonly property bool isGen: kind === "gen"
+    readonly property bool allowed: !!(info && (isGen ? info.canGen : info.canMod))
+    readonly property var applied: {
+        if (!info)
+            return []
+        var src = isGen ? info.gens : info.mods
+        return src ? src : []
+    }
+
+    // The entries whose name contains the text of the search field.
+    function matches(list, text) {
+        var f = text.trim().toLowerCase()
+        if (f === "")
+            return list
+        return list.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
+    }
+
+    // Open the popup on a row's generator or modifier slot. mode "add" lists what can be added,
+    // "applied" what is on the slot now.
+    function openFor(item, rid, k, m) {
+        parent = item
+        rowId = rid
+        kind = k
+        mode = m
+        slotDim = 0
+        filter = ""
+        sourceFilter = ""
+        layerFilter = ""
+        showLayers = false
+        reload()
+        open()
+    }
+
+    // Ask the backend what the slot holds and offers, and keep the chosen dimension valid.
+    function reload() {
+        if (!backend || rowId < 0)
+            return
+        info = backend.slotInfo(rowId)
+        if (info.dims && info.dims.length > 0) {
+            var ok = false
+            for (var i = 0; i < info.dims.length; ++i)
+                if (info.dims[i].dim === slotDim)
+                    ok = true
+            if (!ok)
+                slotDim = info.dims[0].dim
+        }
+        sources = isGen ? backend.projectSources(rowId) : []
+        layers = isGen && info.layerImageId && backend.layerSources ? backend.layerSources(rowId) : []
+        reloadCatalog()
+    }
+
+    // The list of effects that fit the slot (it fills in while the backend still looks names up).
+    function reloadCatalog() {
+        var c = backend.catalog(kind, info.slotType ? info.slotType : "")
+        entries = c.entries ? c.entries : []
+        loading = !!c.loading
+    }
+
+    // The chosen effect: set it as the generator, or add it as a modifier.
+    function apply(classId) {
+        if (isGen)
+            backend.setGenerator(rowId, slotDim, classId)
+        else
+            backend.addModifier(rowId, slotDim, classId)
+        close()
+    }
+
+    x: parent ? parent.width - width : 0
+    y: parent ? parent.height + 2 : 0
+    padding: 6
+    modal: false
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+    onOpened: if (mode === "add") mainBox.filterInput.forceActiveFocus()
+
+    Connections {
+        target: pop.backend
+        enabled: pop.opened
+        function onCatalogChanged(key) { pop.reloadCatalog() }
+    }
+
+    // One filter + list box, as in the Inspector's popup.
+    component ListBox: Rectangle {
+        id: box
+        property alias placeholder: boxFilter.placeholderText
+        property alias filterInput: boxFilter
+        property var items: []
+        property int visibleItems: 10
+        property string sideId: ""           // the entry with this id gets the side button
+        property bool sideOn: false
+        signal chosen(var entry)
+        signal filterEdited(string text)
+        signal sideClicked()
+
+        implicitWidth: 210 * pop.u
+        implicitHeight: boxFilter.implicitHeight + boxList.height + 10
+        color: UICore.Theme.lightBackgroundColor
+        border.width: 1
+        border.color: UICore.Theme.outlineColor
+        radius: 3
+
+        UICore.TextLineInput {
+            id: boxFilter
+            x: 3
+            y: 3
+            width: parent.width - 6
+            background: Rectangle {
+                color: UICore.Theme.textInputSecondaryBackgroundColor
+                border.width: 1
+                border.color: boxFilter.activeFocus ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
+            }
+            onTextEdited: box.filterEdited(text)
+            Keys.onDownPressed: boxList.currentIndex = Math.min(boxList.count - 1, boxList.currentIndex + 1)
+            Keys.onUpPressed: boxList.currentIndex = Math.max(0, boxList.currentIndex - 1)
+            onAccepted: if (boxList.currentIndex >= 0 && boxList.currentIndex < box.items.length) box.chosen(box.items[boxList.currentIndex])
+            UICore.MouseDefocuser.enabled: false
+        }
+
+        ListView {
+            id: boxList
+            x: 3
+            y: boxFilter.y + boxFilter.height + 3
+            width: parent.width - 6
+            height: 24 * pop.u * box.visibleItems
+            clip: true
+            model: box.items
+            currentIndex: 0
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: boxList.contentHeight > boxList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+            delegate: Rectangle {
+                id: entry
+                required property var modelData
+                required property int index
+                width: boxList.width
+                height: 24 * pop.u
+                color: ListView.isCurrentItem ? UICore.Theme.hoverColor : "transparent"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 6
+                    anchors.rightMargin: 12
+                    spacing: 6
+                    IconImage {
+                        visible: !entry.modelData.color
+                        source: entry.modelData.icon ? entry.modelData.icon : "image://plugin-res/com.leftangle.AppLib/Icons/Empty_Icon"
+                        sourceSize: Qt.size(16, 16)
+                        color: "transparent"
+                        Layout.preferredWidth: 16
+                        Layout.preferredHeight: 16
+                    }
+                    // a layer: its colour dot, as in the Outliner
+                    Rectangle {
+                        visible: !!entry.modelData.color
+                        color: entry.modelData.color ? entry.modelData.color : "transparent"
+                        radius: width / 2
+                        Layout.preferredWidth: 12 * pop.u
+                        Layout.preferredHeight: 12 * pop.u
+                    }
+                    UICore.Text {
+                        text: entry.modelData.name
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Item {
+                        visible: entry.hasSide
+                        Layout.preferredWidth: 30 * pop.u
+                    }
+                }
+                readonly property bool hasSide: box.sideId !== "" && modelData.id === box.sideId
+                MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    onEntered: boxList.currentIndex = entry.index
+                    onClicked: box.chosen(entry.modelData)
+                }
+                // The side button of the "Layer Image" entry: a list glyph, drawn here so that
+                // it scales with the UI.
+                Rectangle {
+                    objectName: "layerListButton"
+                    visible: entry.hasSide
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    width: 32 * pop.u
+                    height: parent.height
+                    color: box.sideOn ? UICore.Theme.highlightColor : (sideArea.containsMouse ? Qt.lighter(UICore.Theme.lightBackgroundColor, 1.9)
+                                                                                              : Qt.lighter(UICore.Theme.lightBackgroundColor, 1.5))
+                    Column {
+                        anchors.centerIn: parent
+                        spacing: 3 * pop.u
+                        Repeater {
+                            model: 3
+                            Row {
+                                spacing: 2 * pop.u
+                                Rectangle { width: 2 * pop.u; height: 2 * pop.u; color: UICore.Theme.textColor }
+                                Rectangle { width: 11 * pop.u; height: 2 * pop.u; color: UICore.Theme.textColor }
+                            }
+                        }
+                    }
+                    MouseArea {
+                        id: sideArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: box.sideClicked()
+                    }
+                    UICore.ToolTip {
+                        visible: sideArea.containsMouse
+                        text: "Choose a layer of this composition"
+                        delay: 700
+                    }
+                }
+            }
+        }
+    }
+
+    contentItem: ColumnLayout {
+        spacing: 6
+
+        // ---------------------------------------------------------------- applied list
+        UICore.Text {
+            visible: pop.mode === "applied"
+            text: pop.isGen ? "Generators" : "Modifiers"
+            font: UICore.Theme.panelTitleFont
+            horizontalAlignment: Text.AlignHCenter
+            Layout.fillWidth: true
+            Layout.minimumWidth: 200 * pop.u
+        }
+
+        Repeater {
+            model: pop.mode === "applied" ? pop.applied : []
+            Rectangle {
+                id: appliedRow
+                required property var modelData
+                Layout.fillWidth: true
+                Layout.preferredHeight: 26 * pop.u
+                radius: 3
+                color: appliedHover.hovered ? UICore.Theme.hoverColor : "transparent"
+                HoverHandler { id: appliedHover }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                        var e = appliedRow.modelData
+                        pop.close()
+                        pop.backend.focusSlot(pop.rowId, pop.kind, e.dim, e.index)
+                    }
+                }
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 2
+                    anchors.rightMargin: 6
+                    spacing: 6
+                    // Remove sits on the left, away from where a click on the name lands.
+                    IconBtn {
+                        iconPath: "Timeline/Remove_Filters"
+                        tip: "Remove"
+                        onClicked: {
+                            if (pop.isGen)
+                                pop.backend.setGenerator(pop.rowId, appliedRow.modelData.dim, "")
+                            else
+                                pop.backend.removeModifier(pop.rowId, appliedRow.modelData.dim, appliedRow.modelData.index)
+                            Qt.callLater(pop.reload)
+                        }
+                    }
+                    IconImage {
+                        source: appliedRow.modelData.icon ? appliedRow.modelData.icon
+                                : "image://plugin-res/com.leftangle.AppLib/Icons/Params/" + (pop.isGen ? "Generators_Button" : "Modifiers_Button")
+                        sourceSize: Qt.size(16, 16)
+                        color: "transparent"
+                        opacity: appliedRow.modelData.enabled === false ? 0.4 : 1
+                        Layout.preferredWidth: 16
+                        Layout.preferredHeight: 16
+                    }
+                    UICore.Text {
+                        text: appliedRow.modelData.name
+                              + (pop.info.dims && pop.info.dims.length > 1 ? "  (" + pop.info.dims[appliedRow.modelData.dim].label + ")" : "")
+                        opacity: appliedRow.modelData.enabled === false ? 0.5 : 1
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                }
+            }
+        }
+
+        UICore.Text {
+            visible: pop.mode === "applied" && pop.applied.length === 0
+            text: pop.isGen ? (pop.info && pop.info.driven && pop.info.canGen ? "Driven; the generator of a unified\nparameter cannot be listed." : "No generator applied")
+                            : "No modifiers applied"
+            color: UICore.Theme.disabledTextColor
+            horizontalAlignment: Text.AlignHCenter
+            Layout.fillWidth: true
+        }
+
+        // ---------------------------------------------------------------- add list
+        UICore.Text {
+            visible: pop.mode === "add" && !pop.allowed
+            text: "This parameter takes no " + (pop.isGen ? "generator." : "modifiers.")
+            color: UICore.Theme.disabledTextColor
+        }
+
+        // Per-dimension slot choice when the Param is in Separated mode
+        RowLayout {
+            visible: pop.mode === "add" && pop.allowed && !!(pop.info.dims && pop.info.dims.length > 1)
+            spacing: 2
+            UICore.Text { text: "Apply to"; color: UICore.Theme.disabledTextColor }
+            Repeater {
+                model: pop.info.dims ? pop.info.dims : []
+                Rectangle {
+                    id: dimChip
+                    required property var modelData
+                    width: 24; height: 20; radius: 3
+                    color: pop.slotDim === modelData.dim ? UICore.Theme.highlightColor : UICore.Theme.lightBackgroundColor
+                    UICore.Text { anchors.centerIn: parent; text: dimChip.modelData.label }
+                    MouseArea { anchors.fill: parent; onClicked: pop.slotDim = dimChip.modelData.dim }
+                }
+            }
+        }
+
+        RowLayout {
+            visible: pop.mode === "add" && pop.allowed
+            spacing: 2
+
+            ListBox {
+                id: layerBox
+                objectName: "layerBox"
+                visible: pop.isGen && pop.showLayers
+                placeholder: "Type existing layer number"
+                items: pop.matches(pop.layers, pop.layerFilter)
+                onFilterEdited: function(text) { pop.layerFilter = text }
+                onChosen: function(entry) {
+                    pop.backend.setLayerImageFrom(pop.rowId, pop.slotDim, entry.id)
+                    pop.close()
+                }
+                onVisibleChanged: {
+                    if (!visible)
+                        filterInput.text = ""
+                    else
+                        filterInput.forceActiveFocus()
+                }
+            }
+            ListBox {
+                visible: pop.isGen && pop.sources.length > 0
+                placeholder: "Type existing source name"
+                items: pop.matches(pop.sources, pop.sourceFilter)
+                onFilterEdited: function(text) { pop.sourceFilter = text }
+                onChosen: function(entry) {
+                    pop.backend.setGeneratorFromItem(pop.rowId, pop.slotDim, entry.id)
+                    pop.close()
+                }
+                onVisibleChanged: if (!visible) filterInput.text = ""
+            }
+            ListBox {
+                id: mainBox
+                placeholder: pop.isGen ? "Type generator name" : "Type modifier name"
+                visibleItems: pop.isGen ? 10 : 14
+                items: {
+                    var list = pop.matches(pop.entries, pop.filter)
+                    if (pop.isGen && pop.applied.length > 0 && pop.filter.trim() === "")
+                        list = [{ id: "", name: "None (disconnect)", icon: "image://plugin-res/com.leftangle.AppLib/Icons/Params/Link_OFF" }].concat(list)
+                    return list
+                }
+                sideId: pop.isGen && pop.layers.length > 0 && pop.info.layerImageId ? pop.info.layerImageId : ""
+                sideOn: pop.showLayers
+                onSideClicked: pop.showLayers = !pop.showLayers
+                onFilterEdited: function(text) { pop.filter = text }
+                onChosen: function(entry) { pop.apply(entry.id) }
+            }
+        }
+
+        UICore.Text {
+            visible: pop.mode === "add" && pop.allowed && pop.loading
+            text: "Loading the effect list…"
+            color: UICore.Theme.disabledTextColor
+        }
+    }
+
+    onAboutToShow: mainBox.filterInput.text = ""
+}

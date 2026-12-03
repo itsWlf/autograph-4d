@@ -1,0 +1,1195 @@
+// Attributes panel: a Selection Overview block above a Properties block, separated by a
+// draggable divider. Each block can be switched off with the two buttons at the top right.
+// Created by init.py with createWithInitialProperties({backend}).
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.impl
+import QtQuick.Layouts
+import com.leftangle.UICore 1.0 as UICore
+import "components"
+
+Rectangle {
+    id: root
+    objectName: "attributesPanelRoot"
+
+    required property QtObject backend      // ap_backend.Backend
+
+    // Test hook: lay the content out at this width instead of the panel's (0 = off).
+    property real debugWidth: 0
+
+    // Every size below is multiplied by the UI scale set in Autograph's preferences.
+    readonly property real u: UICore.Theme.guiScaleFactor
+    readonly property real contentWidth: debugWidth > 0 ? Math.min(debugWidth, width) : width
+    readonly property real labelWidth: Math.max(96 * u, Math.min(170 * u, contentWidth * 0.27))
+    readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
+    readonly property bool hasTarget: backend.targetCount > 0
+    // Layer tree: x of the divider between the name column and the tag column.
+    readonly property real treeButtonsWidth: (6 + 24 + 3 + 22 + 6) * u
+    readonly property real treeSplitX: Math.max(70 * u, Math.min(treeArea.width - treeButtonsWidth - 30 * u,
+                                                                 backend.treeSplit * u))
+
+    // Colours of the design, derived from Autograph's theme so they follow it.
+    readonly property color bodyColor: UICore.Theme.lightBackgroundColor
+    readonly property color overviewColor: UICore.Theme.windowBackgroundColor
+    readonly property color controlColor: Qt.lighter(bodyColor, 1.45)
+    readonly property color fieldColor: Qt.darker(bodyColor, 1.55)
+    // Shared with the Outliner and the Sources panel: the band at the bottom with the filter,
+    // its buttons and boxes, and a selected row.
+    readonly property color barColor: "#181818"
+    readonly property color barButtonColor: "#444444"
+    readonly property color barFieldColor: "#080808"
+    readonly property color barFieldBorderColor: "#2c2c2c"
+    readonly property color barMarkColor: "#3b7fd9"
+    readonly property color selectColor: "#183952"
+
+    color: UICore.Theme.windowBackgroundColor
+    clip: true
+
+    // Polling stops while the panel is hidden behind another tab.
+    Binding {
+        target: root.backend
+        property: "active"
+        value: root.visible
+    }
+
+    // ---------------------------------------------------------------- popups shared by all rows
+    function openEffectPopup(item, rowId, kind, mode) { effectPopup.openFor(item, rowId, kind, mode) }
+
+    // Colour picker of a colour row: every change goes to the row's dimensions, and the whole
+    // drag is one undo step (beginEdit / endEdit, as for a number field that is dragged).
+    function openColorPicker(item, row, vals) {
+        colorPicker.rowId = row.id
+        colorPicker.dims = row.nd ? row.nd : 3
+        colorPicker.openAt(item, vals.length > 0 ? vals[0] : 0, vals.length > 1 ? vals[1] : 0, vals.length > 2 ? vals[2] : 0,
+                           vals.length > 3 ? vals[3] : 1, colorPicker.dims > 3)
+    }
+
+    ColorPicker {
+        id: colorPicker
+        objectName: "colorPicker"
+        property int rowId: -1
+        property int dims: 3
+        onBegan: root.backend.beginEdit(rowId)
+        onEnded: root.backend.endEdit()
+        onEdited: function(r, g, b, a) {
+            var v = [r, g, b, a]
+            for (var i = 0; i < Math.min(dims, 4); ++i)
+                root.backend.setValue(rowId, i, v[i])
+        }
+    }
+
+    // The presets popup, below the star button.
+    function openPresetPopup() {
+        presetPopup.parent = presetButton
+        presetPopup.open()
+    }
+
+    // The small list that switches a value between unified, separated and single dimensions.
+    function openDimPopup(item, rowId, mode) {
+        dimPopup.parent = item
+        dimPopup.rowId = rowId
+        dimPopup.mode = mode
+        dimPopup.open()
+    }
+
+    // The list of a dropdown value, opened below `item`; choosing an entry sets the value of row
+    // `row`.
+    function openChoicePopup(item, row, current) {
+        choicePopup.parent = item
+        choicePopup.rowId = row.id
+        choicePopup.choices = row.choices ? row.choices : []
+        choicePopup.current = current
+        choicePopup.open()
+    }
+
+    EffectPopup {
+        id: effectPopup
+        backend: root.backend
+    }
+
+    // Presets of what the Properties show (a layer, or the generator / modifier opened in the
+    // breadcrumb). Plus saves the current settings; the text in the field is the new preset's
+    // name and filters the list. Click a preset to apply it.
+    UICore.Popup {
+        id: presetPopup
+        objectName: "presetPopup"
+        property var items: []
+        property string filter: ""
+        readonly property var shown: {
+            var f = filter.trim().toLowerCase()
+            if (f === "")
+                return items
+            return items.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
+        }
+        function reload() { items = root.backend.presets() }
+        // Save what the Properties show as a preset. The text in the field is its name (empty: a
+        // name is made up).
+        function save() {
+            var used = root.backend.savePreset(presetName.text)
+            if (used !== "") {
+                presetName.text = ""
+                filter = ""
+            }
+            reload()
+        }
+        x: parent ? parent.width - width - (parent.implicitWidth ? parent.width + 4 : 0) : 0
+        y: 0
+        padding: 0
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onAboutToShow: {
+            presetName.text = ""
+            filter = ""
+            reload()
+        }
+        onOpened: presetName.forceActiveFocus()
+        contentItem: Column {
+            width: 204 * root.u
+            Row {
+                width: parent.width
+                IconBtn {
+                    id: presetAdd
+                    objectName: "presetAdd"
+                    iconPath: "Panels/Presets/Add_Presets"
+                    tip: "Save the current settings as a preset.\nThe text in the field is its name."
+                    implicitHeight: presetName.height
+                    onClicked: presetPopup.save()
+                }
+                UICore.TextLineInput {
+                    id: presetName
+                    objectName: "presetName"
+                    width: parent.width - presetAdd.width
+                    placeholderText: "Search presets…"
+                    horizontalAlignment: Text.AlignHCenter
+                    background: Rectangle {
+                        color: UICore.Theme.textInputSecondaryBackgroundColor
+                        border.width: 1
+                        border.color: presetName.activeFocus ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
+                    }
+                    onTextEdited: presetPopup.filter = text
+                    onAccepted: presetPopup.save()
+                    UICore.MouseDefocuser.enabled: false
+                }
+            }
+            ListView {
+                id: presetList
+                width: parent.width
+                height: Math.min(count, 10) * 24 * root.u
+                clip: true
+                model: presetPopup.shown
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: presetList.contentHeight > presetList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+                delegate: Rectangle {
+                    id: presetRow
+                    required property var modelData
+                    width: presetList.width
+                    height: 24 * root.u
+                    color: presetHover.hovered ? UICore.Theme.hoverColor : root.fieldColor
+                    HoverHandler { id: presetHover }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            presetPopup.close()
+                            root.backend.applyPreset(presetRow.modelData.id)
+                        }
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 6
+                        anchors.rightMargin: 2
+                        spacing: 6
+                        IconImage {
+                            source: presetRow.modelData.icon ? presetRow.modelData.icon : root.appIcons + "Panels/Presets/Apply_Preset"
+                            sourceSize: Qt.size(14 * root.u, 14 * root.u)
+                            color: "transparent"
+                            Layout.preferredWidth: 14 * root.u
+                            Layout.preferredHeight: 14 * root.u
+                        }
+                        UICore.Text {
+                            text: presetRow.modelData.name
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        IconBtn {
+                            iconPath: "Timeline/Remove_Filters"
+                            tip: "Remove this preset"
+                            onClicked: {
+                                root.backend.removePreset(presetRow.modelData.id)
+                                presetPopup.reload()
+                            }
+                        }
+                    }
+                }
+            }
+            UICore.Text {
+                visible: presetList.count === 0
+                width: parent.width
+                topPadding: 5
+                bottomPadding: 5
+                horizontalAlignment: Text.AlignHCenter
+                text: presetPopup.items.length === 0 ? "No presets yet" : "Enter saves it under this name"
+                color: UICore.Theme.disabledTextColor
+            }
+        }
+    }
+
+    UICore.Popup {
+        id: dimPopup
+        property int rowId: -1
+        property int mode: 0
+        x: parent ? parent.width - width : 0
+        y: parent ? parent.height + 2 : 0
+        padding: 4
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: Column {
+            Repeater {
+                model: [
+                    { mode: 0, label: "Unified", icon: "Params/Unified", hint: "One generator / modifier slot for all dimensions" },
+                    { mode: 1, label: "Separated", icon: "Params/Separated", hint: "Each dimension animated and driven on its own" },
+                    { mode: 2, label: "Single", icon: "Params/Single", hint: "One value used by every dimension" }
+                ]
+                Rectangle {
+                    id: dimEntry
+                    required property var modelData
+                    width: 150
+                    height: 24
+                    color: dimHover.hovered ? UICore.Theme.hoverColor
+                                            : (dimPopup.mode === modelData.mode ? UICore.Theme.lightBackgroundColor : "transparent")
+                    HoverHandler { id: dimHover }
+                    Row {
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: 6
+                        spacing: 8
+                        Image { source: root.appIcons + dimEntry.modelData.icon; sourceSize: Qt.size(16, 16) }
+                        UICore.Text { text: dimEntry.modelData.label }
+                    }
+                    UICore.ToolTip { visible: dimHover.hovered; text: dimEntry.modelData.hint; delay: 700 }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            root.backend.setDimensionMode(dimPopup.rowId, dimEntry.modelData.mode)
+                            dimPopup.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    UICore.Popup {
+        id: choicePopup
+        property int rowId: -1
+        property var choices: []
+        property string current: ""
+        x: 0
+        y: parent ? parent.height + 2 : 0
+        width: parent ? Math.max(150, parent.width) : 150
+        padding: 4
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: ListView {
+            id: choiceList
+            clip: true
+            implicitHeight: Math.min(320, contentHeight)
+            model: choicePopup.choices
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: choiceList.contentHeight > choiceList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+            delegate: Rectangle {
+                id: choiceEntry
+                required property var modelData
+                width: choiceList.width
+                height: 22
+                color: !modelData.sep && choiceHover.hovered ? UICore.Theme.hoverColor
+                       : (modelData.id === choicePopup.current && !modelData.sep ? UICore.Theme.lightBackgroundColor : "transparent")
+                HoverHandler { id: choiceHover }
+                UICore.Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: choiceEntry.modelData.sep ? 4 : 12
+                    width: parent.width - x - 10
+                    text: choiceEntry.modelData.label
+                    elide: Text.ElideRight
+                    font.bold: !!choiceEntry.modelData.sep
+                    color: choiceEntry.modelData.sep ? UICore.Theme.disabledTextColor : UICore.Theme.textColor
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: !choiceEntry.modelData.sep
+                    onClicked: {
+                        root.backend.setValue(choicePopup.rowId, 0, choiceEntry.modelData.id)
+                        choicePopup.close()
+                    }
+                }
+            }
+        }
+    }
+
+    UICore.Popup {
+        id: filterTypePopup
+        x: parent ? Math.min(0, parent.width - width) : 0
+        y: parent ? -height - 2 : 0
+        padding: 4
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: Column {
+            Repeater {
+                model: [ { id: "all", label: "All properties" },
+                         { id: "animated", label: "Animated (has keyframes)" },
+                         { id: "driven", label: "Driven (generator or modifier)" } ]
+                Rectangle {
+                    id: ftEntry
+                    required property var modelData
+                    width: 210
+                    height: 24
+                    color: ftHover.hovered ? UICore.Theme.hoverColor
+                                           : (root.backend.filterType === modelData.id ? UICore.Theme.lightBackgroundColor : "transparent")
+                    HoverHandler { id: ftHover }
+                    UICore.Text { anchors.verticalCenter: parent.verticalCenter; x: 8; text: ftEntry.modelData.label }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            root.backend.filterType = ftEntry.modelData.id
+                            filterTypePopup.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- tags: rectangle selection
+    // Started by a press on a tag or on an empty spot of the layer tree (TreeRow, treeEmpty).
+    // The rectangle is kept in treeArea's coordinates.
+    property bool tagMarquee: false
+    property bool tagMarqueeCtrl: false
+    property real tmx0: 0
+    property real tmy0: 0
+    property real tmx1: 0
+    property real tmy1: 0
+
+    // A press in the layer tree that may become a selection rectangle over tags. The corner is kept
+    // in the tree area's coordinates, since the rows scroll.
+    function tagMarqueeBegin(item, x, y, ctrl) {
+        var q = item.mapToItem(treeArea, x, y)
+        tmx0 = q.x; tmy0 = q.y; tmx1 = q.x; tmy1 = q.y
+        tagMarqueeCtrl = ctrl
+        tagMarquee = false
+        treeList.forceActiveFocus()
+    }
+
+    // The mouse moved with the button down. After a few pixels it is a rectangle: every row is
+    // asked which of its tags the rectangle covers, and the backend selects those.
+    function tagMarqueeMove(item, x, y) {
+        var q = item.mapToItem(treeArea, x, y)
+        tmx1 = q.x; tmy1 = q.y
+        if (!tagMarquee && (Math.abs(tmx1 - tmx0) > 4 * u || Math.abs(tmy1 - tmy0) > 4 * u))
+            tagMarquee = true
+        if (!tagMarquee)
+            return
+        var x0 = Math.min(tmx0, tmx1), x1 = Math.max(tmx0, tmx1)
+        var y0 = Math.min(tmy0, tmy1), y1 = Math.max(tmy0, tmy1)
+        var picks = []
+        for (var i = 0; i < treeList.count; ++i) {
+            var it = treeList.itemAtIndex(i)
+            if (it && it.picksIn)
+                picks = picks.concat(it.picksIn(treeArea, x0, y0, x1, y1))
+        }
+        backend.marqueeTags(picks, tagMarqueeCtrl)
+    }
+
+    // true when a rectangle was drawn (the press was not a click)
+    function tagMarqueeEnd() {
+        var was = tagMarquee
+        tagMarquee = false
+        if (was)
+            backend.marqueeTagsEnd()
+        return was
+    }
+
+    // A small list-of-actions popup: tab and parameter context menus, the parameter type list.
+    function openMenu(item, entries, px, py) {
+        menuPopup.parent = item
+        menuPopup.entries = entries
+        menuPopup.atMouse = px !== undefined
+        menuPopup.px = px !== undefined ? px : 0
+        menuPopup.py = py !== undefined ? py : 0
+        menuPopup.open()
+    }
+
+    // Values are selected by clicking their name (Ctrl adds). Delete removes the selected
+    // custom parameters.
+    property var selRows: []
+
+    // Select a value or group by a click on its name (Ctrl adds; a click on the only selected row
+    // deselects it).
+    function selectRow(id, additive) {
+        var list = additive ? selRows.slice() : []
+        var at = list.indexOf(id)
+        if (at >= 0)
+            list.splice(at, 1)
+        else
+            list.push(id)
+        if (!additive && selRows.length === 1 && selRows[0] === id)
+            list = []
+        selRows = list
+        rowList.forceActiveFocus()
+    }
+
+    // Right-click menu of a value: what the Inspector's own menu offers, as far as the API goes.
+    function openValueMenu(item, row, px, py) {
+        var entries = root.backend.valueMenu(row.id)
+        if (!entries || entries.length === 0)
+            return
+        menuPopup.action = function(entry) {
+            if (entry.arg === "rename")
+                openRename(item, row.label, function(text) { root.backend.renameParam(row.id, text) })
+            else
+                root.backend.menuAction(row.id, entry.arg)
+        }
+        openMenu(item, entries, px, py)
+    }
+
+    // The list of parameter types that can be added to a custom tab.
+    function openAddParamPopup(item, tabId) {
+        var list = []
+        var types = root.backend.paramTypes
+        for (var i = 0; i < types.length; ++i)
+            list.push({ label: types[i].label, arg: types[i].id })
+        menuPopup.action = function(entry) { root.backend.addParam(tabId, entry.arg) }
+        openMenu(item, list)
+    }
+
+    // The right-click menu of a custom tab: rename, remove.
+    function openTabMenu(item, tab) {
+        menuPopup.action = function(entry) {
+            if (entry.arg === "rename")
+                openRename(item, tab.label, function(text) { root.backend.renameTab(tab.id, text) })
+            else
+                root.backend.removeTab(tab.id)
+        }
+        openMenu(item, [ { label: "Rename tab\u2026", arg: "rename" }, { label: "Remove tab", arg: "remove" } ])
+    }
+
+    // A small text field below `item`; `done(text)` is called when Enter is pressed.
+    function openRename(item, text, done) {
+        renamePopup.parent = item
+        renamePopup.done = done
+        renameInput.text = text
+        renamePopup.open()
+        renameInput.forceActiveFocus()
+        renameInput.selectAll()
+    }
+
+    UICore.Popup {
+        id: menuPopup
+        property var entries: []
+        property var action: null
+        property bool atMouse: false
+        property real px: 0
+        property real py: 0
+        x: atMouse ? px : 0
+        y: atMouse ? py : (parent ? parent.height + 2 : 0)
+        padding: 4
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: ListView {
+            id: menuList
+            clip: true
+            implicitWidth: 170 * root.u
+            implicitHeight: Math.min(420 * root.u, contentHeight)
+            model: menuPopup.entries
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: menuList.contentHeight > menuList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+            delegate: Rectangle {
+                id: menuEntry
+                required property var modelData
+                readonly property bool isSep: !!modelData.sep
+                readonly property bool usable: !isSep && modelData.enabled !== false
+                width: menuList.width
+                height: (isSep ? 7 : 22) * root.u
+                color: usable && menuHover.hovered ? UICore.Theme.hoverColor : "transparent"
+                HoverHandler { id: menuHover }
+                Rectangle {
+                    visible: menuEntry.isSep
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: 4 * root.u
+                    width: parent.width - 2 * x
+                    height: 1
+                    color: UICore.Theme.outlineColor
+                }
+                UICore.Text {
+                    visible: !menuEntry.isSep
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: 8 * root.u
+                    width: parent.width - 2 * x
+                    text: menuEntry.modelData.label
+                    elide: Text.ElideRight
+                    color: menuEntry.usable ? UICore.Theme.textColor : UICore.Theme.disabledTextColor
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: menuEntry.usable
+                    onClicked: {
+                        var fn = menuPopup.action
+                        var entry = menuEntry.modelData
+                        menuPopup.close()
+                        if (fn)
+                            fn(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    UICore.Popup {
+        id: renamePopup
+        property var done: null
+        x: 0
+        y: parent ? parent.height + 2 : 0
+        padding: 6
+        modal: false
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        contentItem: UICore.TextLineInput {
+            id: renameInput
+            implicitWidth: 180 * root.u
+            onAccepted: {
+                var fn = renamePopup.done
+                var text = renameInput.text
+                renamePopup.close()
+                if (fn && text.trim() !== "")
+                    fn(text)
+            }
+            UICore.MouseDefocuser.enabled: false
+        }
+    }
+
+    // ---------------------------------------------------------------- reusable pieces
+
+    // The two switches that show or hide the blocks. They live in the first visible header.
+    component SectionToggles: RowLayout {
+        spacing: 2
+        UICore.CheckToolButton {
+            objectName: "toggleOverview"
+            implicitWidth: 24 * root.u; implicitHeight: 22 * root.u
+            icon.source: root.appIcons + "Viewer/Panel_Overview"
+            icon.width: 16 * root.u; icon.height: 16 * root.u
+            checked: root.backend.showOverview
+            onClicked: root.backend.showOverview = !root.backend.showOverview
+            UICore.ToolTip { visible: parent.hovered; text: "Show or hide the Selection Overview"; delay: 700 }
+        }
+        UICore.CheckToolButton {
+            objectName: "toggleProperties"
+            implicitWidth: 24 * root.u; implicitHeight: 22 * root.u
+            icon.source: root.appIcons + "Viewer/Settings_Toolbar"
+            icon.width: 16 * root.u; icon.height: 16 * root.u
+            checked: root.backend.showProperties
+            onClicked: root.backend.showProperties = !root.backend.showProperties
+            UICore.ToolTip { visible: parent.hovered; text: "Show or hide the Properties"; delay: 700 }
+        }
+    }
+
+    component BlockHeader: Rectangle {
+        id: bh
+        property string title: ""
+        property string iconUrl: ""
+        property bool showToggles: false
+        property bool showArrows: false
+        Layout.fillWidth: true
+        Layout.preferredHeight: 28 * root.u
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: UICore.Style.properties_header_gradient_top }
+            GradientStop { position: 1.0; color: UICore.Style.properties_header_gradient_bottom }
+        }
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 8
+            anchors.rightMargin: 4
+            spacing: 8
+            IconImage { source: bh.iconUrl; sourceSize: Qt.size(16 * root.u, 16 * root.u); color: UICore.Theme.textColor
+                        Layout.preferredWidth: 16 * root.u; Layout.preferredHeight: 16 * root.u }
+            UICore.Text { text: bh.title; font: UICore.Theme.panelTitleFont }
+            Item { Layout.fillWidth: true }
+            // Step through the selected items: which one the Properties show.
+            IconBtn {
+                visible: bh.showArrows
+                enabled: root.backend.targetCount > 1
+                iconPath: "PropertiesWindow/Back"
+                tip: "Show the previous selected item's properties"
+                onClicked: root.backend.stepPrimary(-1)
+            }
+            IconBtn {
+                visible: bh.showArrows
+                enabled: root.backend.targetCount > 1
+                iconPath: "PropertiesWindow/Forward"
+                tip: "Show the next selected item's properties"
+                onClicked: root.backend.stepPrimary(1)
+            }
+            SectionToggles { visible: bh.showToggles }
+        }
+    }
+
+    Item {
+        id: content
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        width: root.contentWidth
+
+        readonly property bool both: root.backend.showOverview && root.backend.showProperties
+        readonly property real overviewHeight: !root.backend.showOverview ? 0
+            : (!both ? height : Math.max(56 * root.u, Math.min(height - 120 * root.u, height * root.backend.overviewRatio)))
+
+        // ------------------------------------------------------------ Selection Overview
+        Rectangle {
+            id: overviewBlock
+            objectName: "overviewBlock"
+            visible: root.backend.showOverview
+            width: parent.width
+            height: content.overviewHeight
+            color: root.overviewColor
+            clip: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 0
+
+                BlockHeader {
+                    title: "Selection Overview"
+                    iconUrl: root.appIcons + "Viewer/Panel_Overview"
+                    showToggles: true
+                    showArrows: true
+                }
+
+                // Chips: one per selected item, in timeline order. Click switches the item on or
+                // off in the tree below. At most two rows; more scroll.
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(chips.implicitHeight + 8 * root.u, 58 * root.u)
+                    visible: root.hasTarget
+                    clip: true
+                    Flickable {
+                        anchors.fill: parent
+                        anchors.margins: 4 * root.u
+                        contentHeight: chips.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { }
+                        Flow {
+                            id: chips
+                            width: parent.width
+                            spacing: 3 * root.u
+                            Repeater {
+                                model: root.backend.overview
+                                Rectangle {
+                                    id: chip
+                                    required property var modelData
+                                    objectName: "chip_" + modelData.index
+                                    width: chipRow.implicitWidth + 12 * root.u
+                                    height: 22 * root.u
+                                    radius: 3
+                                    color: modelData.shown ? UICore.Theme.highlightColor : root.controlColor
+                                    border.width: modelData.primary ? 1 : 0
+                                    border.color: UICore.Theme.textColor
+                                    Row {
+                                        id: chipRow
+                                        anchors.centerIn: parent
+                                        spacing: 5 * root.u
+                                        Rectangle {
+                                            width: 8 * root.u; height: 8 * root.u; radius: 4 * root.u
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: chip.modelData.color
+                                        }
+                                        UICore.Text {
+                                            text: chip.modelData.number !== "" ? chip.modelData.number : chip.modelData.name
+                                            opacity: chip.modelData.shown ? 1 : 0.6
+                                        }
+                                    }
+                                    UICore.ToolTip {
+                                        visible: chipHover.hovered
+                                        text: chip.modelData.name + "\nClick: show or hide in the overview"
+                                        delay: 500
+                                    }
+                                    HoverHandler { id: chipHover }
+                                    MouseArea { anchors.fill: parent; onClicked: root.backend.toggleTreeShown(chip.modelData.index) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The layer tree: names | tags | FX and add-modifier buttons. The first divider
+                // can be dragged.
+                Item {
+                    id: treeArea
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    visible: root.hasTarget
+                    clip: true
+
+                    UICore.DesktopListView {
+                        id: treeList
+                        objectName: "treeList"
+                        anchors.fill: parent
+                        bottomMargin: 0
+                        model: root.backend.treeModel
+                        reuseItems: false
+                        cacheBuffer: 300
+                        delegate: TreeRow {
+                            backend: root.backend
+                            panel: root
+                        }
+                        // Delete removes the selected tags (modifiers). The key is claimed
+                        // before Autograph's own shortcut, which would remove the layer.
+                        Keys.onShortcutOverride: function(event) {
+                            event.accepted = (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace)
+                                             && root.backend.tagSelCount > 0
+                        }
+                        Keys.onPressed: function(event) {
+                            if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.backend.tagSelCount > 0) {
+                                root.backend.removeSelectedTags()
+                                event.accepted = true
+                            }
+                        }
+                    }
+                    // Below the rows: a click clears the tag selection, a drag draws a rectangle.
+                    MouseArea {
+                        id: treeEmpty
+                        objectName: "treeEmpty"
+                        y: Math.max(0, Math.min(treeArea.height, treeList.contentHeight - treeList.contentY))
+                        width: parent.width
+                        height: Math.max(0, treeArea.height - y)
+                        preventStealing: true
+                        onPressed: function(mouse) {
+                            root.tagMarqueeBegin(treeEmpty, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        }
+                        onPositionChanged: function(mouse) { if (pressed) root.tagMarqueeMove(treeEmpty, mouse.x, mouse.y) }
+                        onReleased: function(mouse) {
+                            if (!root.tagMarqueeEnd() && !(mouse.modifiers & Qt.ControlModifier))
+                                root.backend.clearTagSelection()
+                        }
+                        onCanceled: root.tagMarqueeEnd()
+                    }
+                    Rectangle {
+                        objectName: "tagMarquee"
+                        visible: root.tagMarquee
+                        x: Math.min(root.tmx0, root.tmx1)
+                        y: Math.max(0, Math.min(root.tmy0, root.tmy1))
+                        width: Math.abs(root.tmx1 - root.tmx0)
+                        height: Math.max(0, Math.min(treeArea.height, Math.max(root.tmy0, root.tmy1)) - y)
+                        color: Qt.rgba(0.23, 0.5, 0.85, 0.18)
+                        border.width: 1
+                        border.color: root.barMarkColor
+                        z: 3
+                    }
+                    Rectangle {
+                        id: treeDivider
+                        objectName: "treeDivider"
+                        x: Math.round(root.treeSplitX)
+                        width: Math.max(1, Math.round(root.u))
+                        height: Math.min(parent.height, treeList.contentHeight)
+                        // Only the handle: the line itself is drawn by the rows below the layer
+                        // strips (TreeRow), so that it does not cross them.
+                        color: treeDividerArea.containsMouse || treeDividerArea.pressed ? UICore.Theme.highlightColor : "transparent"
+                        MouseArea {
+                            id: treeDividerArea
+                            anchors.fill: parent
+                            anchors.leftMargin: -3 * root.u
+                            anchors.rightMargin: -3 * root.u
+                            hoverEnabled: true
+                            cursorShape: Qt.SplitHCursor
+                            preventStealing: true
+                            onPositionChanged: function(mouse) {
+                                if (!pressed)
+                                    return
+                                var p = mapToItem(treeArea, mouse.x, mouse.y)
+                                var x = Math.max(70 * root.u, Math.min(treeArea.width - root.treeButtonsWidth - 30 * root.u, p.x))
+                                root.backend.treeSplit = x / root.u
+                            }
+                            onDoubleClicked: root.backend.treeSplit = 170
+                        }
+                    }
+                    Rectangle {
+                        x: Math.round(treeArea.width - treeList.rightMargin - root.treeButtonsWidth)
+                        width: Math.max(1, Math.round(root.u))
+                        height: treeDivider.height
+                        color: Qt.rgba(1, 1, 1, 0.08)
+                    }
+                }
+
+                UICore.Text {
+                    visible: !root.hasTarget
+                    text: "Select layers in the timeline, or an item in the Project panel."
+                    color: UICore.Theme.disabledTextColor
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    Layout.margins: 10
+                }
+                Item { visible: !root.hasTarget; Layout.fillHeight: true }
+            }
+        }
+
+        // ------------------------------------------------------------ divider
+        Rectangle {
+            id: divider
+            objectName: "divider"
+            visible: content.both
+            y: content.overviewHeight
+            width: parent.width
+            height: content.both ? Math.round(5 * root.u) : 0
+            color: dividerArea.containsMouse || dividerArea.pressed ? UICore.Theme.highlightColor
+                                                                   : UICore.Style.properties_splitter_handle_color
+            MouseArea {
+                id: dividerArea
+                anchors.fill: parent
+                anchors.topMargin: -2
+                anchors.bottomMargin: -2
+                hoverEnabled: true
+                cursorShape: Qt.SplitVCursor
+                preventStealing: true
+                onPositionChanged: function(mouse) {
+                    if (!pressed || content.height <= 0)
+                        return
+                    var p = mapToItem(content, mouse.x, mouse.y)
+                    root.backend.overviewRatio = p.y / content.height
+                }
+                onDoubleClicked: root.backend.overviewRatio = 0.3
+            }
+        }
+
+        // ------------------------------------------------------------ Properties
+        Rectangle {
+            id: propertiesBlock
+            objectName: "propertiesBlock"
+            visible: root.backend.showProperties
+            y: content.overviewHeight + divider.height
+            width: parent.width
+            height: parent.height - y
+            color: root.bodyColor
+            clip: true
+
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 0
+
+                BlockHeader {
+                    title: "Properties"
+                    iconUrl: root.appIcons + "Viewer/Settings_Toolbar"
+                    showToggles: !root.backend.showOverview
+                }
+
+                // What is shown: icon, name, kind, and how many items are selected
+                RowLayout {
+                    visible: root.hasTarget
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 10
+                    Layout.rightMargin: 10
+                    Layout.topMargin: 8
+                    spacing: 8
+                    IconImage {
+                        source: root.backend.targetIcon !== "" ? root.backend.targetIcon : root.appIcons + "Empty_Icon"
+                        sourceSize: Qt.size(18 * root.u, 18 * root.u)
+                        color: "transparent"
+                        Layout.preferredWidth: 18 * root.u
+                        Layout.preferredHeight: 18 * root.u
+                    }
+                    // Breadcrumb: "Layer > Blur". Every part but the last goes back to that level.
+                    Repeater {
+                        model: root.backend.crumbs
+                        RowLayout {
+                            id: crumb
+                            required property var modelData
+                            required property int index
+                            readonly property bool last: index === root.backend.crumbs.length - 1
+                            spacing: 8
+                            Layout.fillWidth: false
+                            Layout.maximumWidth: last ? -1 : 130 * root.u
+                            UICore.Text {
+                                visible: crumb.index > 0
+                                text: "\u203A"
+                                font: UICore.Theme.panelTitleFont
+                                color: UICore.Theme.disabledTextColor
+                            }
+                            UICore.Text {
+                                objectName: crumb.last ? "targetName" : "crumb_" + crumb.index
+                                text: crumb.modelData.label
+                                font: UICore.Theme.panelTitleFont
+                                elide: Text.ElideRight
+                                color: crumb.last ? UICore.Theme.textColor
+                                                  : (crumbArea.containsMouse ? UICore.Theme.textColor : UICore.Theme.disabledTextColor)
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: implicitWidth
+                                MouseArea {
+                                    id: crumbArea
+                                    anchors.fill: parent
+                                    enabled: !crumb.last
+                                    hoverEnabled: true
+                                    cursorShape: crumb.last ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                    onClicked: root.backend.focusLevel(crumb.index)
+                                }
+                            }
+                        }
+                    }
+                    UICore.Text {
+                        objectName: "targetKind"
+                        text: root.backend.targetKind
+                        color: UICore.Theme.disabledTextColor
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                    }
+                    IconBtn {
+                        objectName: "focusUp"
+                        visible: root.backend.focused
+                        iconPath: "PropertiesWindow/Up"
+                        tip: "Go up one level"
+                        onClicked: root.backend.focusUp()
+                    }
+                    UICore.Text {
+                        objectName: "targetCount"
+                        // several layers, or several selected modifiers of the same kind
+                        readonly property int n: root.backend.focused ? root.backend.focusCount : root.backend.targetCount
+                        visible: n > 1
+                        text: "(" + n + " selected)"
+                        color: UICore.Theme.disabledTextColor
+                    }
+                    // Presets of this layer / generator / modifier
+                    Rectangle {
+                        id: presetButton
+                        objectName: "presetButton"
+                        visible: root.backend.canPreset
+                        Layout.preferredWidth: 24 * root.u
+                        Layout.preferredHeight: 24 * root.u
+                        color: presetPopup.opened ? Qt.darker(UICore.Theme.highlightColor, 1.5)
+                                                  : (presetArea.containsMouse ? Qt.lighter(root.controlColor, 1.25) : root.controlColor)
+                        IconImage {
+                            anchors.centerIn: parent
+                            source: Qt.resolvedUrl("icons/ap_star.svg")
+                            sourceSize: Qt.size(16 * root.u, 16 * root.u)
+                            color: UICore.Theme.textColor
+                        }
+                        MouseArea {
+                            id: presetArea
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: root.openPresetPopup()
+                        }
+                        UICore.ToolTip {
+                            visible: presetArea.containsMouse && !presetPopup.opened
+                            text: "Presets"
+                            delay: 700
+                        }
+                    }
+                }
+
+                // Tabs. Click shows one; Ctrl or Shift + click adds or removes one (as in Cinema 4D).
+                Flow {
+                    id: tabFlow
+                    visible: root.hasTarget
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 10
+                    Layout.rightMargin: 10
+                    Layout.topMargin: 8
+                    Layout.bottomMargin: 4
+                    spacing: 2
+                    Repeater {
+                        model: root.backend.tabs
+                        Rectangle {
+                            id: tab
+                            required property var modelData
+                            objectName: "tab_" + modelData.id
+                            width: tabText.implicitWidth + 20 * root.u
+                            height: 20 * root.u
+                            color: modelData.active ? (tabHover.hovered ? Qt.lighter(UICore.Theme.highlightColor, 1.15) : UICore.Theme.highlightColor)
+                                                    : (tabHover.hovered ? Qt.lighter(root.controlColor, 1.25) : root.controlColor)
+                            HoverHandler { id: tabHover }
+                            UICore.Text {
+                                id: tabText
+                                anchors.centerIn: parent
+                                text: tab.modelData.label
+                                color: tab.modelData.active ? "white" : UICore.Theme.textColor
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                onClicked: function(mouse) {
+                                    if (mouse.button === Qt.RightButton) {
+                                        if (tab.modelData.custom && root.backend.canCustomize)
+                                            root.openTabMenu(tab, tab.modelData)
+                                        return
+                                    }
+                                    root.backend.clickTab(tab.modelData.id,
+                                                          (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0)
+                                }
+                                onDoubleClicked: function(mouse) {
+                                    if (tab.modelData.custom && root.backend.canCustomize)
+                                        root.openRename(tab, tab.modelData.label, function(text) { root.backend.renameTab(tab.modelData.id, text) })
+                                }
+                            }
+                        }
+                    }
+                    // Compositions take custom tabs, as in the Inspector.
+                    Rectangle {
+                        objectName: "addTabButton"
+                        visible: root.backend.canCustomize
+                        width: 22 * root.u
+                        height: 20 * root.u
+                        color: addTabHover.hovered ? Qt.lighter(root.controlColor, 1.25) : root.controlColor
+                        HoverHandler { id: addTabHover }
+                        IconImage {
+                            anchors.centerIn: parent
+                            source: root.appIcons + "Params/Add_Element"
+                            sourceSize: Qt.size(14 * root.u, 14 * root.u)
+                            color: UICore.Theme.textColor
+                        }
+                        UICore.ToolTip { visible: addTabHover.hovered; text: "Add a tab\nRight-click a custom tab to rename or remove it"; delay: 700 }
+                        MouseArea { anchors.fill: parent; onClicked: root.backend.addTab() }
+                    }
+                }
+
+                UICore.DesktopListView {
+                    id: rowList
+                    objectName: "rowList"
+                    visible: root.hasTarget
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    bottomMargin: 0
+                    model: root.backend.model
+                    reuseItems: false
+                    cacheBuffer: 400
+                    delegate: ParamRow {
+                        backend: root.backend
+                        panel: root
+                    }
+                    Keys.onShortcutOverride: function(event) {
+                        event.accepted = (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0
+                    }
+                    Keys.onPressed: function(event) {
+                        if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0) {
+                            var ids = root.selRows
+                            root.selRows = []
+                            root.backend.removeParams(ids)
+                            event.accepted = true
+                        }
+                    }
+                    Connections {
+                        target: root.backend.model
+                        function onModelReset() { root.selRows = [] }     // row ids are new after a rebuild
+                    }
+                }
+
+                UICore.Text {
+                    visible: !root.hasTarget
+                    text: "Select a layer in the timeline or an item in the Project panel to see its properties."
+                    color: UICore.Theme.disabledTextColor
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    Layout.margins: 10
+                }
+                Item { visible: !root.hasTarget; Layout.fillHeight: true }
+
+                // Messages from the backend (a refused modifier, a failed edit)
+                Rectangle {
+                    id: toast
+                    visible: toastText.text !== ""
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: toastText.implicitHeight + 8
+                    color: "#4a3a1a"
+                    UICore.Text {
+                        id: toastText
+                        objectName: "toastText"
+                        anchors.fill: parent
+                        anchors.margins: 4
+                        wrapMode: Text.Wrap
+                    }
+                    Timer { id: toastTimer; interval: 5000; onTriggered: toastText.text = "" }
+                }
+
+                // Filter bar: the same band, field and buttons as the Outliner's and the
+                // Sources panel's footer.
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 28 * root.u
+                    color: root.barColor
+                    RowLayout {
+                        x: 4 * root.u
+                        y: 3 * root.u
+                        width: parent.width - 8 * root.u
+                        height: 22 * root.u
+                        spacing: 4 * root.u
+                        UICore.TextLineInput {
+                            id: filterInput
+                            objectName: "filterInput"
+                            placeholderText: "Filter properties by name"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 22 * root.u
+                            onTextChanged: root.backend.filterText = text
+                        }
+                        Rectangle {
+                            id: filterTypeBtn
+                            objectName: "filterTypeButton"
+                            implicitWidth: filterTypeText.implicitWidth + 14 * root.u
+                            implicitHeight: 22 * root.u
+                            radius: 2 * root.u
+                            color: filterTypeArea.containsMouse ? "#2a2a2a" : root.barFieldColor
+                            border.width: 1
+                            border.color: root.backend.filterType !== "all" ? root.barMarkColor : root.barFieldBorderColor
+                            UICore.Text {
+                                id: filterTypeText
+                                anchors.centerIn: parent
+                                text: root.backend.filterType === "animated" ? "Animated"
+                                      : (root.backend.filterType === "driven" ? "Driven" : "Filter Type")
+                            }
+                            MouseArea {
+                                id: filterTypeArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                onClicked: { filterTypePopup.parent = filterTypeBtn; filterTypePopup.open() }
+                            }
+                        }
+                        Rectangle {
+                            implicitWidth: 26 * root.u
+                            implicitHeight: 22 * root.u
+                            radius: 2 * root.u
+                            color: root.barButtonColor
+                            IconBtn {
+                                anchors.fill: parent
+                                iconPath: "Timeline/Remove_Filters"
+                                tip: "Clear the filters"
+                                enabled: filterInput.text !== "" || root.backend.filterType !== "all"
+                                onClicked: { filterInput.text = ""; root.backend.filterType = "all" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Both blocks hidden: keep the switches reachable.
+        ColumnLayout {
+            visible: !root.backend.showProperties && !root.backend.showOverview
+            anchors.fill: parent
+            spacing: 0
+            BlockHeader {
+                title: "Attributes"
+                iconUrl: root.appIcons + "Viewer/Settings_Toolbar"
+                showToggles: true
+            }
+            UICore.Text {
+                text: "Both sections are hidden. Use the two buttons above."
+                color: UICore.Theme.disabledTextColor
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                Layout.margins: 10
+            }
+            Item { Layout.fillHeight: true }
+        }
+    }
+
+    Connections {
+        target: root.backend
+        // A message from the backend: show it at the bottom of the panel for a few seconds.
+        function onMessage(text) {
+            toastText.text = text
+            toastTimer.restart()
+        }
+    }
+}

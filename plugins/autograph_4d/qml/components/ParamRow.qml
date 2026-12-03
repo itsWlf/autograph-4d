@@ -1,0 +1,692 @@
+// One row of the Properties list. The row's kind picks the layout:
+//   section  tab heading           group   collapsible group (may carry generator/modifier slots)
+//   value    an editable Param     effect  a generator or modifier applied to the row above
+//   info     a Param this panel cannot edit yet
+//   tabs     a tab bar inside the list: the tabs of a generator / modifier shown in place
+// Column order follows the design: keyframe button, name, value fields, then the
+// unified/separated button, the generator button and the modifier button.
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.impl
+import QtQuick.Layouts
+import com.leftangle.UICore 1.0 as UICore
+
+Item {
+    id: d
+
+    // Model roles (ap_backend.RowModel)
+    required property var row
+    required property var st
+    required property bool rowHidden
+
+    property QtObject backend: null
+    property var panel: null             // Main.qml root: label width, colours and the shared popups
+
+    readonly property string kind: row && row.kind ? row.kind : ""
+    readonly property int depth: row && row.depth ? row.depth : 0
+    readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
+    readonly property int indent: depth * 14 * u
+    readonly property real labelWidth: panel ? panel.labelWidth : 110
+    readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
+    readonly property bool hasGen: !!(st && st.gen)
+    readonly property bool hasMods: !!(st && (st.nmods > 0 || (st.nmods < 0 && st.driven && !hasGen)))
+    readonly property string genIconUrl: hasGen ? (st.genIcon ? st.genIcon : appIcons + "Empty_Icon") : appIcons + "Params/Link_OFF"
+
+    width: ListView.view ? ListView.view.width - ListView.view.rightMargin : 200
+    // A row that embeds Autograph's own editors (NativeParam) grows by their height.
+    property real extraHeight: 0
+    height: rowHidden ? 0 : (kind === "section" ? 32 : (kind === "tabs" ? 24 : 26)) * u + extraHeight
+    visible: !rowHidden
+
+    // Nested content sits on a slightly darker band, as the sub-groups in the design do.
+    Rectangle {
+        anchors.fill: parent
+        anchors.leftMargin: 4
+        anchors.rightMargin: 2
+        visible: d.kind === "effect" || (d.depth > 1 && d.kind !== "section")
+        color: Qt.rgba(0, 0, 0, d.kind === "effect" ? 0.28 : 0.16)
+    }
+
+    // A selected custom parameter (click its name; Delete removes it).
+    Rectangle {
+        anchors.fill: parent
+        anchors.leftMargin: 4
+        anchors.rightMargin: 2
+        visible: !!(d.panel && (d.kind === "value" || d.kind === "group" || d.kind === "info") && d.panel.selRows.indexOf(d.row.id) >= 0)
+        color: Qt.rgba(UICore.Theme.highlightColor.r, UICore.Theme.highlightColor.g, UICore.Theme.highlightColor.b, 0.55)
+    }
+    // Right click on a custom parameter that is not a plain value (an image, a group).
+    MouseArea {
+        id: customMenuArea
+        anchors.fill: parent
+        enabled: !!d.row.customTab && (d.kind === "group" || d.kind === "info")
+        acceptedButtons: Qt.RightButton
+        onClicked: function(mouse) { d.panel.openValueMenu(customMenuArea, d.row, mouse.x, mouse.y) }
+    }
+
+    Loader {
+        anchors.fill: parent
+        active: !d.rowHidden
+        sourceComponent: d.kind === "value" ? valueComp
+                       : d.kind === "group" ? groupComp
+                       : d.kind === "effect" ? effectComp
+                       : d.kind === "section" ? sectionComp
+                       : d.kind === "tabs" ? tabsComp
+                       : infoComp
+    }
+
+    // The two slot buttons, shared by value and group rows.
+    component SlotButtons: RowLayout {
+        id: sb
+        property bool showGen: true
+        property bool showMod: true
+        spacing: 3
+        SlotButton {
+            id: genBtn
+            shown: sb.showGen
+            iconUrl: d.genIconUrl
+            applied: d.hasGen
+            appliedColor: UICore.Style.param_source_button_with_generator_border_color
+            tip: (d.hasGen ? "Generator: " + d.st.gen : "Connect a generator or source") + "\nMiddle click: list what is applied"
+            onClicked: d.panel.openEffectPopup(genBtn, d.row.id, "gen", "add")
+            onMiddleClicked: d.panel.openEffectPopup(genBtn, d.row.id, "gen", "applied")
+            acceptLayers: true
+            onLayerDropped: d.backend.setLayerImage(d.row.id, 0)
+            acceptSources: true
+            onSourceDropped: function(data) { d.backend.dropSource(d.row.id, 0, data) }
+        }
+        SlotButton {
+            id: modBtn
+            shown: sb.showMod
+            iconUrl: d.appIcons + "Params/Modifiers_Button"
+            applied: d.hasMods
+            appliedColor: UICore.Style.param_modifier_button_with_modifiers_border_color
+            tip: "Add a modifier\nMiddle click: list the applied modifiers"
+            onClicked: d.panel.openEffectPopup(modBtn, d.row.id, "mod", "add")
+            onMiddleClicked: d.panel.openEffectPopup(modBtn, d.row.id, "mod", "applied")
+        }
+    }
+
+    // ------------------------------------------------------------------ section
+    Component {
+        id: sectionComp
+        Item {
+            UICore.Text {
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 6 * d.u
+                x: 8 * d.u
+                text: d.row.label
+                font: UICore.Theme.panelTitleFont
+                Component.onCompleted: font.bold = true
+            }
+            // Custom tabs (compositions) take new parameters, as in the Inspector.
+            Rectangle {
+                id: addParamBtn
+                visible: !!d.row.customTab
+                anchors.right: parent.right
+                anchors.rightMargin: 8 * d.u
+                anchors.verticalCenter: parent.verticalCenter
+                width: addRow.implicitWidth + 14 * d.u
+                height: 22 * d.u
+                radius: 3
+                color: addHover.hovered ? Qt.lighter(d.panel.controlColor, 1.25) : d.panel.controlColor
+                HoverHandler { id: addHover }
+                Row {
+                    id: addRow
+                    anchors.centerIn: parent
+                    spacing: 5 * d.u
+                    IconImage {
+                        source: d.appIcons + "Params/Add_Element"
+                        sourceSize: Qt.size(14 * d.u, 14 * d.u)
+                        color: UICore.Theme.textColor
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    UICore.Text { text: "Add parameter" }
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: d.panel.openAddParamPopup(addParamBtn, d.row.customTab)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ nested tabs
+    Component {
+        id: tabsComp
+        RowLayout {
+            spacing: 2 * d.u
+            Item { Layout.preferredWidth: 6 * d.u + d.indent }
+            Repeater {
+                model: d.row.tabs ? d.row.tabs : []
+                Rectangle {
+                    id: ntab
+                    required property var modelData
+                    readonly property bool on: !!(d.st && d.st.active && d.st.active.indexOf(modelData.id) >= 0)
+                    Layout.preferredWidth: ntabText.implicitWidth + 16 * d.u
+                    Layout.minimumWidth: 22 * d.u
+                    Layout.preferredHeight: 18 * d.u
+                    color: on ? (ntabHover.hovered ? Qt.lighter(UICore.Theme.highlightColor, 1.15) : UICore.Theme.highlightColor)
+                              : (ntabHover.hovered ? Qt.lighter(d.panel.controlColor, 1.25) : d.panel.controlColor)
+                    HoverHandler { id: ntabHover }
+                    UICore.Text {
+                        id: ntabText
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, parent.width - 6 * d.u)
+                        elide: Text.ElideRight
+                        text: ntab.modelData.label
+                        color: ntab.on ? "white" : UICore.Theme.textColor
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: function(mouse) {
+                            d.backend.clickNestedTab(d.row.id, ntab.modelData.id,
+                                                     (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0)
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillWidth: true }
+        }
+    }
+
+    // ------------------------------------------------------------------ group
+    Component {
+        id: groupComp
+        Item {
+            MouseArea {
+                anchors.fill: parent
+                onClicked: d.backend.toggleCollapsed(d.row.id)      // beside the name: fold / unfold
+            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 4 + d.indent
+                anchors.rightMargin: 6
+                spacing: 2
+                Chevron {
+                    collapsed: !!d.row.collapsed
+                    onClicked: d.backend.toggleCollapsed(d.row.id)
+                }
+                UICore.Text {
+                    text: d.row.label
+                    font.bold: true
+                    elide: Text.ElideRight
+                    // the name itself selects the row
+                    MouseArea {
+                        width: Math.min(parent.width, parent.implicitWidth) + 6
+                        height: parent.height
+                        onClicked: function(mouse) { d.panel.selectRow(d.row.id, (mouse.modifiers & Qt.ControlModifier) !== 0) }
+                    }
+                }
+                UICore.Text {
+                    visible: d.hasGen
+                    text: d.hasGen ? d.st.gen : ""
+                    color: UICore.Theme.disabledTextColor
+                    elide: Text.ElideRight
+                    Layout.leftMargin: 8
+                }
+                Item { Layout.fillWidth: true }
+                SlotButtons {
+                    visible: !!d.row.canGen || !!d.row.canMod
+                    showGen: !!d.row.canGen
+                    showMod: !!d.row.canMod
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ effect (generator / modifier)
+    Component {
+        id: effectComp
+        Item {
+            MouseArea {
+                anchors.fill: parent
+                onClicked: d.backend.toggleCollapsed(d.row.id)
+            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 4 + d.indent
+                anchors.rightMargin: 6
+                spacing: 2
+                Chevron {
+                    collapsed: !!d.row.collapsed
+                    onClicked: d.backend.toggleCollapsed(d.row.id)
+                }
+                IconImage {
+                    source: d.row.icon ? d.row.icon
+                                       : d.appIcons + "Params/" + (d.row.effKind === "gen" ? "Generators_Button" : "Modifiers_Button")
+                    sourceSize: Qt.size(16 * d.u, 16 * d.u)
+                    color: "transparent"
+                    Layout.preferredWidth: 16 * d.u
+                    Layout.preferredHeight: 16 * d.u
+                }
+                UICore.Text {
+                    text: d.row.label
+                    font.bold: true
+                    elide: Text.ElideRight
+                    opacity: d.st && d.st.enabled === false ? 0.5 : 1
+                    Layout.leftMargin: 4
+                    Layout.fillWidth: true
+                }
+                IconBtn {
+                    tint: false
+                    iconPath: d.st && d.st.enabled === false ? "Modifiers/fx_Off" : "Modifiers/fx_On"
+                    tip: "Enable or disable this " + (d.row.effKind === "gen" ? "generator" : "modifier")
+                    onClicked: d.backend.setEffectEnabled(d.row.id, d.st.enabled === false)
+                }
+                IconBtn {
+                    iconPath: "Params/Remove"
+                    tip: "Remove"
+                    onClicked: d.backend.removeEffect(d.row.id)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ info
+    Component {
+        id: infoComp
+        Item {
+            RowLayout {
+                width: parent.width
+                height: 26 * d.u
+                spacing: 2
+                Item { Layout.preferredWidth: 26 * d.u + d.indent }
+                UICore.Text {
+                    text: d.row.label ? d.row.label : ""
+                    elide: Text.ElideRight
+                    Layout.preferredWidth: Math.max(40, d.labelWidth - d.indent)
+                }
+                UICore.Text {
+                    visible: !(nativeLoader.item && nativeLoader.item.ok)
+                    text: d.row.text ? d.row.text : ""
+                    color: UICore.Theme.disabledTextColor
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+            // The Param drawn by Autograph's own editors, when the Inspector can supply them.
+            Loader {
+                id: nativeLoader
+                objectName: "nativeLoader"
+                x: 12 * d.u + d.indent
+                y: 26 * d.u
+                width: parent.width - x - 4
+                active: !!(d.row.nativePath && d.row.nativePath.length > 0 && d.backend.nativeHost)
+                source: active ? "NativeParam.qml" : ""
+                onLoaded: {
+                    item.path = d.row.nativePath
+                    item.owner = Qt.binding(function() { return d.backend.targetUnique })
+                    item.host = Qt.binding(function() { return d.backend.nativeHost })
+                    item.docks = Qt.binding(function() { return d.backend.nativeDocks })
+                    item.serial = Qt.binding(function() { return d.backend.nativeSerial })
+                    item.height = Qt.binding(function() { return item.implicitHeight })
+                }
+            }
+            Binding {
+                target: d
+                property: "extraHeight"
+                value: nativeLoader.item && nativeLoader.item.ok ? nativeLoader.item.implicitHeight : 0
+            }
+            Component.onDestruction: d.extraHeight = 0
+        }
+    }
+
+    // ------------------------------------------------------------------ value
+    Component {
+        id: valueComp
+        Item {
+          // Right click anywhere on the row that is not a control: the value menu.
+          MouseArea {
+              id: menuArea
+              anchors.fill: parent
+              acceptedButtons: Qt.RightButton
+              onClicked: function(mouse) { d.panel.openValueMenu(menuArea, d.row, mouse.x, mouse.y) }
+          }
+          RowLayout {
+            id: vrow
+            anchors.fill: parent
+            spacing: 3
+
+            KeyButton {
+                id: keyBtn
+                Layout.leftMargin: 4
+                shown: !!d.row.canKey && !d.hasGen
+                keyState: d.st && d.st.key ? d.st.key : 0
+                onToggled: d.backend.toggleKey(d.row.id)
+                onJump: function(direction) { d.backend.gotoKey(d.row.id, direction) }
+            }
+
+            // Name, with an arrow on its left that folds away what hangs below the value: its
+            // generator and modifiers, or the dimensions of a separated value.
+            RowLayout {
+                spacing: 0
+                Layout.leftMargin: d.indent
+                Layout.preferredWidth: Math.max(40, d.labelWidth - d.indent)
+                Layout.maximumWidth: Math.max(40, d.labelWidth - d.indent)
+                Chevron {
+                    Layout.preferredWidth: 14 * d.u
+                    opacity: d.row.hasKids ? 1 : 0
+                    enabled: !!d.row.hasKids
+                    collapsed: !!d.row.collapsed
+                    onClicked: d.backend.toggleCollapsed(d.row.id)
+                }
+                UICore.Text {
+                    text: d.row.label
+                    elide: Text.ElideRight
+                    color: d.st && d.st.mixed ? UICore.Theme.mainYellowColor : UICore.Theme.textColor
+                    Layout.fillWidth: true
+                    UICore.ToolTip {
+                        visible: labelHover.hovered && !!(d.st && d.st.mixed)
+                        text: "The selected items have different values"
+                        delay: 700
+                    }
+                    HoverHandler { id: labelHover }
+                    // the name selects the value
+                    MouseArea {
+                        width: Math.min(parent.width, parent.implicitWidth) + 6
+                        height: parent.height
+                        onClicked: function(mouse) { d.panel.selectRow(d.row.id, (mouse.modifiers & Qt.ControlModifier) !== 0) }
+                    }
+                }
+            }
+
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                sourceComponent: d.row.separated ? separatedSummary
+                               : d.row.editor === "num" ? numEditor
+                               : d.row.editor === "bool" ? boolEditor
+                               : d.row.editor === "seg" ? segEditor
+                               : d.row.editor === "channels" ? channelsEditor
+                               : d.row.editor === "choice" ? choiceEditor
+                               : stringEditor
+            }
+
+            // Channels: show or hide the single checkboxes (the same as the arrow by the name)
+            IconBtn {
+                objectName: "channelsFold"
+                visible: d.row.editor === "channels"
+                iconPath: d.row.collapsed ? "Params/Unified" : "Params/Separated"
+                tip: d.row.collapsed ? "Show the channels as single rows, with their keyframe, generator and modifier buttons"
+                                     : "Hide the single rows"
+                onClicked: d.backend.toggleCollapsed(d.row.id)
+            }
+            IconBtn {
+                id: dimBtn
+                visible: d.row.editor !== "channels"
+                shown: !!d.row.canDim
+                iconPath: !d.st || d.st.mode === 0 ? "Params/Unified" : (d.st.mode === 1 ? "Params/Separated" : "Params/Single")
+                tip: "Unified / separated / single value"
+                onClicked: d.panel.openDimPopup(dimBtn, d.row.id, d.st ? d.st.mode : 0)
+            }
+            SlotButtons {
+                Layout.rightMargin: 6
+                showGen: !!d.row.canGen
+                showMod: !!d.row.canMod
+            }
+          }
+        }
+    }
+
+    // ------------------------------------------------------------------ editors
+    // A separated value is edited in the rows below it; its own row only sums it up.
+    Component {
+        id: separatedSummary
+        Item {
+            UICore.Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                elide: Text.ElideRight
+                color: UICore.Theme.disabledTextColor
+                text: {
+                    var vals = d.st && d.st.vals ? d.st.vals : []
+                    var k = d.row.scale ? d.row.scale : 1
+                    var dec = d.row.decimals !== undefined ? d.row.decimals : 2
+                    var out = []
+                    for (var i = 0; i < vals.length; ++i)
+                        out.push((vals[i] * k).toFixed(dec))
+                    return out.join("   ") + (d.row.suffix ? " " + d.row.suffix : "")
+                }
+            }
+        }
+    }
+    Component {
+        id: numEditor
+        RowLayout {
+            spacing: 4
+            // Colour swatch: click opens the colour picker.
+            Rectangle {
+                id: swatch
+                objectName: "colorSwatch"
+                visible: !!d.row.isColor
+                Layout.preferredWidth: 26 * d.u
+                Layout.preferredHeight: 18 * d.u
+                radius: 2
+                border.width: 1
+                border.color: swatchArea.containsMouse ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
+                color: d.st && d.st.vals && d.st.vals.length >= 3
+                       ? Qt.rgba(Math.min(1, Math.max(0, d.st.vals[0])), Math.min(1, Math.max(0, d.st.vals[1])),
+                                 Math.min(1, Math.max(0, d.st.vals[2])), 1)
+                       : "transparent"
+                MouseArea {
+                    id: swatchArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: d.panel.openColorPicker(swatch, d.row, d.st && d.st.vals ? d.st.vals : [])
+                }
+            }
+            Repeater {
+                model: (d.row.nd > 1 && d.st && d.st.mode !== 2) ? d.row.nd : 1
+                RowLayout {
+                    id: fieldCell
+                    required property int index
+                    spacing: 3
+                    Layout.fillWidth: true
+                    UICore.Text {
+                        readonly property string dimLabel: d.row.dimLabels && d.row.dimLabels[fieldCell.index]
+                                                           ? d.row.dimLabels[fieldCell.index] : ""
+                        visible: dimLabel !== "" && (d.row.nd > 1 ? !!d.st && d.st.mode !== 2 : true)
+                        text: dimLabel + "."
+                        font.bold: true
+                    }
+                    NumField {
+                        row: d.row
+                        st: d.st
+                        dim: fieldCell.index
+                        backend: d.backend
+                        fieldColor: d.panel ? d.panel.fieldColor : "#1b1b1b"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 22 * d.u
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: boolEditor
+        Item {
+            Rectangle {
+                id: box
+                anchors.verticalCenter: parent.verticalCenter
+                width: 20 * d.u
+                height: 20 * d.u
+                radius: 4
+                readonly property bool on: !!(d.st && d.st.vals && d.st.vals[0])
+                enabled: !d.hasGen
+                opacity: enabled ? 1 : 0.5
+                color: on ? UICore.Style.checkbox_checked_background_color : (d.panel ? d.panel.controlColor : "#3a3a3a")
+                border.width: 1
+                border.color: boxArea.containsMouse ? UICore.Theme.textColor : UICore.Style.checkbox_border_color
+                IconImage {
+                    anchors.centerIn: parent
+                    visible: box.on
+                    source: "image://plugin-res/com.leftangle.UICore/Icons/Controls/Checked"
+                    sourceSize: Qt.size(14 * d.u, 14 * d.u)
+                    color: "transparent"
+                }
+                MouseArea {
+                    id: boxArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    onClicked: d.backend.setValue(d.row.id, 0, !(d.st && d.st.stored && d.st.stored[0]))
+                }
+            }
+        }
+    }
+
+    Component {
+        id: segEditor
+        Row {
+            spacing: 0
+            Repeater {
+                model: d.row.options ? d.row.options : []
+                Rectangle {
+                    id: seg
+                    required property var modelData
+                    readonly property bool on: !!(d.st && d.st.vals) && d.st.vals[0] === modelData.value
+                    width: 78 * d.u
+                    height: 22 * d.u
+                    anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+                    color: on ? UICore.Theme.highlightColor : (d.panel ? d.panel.controlColor : "#3a3a3a")
+                    UICore.Text {
+                        anchors.centerIn: parent
+                        text: seg.modelData.label
+                        font.bold: seg.on
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: if (!seg.on) d.backend.setValue(d.row.id, 0, seg.modelData.value)
+                    }
+                }
+            }
+        }
+    }
+
+    // Red / Green / Blue / Alpha as buttons side by side (design: Presets_Popup.png). A button
+    // is the channel's checkbox; one that is keyed or driven by a generator / modifier has a
+    // coloured edge, and its own row is below (unfold the row).
+    Component {
+        id: channelsEditor
+        RowLayout {
+            spacing: 3 * d.u
+            Repeater {
+                model: d.row.chans ? d.row.chans.length : 0
+                Rectangle {
+                    id: chan
+                    required property int index
+                    readonly property var info: d.st && d.st.chans && index < d.st.chans.length ? d.st.chans[index] : ({})
+                    readonly property bool on: !!info.on
+                    objectName: "channel_" + d.row.id + "_" + index
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 86 * d.u
+                    Layout.minimumWidth: 20 * d.u
+                    Layout.preferredWidth: chanText.implicitWidth + 22 * d.u
+                    Layout.preferredHeight: 20 * d.u
+                    Layout.alignment: Qt.AlignVCenter
+                    color: on ? (chanArea.containsMouse ? Qt.lighter(UICore.Theme.highlightColor, 1.15) : UICore.Theme.highlightColor)
+                              : (chanArea.containsMouse ? Qt.lighter(d.panel ? d.panel.controlColor : "#3a3a3a", 1.25)
+                                                        : (d.panel ? d.panel.controlColor : "#3a3a3a"))
+                    border.width: info.driven || info.key ? 1 : 0
+                    border.color: info.driven ? UICore.Style.param_modifier_button_with_modifiers_border_color : "#d04040"
+                    UICore.Text {
+                        id: chanText
+                        anchors.centerIn: parent
+                        width: Math.min(implicitWidth, parent.width - 4 * d.u)
+                        elide: Text.ElideRight
+                        text: d.row.chans[chan.index].label
+                        color: chan.info.mixed ? UICore.Theme.mainYellowColor : (chan.on ? "white" : UICore.Theme.textColor)
+                    }
+                    MouseArea {
+                        id: chanArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: d.backend.setChannel(d.row.id, chan.index, !chan.info.stored)
+                    }
+                    UICore.ToolTip {
+                        visible: chanArea.containsMouse && (!!chan.info.driven || !!chan.info.key || !!chan.info.mixed)
+                        delay: 500
+                        text: chan.info.mixed ? "The selected items have different values"
+                              : (chan.info.driven ? "Driven by a generator or modifier: unfold the row to see it" : "Has keyframes: unfold the row to see them")
+                    }
+                }
+            }
+            Item { Layout.fillWidth: true }
+        }
+    }
+
+    Component {
+        id: choiceEditor
+        Item {
+            Rectangle {
+                id: choiceBox
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: 22 * d.u
+                radius: 3
+                color: choiceHover.hovered ? Qt.lighter(d.panel ? d.panel.fieldColor : "#1b1b1b", 1.4) : (d.panel ? d.panel.fieldColor : "#1b1b1b")
+                readonly property string current: d.st && d.st.vals ? String(d.st.vals[0]) : ""
+                readonly property string currentLabel: {
+                    var list = d.row.choices ? d.row.choices : []
+                    for (var i = 0; i < list.length; ++i)
+                        if (list[i].id === current && !list[i].sep)
+                            return list[i].label
+                    return current
+                }
+                HoverHandler { id: choiceHover }
+                UICore.Text {
+                    anchors.left: parent.left
+                    anchors.right: arrow.left
+                    anchors.leftMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: choiceBox.currentLabel
+                    elide: Text.ElideRight
+                    color: d.st && d.st.mixed ? UICore.Theme.mainYellowColor : UICore.Theme.textColor
+                }
+                Chevron {
+                    id: arrow
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    enabled: false
+                }
+                MouseArea {
+                    id: choiceArea
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton)
+                            d.panel.openValueMenu(choiceArea, d.row, mouse.x, mouse.y)
+                        else
+                            d.panel.openChoicePopup(choiceBox, d.row, choiceBox.current)
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: stringEditor
+        Item {
+            UICore.TextLineInput {
+                id: input
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: 22 * d.u
+                enabled: !d.hasGen
+                readonly property string current: d.st && d.st.stored ? String(d.st.stored[0]) : ""
+                Binding {
+                    target: input
+                    property: "text"
+                    when: !input.activeFocus
+                    value: d.st && d.st.vals ? String(d.st.vals[0]) : ""
+                    restoreMode: Binding.RestoreNone
+                }
+                onEditingFinished: if (text !== current) d.backend.setValue(d.row.id, 0, text)
+            }
+        }
+    }
+}
