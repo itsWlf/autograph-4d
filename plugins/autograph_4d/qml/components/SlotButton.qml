@@ -25,6 +25,11 @@ Item {
     // `data` is the drag's data, which names the items (sp_backend.items_for_drag).
     property bool acceptSources: false
     signal sourceDropped(string data)
+    // A generator / modifier preset dragged here from the Presets panel. `presetFits(data)`
+    // (set by the row) says whether it fits this input; a preset that does not is refused.
+    property bool acceptPresets: false
+    property var presetFits: null
+    signal presetDropped(string data)
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
 
     implicitWidth: 24 * u
@@ -67,15 +72,25 @@ Item {
         id: layerDrop
         anchors.fill: parent
         anchors.margins: -3
-        enabled: (btn.acceptLayers || btn.acceptSources) && btn.shown
+        enabled: (btn.acceptLayers || btn.acceptSources || btn.acceptPresets) && btn.shown
         readonly property string projectKey: "ProjectPanelDragMimeTypeKey"
+        readonly property string presetKey: "application/x-ag4d-preset"
         function isLayers(drag) {
             return btn.acceptLayers && (drag.keys.indexOf("FrontendObjectTreeNodeListMimeTypeKey") >= 0 || drag.keys.indexOf("application/x-ag4d-layers") >= 0)
         }
         function isSources(drag) { return btn.acceptSources && drag.keys.indexOf(projectKey) >= 0 }
-        onEntered: function(drag) { drag.accepted = isLayers(drag) || isSources(drag) }
+        function isPreset(drag) {
+            if (!btn.acceptPresets || drag.keys.indexOf(presetKey) < 0)
+                return false
+            return !btn.presetFits || !!btn.presetFits("" + drag.getDataAsString(presetKey))
+        }
+        onEntered: function(drag) { drag.accepted = isPreset(drag) || isLayers(drag) || isSources(drag) }
         onDropped: function(drop) {
-            if (isSources(drop)) {
+            if (drop.keys.indexOf(presetKey) >= 0) {
+                drop.accepted = isPreset(drop)
+                if (drop.accepted)
+                    btn.presetDropped("" + drop.getDataAsString(presetKey))
+            } else if (isSources(drop)) {
                 var data = "" + drop.getDataAsString(projectKey)
                 drop.accepted = true
                 btn.sourceDropped(data)

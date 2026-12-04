@@ -1204,6 +1204,17 @@ class Backend(QObject):
                     out.append(k)
         return out
 
+    def selected_compositions(self):
+        """For the Presets panel: the selected compositions (those in selected folders too), in
+        the order they were selected."""
+        out = []
+        for it in self._selection_in_order(sources=False):
+            item = self._project_item(it)
+            eff = item.getMainEffectInstance() if item is not None else None
+            if isinstance(eff, Autograph.Composition):
+                out.append(eff)
+        return out
+
     def _macro(self, project, title, fn):
         """Run fn as one undo step."""
         began = False

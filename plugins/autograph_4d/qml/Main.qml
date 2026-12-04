@@ -419,6 +419,9 @@ Rectangle {
     // Values are selected by clicking their name (Ctrl adds). Delete removes the selected
     // custom parameters.
     property var selRows: []
+    // the backend knows them too: the Presets panel applies a generator / modifier preset to
+    // the selected values and draws the presets that do not fit them darker
+    onSelRowsChanged: if (root.backend) root.backend.setSelectedRows(selRows)
 
     // Select a value or group by a click on its name (Ctrl adds; a click on the only selected row
     // deselects it).

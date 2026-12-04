@@ -36,9 +36,10 @@ if PLUGIN_DIR not in sys.path:
 # sys.path is shared by every start-up script, so module names carry the "ap_" prefix.
 from ap_log import log  # noqa: E402
 
-ap_backend = ap_native = ap_store = rq_backend = ol_backend = tp_backend = sp_backend = None
+ap_backend = ap_native = ap_store = ap_live = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
 if SUPPORTED:
     import ap_backend  # noqa: E402
+    import ap_live  # noqa: E402
     import ap_native  # noqa: E402
     import ap_store  # noqa: E402
 
@@ -65,6 +66,12 @@ if SUPPORTED:
     except Exception:
         sp_backend = None
         log("sources: import failed:" + chr(10) + traceback.format_exc())
+
+    try:
+        import pp_backend  # noqa: E402
+    except Exception:
+        pp_backend = None
+        log("presets: import failed:" + chr(10) + traceback.format_exc())
 
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
 MENU_TITLE = "Autograph 4D"
@@ -99,6 +106,11 @@ SP_PANEL_LABEL = "Sources"
 SP_QML = os.path.join(PLUGIN_DIR, "qml", "Sources.qml")
 SP_ICON = os.path.join(PLUGIN_DIR, "icon_sources.svg")
 
+PP_PANEL_ID = "com.wolfnimations.autograph.PresetsPanel"
+PP_PANEL_LABEL = "Presets"
+PP_QML = os.path.join(PLUGIN_DIR, "qml", "Presets.qml")
+PP_ICON = os.path.join(PLUGIN_DIR, "icon_presets.svg")
+
 _ERROR_QML = b"""
 import QtQuick
 Rectangle {
@@ -132,6 +144,7 @@ class _Panel(Autograph.CustomPanel):
     def __init__(self):
         super().__init__()
         self._backend = self.new_backend()
+        ap_live.register(self.NAME, self._backend)   # so that the other panels can reach it
         self._component = None  # what createMainItem() builds stays referenced here
         self._item = None
 
@@ -251,6 +264,16 @@ class SourcesPanel(_ProjectPanel):
         return sp_backend.Backend()
 
 
+class PresetsPanel(_Panel):
+    """The Presets panel (pp_backend.py, qml/Presets.qml). Its presets, favourites and folders
+    are the user's, for every project (files in %LOCALAPPDATA%), so nothing goes into the
+    project."""
+    NAME, QML = "presets", PP_QML
+
+    def new_backend(self):
+        return pp_backend.Backend()
+
+
 # Everything handed to Autograph must also be referenced from module globals, or Autograph
 # crashes on quit: module-level functions as callbacks (no lambdas), and every panel instance
 # kept in this list.
@@ -286,6 +309,12 @@ def _make_tool_panel():
 
 def _make_sources_panel():
     panel = SourcesPanel()
+    _live_panels.append(panel)
+    return panel
+
+
+def _make_presets_panel():
+    panel = PresetsPanel()
     _live_panels.append(panel)
     return panel
 
@@ -460,6 +489,9 @@ if SUPPORTED:
     if sp_backend is not None:
         Autograph.app.registerPanelClass(_make_sources_panel, SP_PANEL_ID, SP_PANEL_LABEL, SP_ICON, True)
         log("registered panel %s" % SP_PANEL_ID)
+    if pp_backend is not None:
+        Autograph.app.registerPanelClass(_make_presets_panel, PP_PANEL_ID, PP_PANEL_LABEL, PP_ICON, True)
+        log("registered panel %s" % PP_PANEL_ID)
     _start_menu_timer()
 else:
     log("Autograph 4D needs Autograph %d or newer; this is %s, so no panel was added." % (MIN_VERSION, getattr(Autograph, "VERSION_STRING", "?")))

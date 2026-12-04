@@ -359,6 +359,9 @@ Rectangle {
         openList(menuAnchor, layerMenuEntries(uid), "", function(id) {
             if (id === "rename")
                 rowItem.startRename()
+            else if (id === "savePreset")
+                // the name it is saved under (the Presets panel shows it under Layer Presets)
+                root.openInput(menuAnchor, root.backend.layerName(uid), function(text) { root.backend.saveLayerPreset(uid, text) })
             else if (String(id).indexOf("n:") === 0)
                 root.nativeAct(true, id)
             else
@@ -889,6 +892,9 @@ Rectangle {
                 item.hover.connect(function(y) { root.extMoved(y) })
                 item.aboutToDrop.connect(function() { root.backend.externalDropBegin() })
                 item.finished.connect(function(dropped) { root.extEnd(dropped) })
+                // layer presets from the Presets panel: a layer where the line is
+                item.presetCheck = function(data) { return root.backend.presetIsLayer(data) }
+                item.presetDropped.connect(function(data) { root.backend.dropLayerPreset(data, root.dropTarget, root.dropWhere) })
             }
         }
 

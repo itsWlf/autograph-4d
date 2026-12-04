@@ -21,12 +21,15 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ol_backend.py` / `qml/Outliner.qml` | **Outliner**: layers, parent tree, bars, keyframe rows, selection and time through the Timeline panel |
 | `rq_backend.py` / `qml/RenderQueue.qml` | **Render Queue**: entries, outputs and folders, kept in step with Autograph's render manager |
 | `sp_backend.py` / `qml/Sources.qml` | **Sources**: project items as a tree with an order of its own |
+| `pp_backend.py` / `qml/Presets.qml` | **Presets**: every saved preset in four categories, with favourites and folders; sends a preset to the panel it belongs to |
 | `tp_backend.py` / `qml/ToolPanel.qml` | **Tool Settings** (switched off, see below) |
 | `ap_native.py` | Finds Autograph's own QML items in the window |
 | `ap_projsel.py` | Reads the Project panel's selection (there is no API for it) |
 | `ap_catalog.py`, `ap_icons.py` | Names and icons of generators and modifiers |
 | `ap_hints.py` | What the API does not tell: tab grouping, units, ranges, dimension labels, tabs per effect |
-| `ap_presets.py`, `rq_presets.py` | The preset files |
+| `ap_presets.py`, `rq_presets.py` | The preset files (one shared store each, used by every panel) |
+| `pp_library.py` | The Presets panel's favourites and folders |
+| `ap_live.py` | Which panels are open: how one panel reaches another |
 | `ap_store.py` | Packs what a panel keeps in the workspace and project files into numbers (Autograph loses text there) |
 | `ap_log.py` | `log()`: writes to Autograph's log and to the plugin's own log file |
 | `qml/components/` | Shared pieces: rows, popups, small controls, and the bridges to the built-in panels |

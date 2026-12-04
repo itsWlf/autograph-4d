@@ -94,6 +94,9 @@ Item {
             onLayerDropped: d.backend.setLayerImage(d.row.id, 0)
             acceptSources: true
             onSourceDropped: function(data) { d.backend.dropSource(d.row.id, 0, data) }
+            acceptPresets: true
+            presetFits: function(data) { return d.backend.presetFits(d.row.id, "gen", data) }
+            onPresetDropped: function(data) { d.backend.dropPreset(d.row.id, 0, "gen", data, -1) }
         }
         SlotButton {
             id: modBtn
@@ -101,9 +104,12 @@ Item {
             iconUrl: d.appIcons + "Params/Modifiers_Button"
             applied: d.hasMods
             appliedColor: UICore.Style.param_modifier_button_with_modifiers_border_color
-            tip: "Add a modifier\nMiddle click: list the applied modifiers"
+            tip: "Add a modifier\nMiddle click: list the applied modifiers\nDrop a modifier preset from the Presets panel here to add it"
             onClicked: d.panel.openEffectPopup(modBtn, d.row.id, "mod", "add")
             onMiddleClicked: d.panel.openEffectPopup(modBtn, d.row.id, "mod", "applied")
+            acceptPresets: true
+            presetFits: function(data) { return d.backend.presetFits(d.row.id, "mod", data) }
+            onPresetDropped: function(data) { d.backend.dropPreset(d.row.id, 0, "mod", data, -1) }
         }
     }
 

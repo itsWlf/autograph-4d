@@ -24,7 +24,8 @@ import ap_icons
 import ap_native
 from ap_catalog import Catalog, effect_icon, make_effect
 from ap_log import log
-from ap_presets import Presets
+import ap_presets
+from ap_presets import Presets  # noqa: F401  (tests construct one)
 from ap_projsel import ProjectSelection, resolve_item
 
 INV = Autograph.KeyFrame.InvalidTime
@@ -263,7 +264,7 @@ class Backend(QObject):
         self._can_customize = False
         self._catalog = Catalog(self)
         self._catalog.changed.connect(self.catalogChanged)
-        self._presets = Presets()
+        self._presets = ap_presets.shared()
         self._native_host = None    # the Inspector's QML items (ap_native.find_inspector)
         self._native_docks = []
         self._native_serial = 0
@@ -302,6 +303,7 @@ class Backend(QObject):
         self._focus_owner = ""      # unique name of the target the focus belongs to
         self._tag_sel = []          # modifiers selected in the Selection Overview (the last one is the focus)
         self._tag_base = None       # the selection a rectangle started from, while one is drawn
+        self._sel_rows = []         # ids of the value rows selected by a click on their name (Main.qml selRows)
         self._saved_tabs = None     # the target's active tabs while a modifier is focused
         self._ptargets = []         # what the Properties show: the focused effect, or the targets
         self._tree_split = 170.0    # width of the tree's name column (unscaled pixels)
@@ -3144,10 +3146,225 @@ class Backend(QObject):
             self.message.emit("The preset could not be read.")
             return ""
         icon = self._focus[-1]["icon"] if self._focus else self._icon
-        if not self._presets.add(key, name, icon or "", snap):
+        kind = "layer" if key.startswith("item:") else ""
+        if not kind and self._focus:
+            kind = "gen" if self._focus[-1].get("kind") == "Generator" else "mod"
+        if not self._presets.add(key, name, icon or "", snap, kind):
             self.message.emit("The preset could not be saved.")
             return ""
         return name
+
+    # ---- presets of the Presets panel (pp_backend): onto a value's inputs
+
+    @Slot("QVariantList")
+    def setSelectedRows(self, ids):
+        """Main.qml tells which values are selected (a click on a value's name)."""
+        self._sel_rows = [int(i) for i in ids or []]
+
+    def selected_slots(self):
+        """For the Presets panel: the inputs of the selected values, as [{rid, slotType, canGen,
+        canMod}]. Presets that fit none of them are drawn darker there."""
+        out = []
+        for rid in self._sel_rows:
+            row = self._rows_by_id.get(rid)
+            p = self._slot_param(row)
+            if p is None or not (row.static.get("canGen") or row.static.get("canMod")):
+                continue
+            try:
+                nd = p.numDimensions
+                mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
+                if row.static.get("subDim") is not None:
+                    mode = MODE_SEPARATED
+                stype = self._slot_type(p, mode)
+            except Exception:
+                continue
+            if stype:
+                out.append({"rid": rid, "slotType": stype, "canGen": bool(row.static.get("canGen")),
+                            "canMod": bool(row.static.get("canMod"))})
+        return out
+
+    def _preset_info(self, refs_text):
+        """What the Presets panel knows of the first preset in a drag's data: its info dict
+        (cat, dtype, pid...), or None."""
+        import ap_live
+        pp = ap_live.get("presets")
+        if pp is None:
+            return None
+        for r in str(refs_text or "").splitlines():
+            info = pp._by_ref.get(r.strip())
+            if info is not None:
+                return info
+        return None
+
+    def _row_slot_type(self, row, dim=0):
+        p = self._slot_param(row)
+        if p is None:
+            return ""
+        try:
+            nd = p.numDimensions
+            mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
+            if row.static.get("subDim") is not None:
+                mode = MODE_SEPARATED
+            return self._slot_type(p, mode)
+        except Exception:
+            return ""
+
+    def _preset_fits_row(self, info, row, kind):
+        """A generator preset onto a generator input, a modifier preset onto modifiers, of the
+        same data type as the value takes in its current mode."""
+        if info is None or row is None or info["cat"] != kind or info["cat"] not in ("gen", "mod"):
+            return False
+        if not row.static.get("canGen" if kind == "gen" else "canMod"):
+            return False
+        return info["dtype"] == self._row_slot_type(row)
+
+    @Slot(int, str, str, result=bool)
+    def presetFits(self, rid, kind, refs_text):
+        """For a drop area: whether a preset dragged from the Presets panel fits this value's
+        generator ("gen") or modifier ("mod") input. The drag is refused when it does not."""
+        return self._preset_fits_row(self._preset_info(refs_text), self._rows_by_id.get(int(rid)), kind)
+
+    @Slot(int, int, str, str, int)
+    def dropPreset(self, rid, dim, kind, refs_text, index):
+        """A preset was dropped on an input (index: where a modifier goes in the list, -1 the
+        end). Done on the next turn of the event loop, out of the drop's own call."""
+        QTimer.singleShot(0, lambda: self._guard("dropPreset", self._drop_preset, int(rid), int(dim), kind, refs_text, int(index)))
+
+    def _drop_preset(self, rid, dim, kind, refs_text, index):
+        info = self._preset_info(refs_text)
+        row = self._rows_by_id.get(rid)
+        if not self._preset_fits_row(info, row, kind):
+            self.message.emit("This preset does not fit %s." % (row.static.get("label", "this value") if row else "this value"))
+            return
+        preset = self._presets.get(info["pid"])
+        if preset is None:
+            return
+        own = self._begin_macro("Apply preset %s" % preset["name"])
+        try:
+            done, miss = self._apply_effect_preset(row, dim, preset, kind, index)
+        finally:
+            if own:
+                self._end_macro()
+        self._report_preset(preset, done, miss)
+        self._structural_edit()
+        self._poll()
+
+    def _report_preset(self, preset, done, miss):
+        if not done:
+            self.message.emit("\"%s\" could not be applied here." % preset["name"])
+        elif miss:
+            seen = []
+            for m in miss:
+                if m not in seen:
+                    seen.append(m)
+            self.message.emit("\"%s\" applied, except: %s." % (preset["name"], ", ".join(seen[:6])))
+
+    def _apply_effect_preset(self, row, dim, preset, kind, index=-1):
+        """Make the effect of a generator / modifier preset on a value, in every target: the
+        generator replaces what is there; a modifier goes into the list at ``index`` (-1: the
+        end). Then the preset's settings. Returns (how many targets, [what was missing])."""
+        data = preset["data"]
+        dim = self._dim(row, dim)
+        miss = []
+        done = 0
+        for p in self._each_slot_param(row):
+            new = self._catalog.make_like(kind, data.get("name", ""), data.get("dtype", ""), data.get("arity", 1),
+                                          data.get("classIds") or ())
+            if new is None:
+                miss.append(data.get("name", "?"))
+                continue
+            if kind == "gen":
+                if not p.canSetGeneratorEffect(new, dim):
+                    continue
+                try:
+                    if p.getDriverParam(dim)[0] is not None:
+                        p.setDriverParam(None, -1, -1, True)
+                except Exception:
+                    pass
+                p.setGeneratorEffect(new, dim, True)
+                self._apply_snap(p.getGeneratorEffect(dim), data, 1, miss)
+                done += 1
+            else:
+                self._mark_read(p)
+                lst = p.getModifiersList(dim)
+                if lst is None:
+                    continue
+                n = lst.getNumModifiers()
+                at = index if 0 <= index < n else n
+                if at < n:
+                    lst.insertModifier(new, at, True)
+                else:
+                    lst.addModifier(new, True)
+                if lst.getNumModifiers() != n + 1:
+                    continue
+                self._apply_snap(lst.getModifierAtIndex(at), data, 1, miss)
+                done += 1
+        return done, miss
+
+    def apply_preset_to_selection(self, pid):
+        """The Presets panel's double click on a generator / modifier preset: onto every
+        selected value it fits. Returns (how many values, a message)."""
+        preset = self._presets.get(pid)
+        info = None
+        import ap_live
+        pp = ap_live.get("presets")
+        if pp is not None:
+            info = pp._by_ref.get("a:%d" % pid)
+        if preset is None or info is None:
+            return 0, "This preset is gone."
+        rows = [self._rows_by_id.get(r) for r in self._sel_rows]
+        rows = [r for r in rows if self._preset_fits_row(info, r, info["cat"])]
+        if not rows:
+            if not self._sel_rows:
+                return 0, "Select a value in the Attributes panel first (click its name)."
+            return 0, "\"%s\" does not fit the selected value." % preset["name"]
+        count, miss = [0], []
+
+        def run():
+            own = self._begin_macro("Apply preset %s" % preset["name"])
+            try:
+                for r in rows:
+                    d, m = self._apply_effect_preset(r, 0, preset, info["cat"], -1)
+                    count[0] += 1 if d else 0
+                    miss.extend(m)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("apply preset", run)
+        total = count[0]
+        self._structural_edit()
+        self._poll()
+        if not total:
+            return 0, "\"%s\" could not be applied." % preset["name"]
+        names = ", ".join(r.static.get("label", "") for r in rows[:3])
+        text = "\"%s\" applied to %s." % (preset["name"], names)
+        if miss:
+            text += " Missing: %s." % ", ".join(sorted(set(miss))[:5])
+        return total, text
+
+    @Slot(int, int, int, int, result=bool)
+    def moveTag(self, rid, dim, src, dst):
+        """A tag dragged along its row: the modifier moves in its list (the order modifiers are
+        applied in). ``dst`` is the index it ends up at."""
+        row = self._rows_by_id.get(int(rid))
+        p = self._slot_param(row)
+        if p is None:
+            return False
+        ok = [False]
+
+        def run():
+            lst = p.getModifiersList(self._dim(row, int(dim)))
+            n = lst.getNumModifiers() if lst is not None else 0
+            a, b = int(src), max(0, min(n - 1, int(dst)))
+            if lst is None or not (0 <= a < n) or a == b:
+                return
+            lst.moveModifier(a, b, True)
+            ok[0] = True
+        self._guard("moveTag", run)
+        if ok[0]:
+            self._structural_edit()
+            self._poll()
+        return ok[0]
 
     @Slot(int)
     def applyPreset(self, pid):

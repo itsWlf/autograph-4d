@@ -1,6 +1,6 @@
 # Autograph 4D
 
-Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. One Python + QML plugin adds four panels, each meant to be used in place of a built-in one:
+Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. One Python + QML plugin adds five panels: four meant to be used in place of a built-in one, and a library for all your presets:
 
 | Panel | Use it in place of | In short |
 |---|---|---|
@@ -8,6 +8,7 @@ Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. O
 | **Outliner** | Timeline | Layers as a parent tree, with their bars and keyframes beside them |
 | **Render Queue** | Render Manager | Render entries, outputs and folders in one list, with presets |
 | **Sources** | Project panel | The project's items as a tree you can order yourself |
+| **Presets** | (new) | Every saved preset (output settings, layers, generators, modifiers) with favourites and folders of your own |
 
 This is an unofficial project. It is not affiliated with or endorsed by Maxon.
 
@@ -82,9 +83,18 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Import with the same kinds as the Project panel, image sequences included.
 - Filters by name and type, and "Show Only This Folder" with back and forward.
 
+### Presets
+
+- Four categories: render settings (the Render Queue's output presets), layer presets (saved from the Outliner's right-click menu), generators and modifiers (saved in Attributes).
+- In each, a Favorited folder (click a preset's star), an All folder (for generators and modifiers sorted like Autograph's Generators and Modifiers menus, with their icons), and folders of your own: drag presets in, they stay everywhere else too.
+- Double-click a preset to use it: an output on the selected Render Queue entries, a layer on top of the open composition, a generator or modifier on the value selected in Attributes. Presets that do not fit that value are drawn darker. Right-click for more (layers into the compositions selected in Sources at the top, the bottom or a given layer number).
+- Drag a generator or modifier preset onto an input in Attributes, or among a layer's modifier tags; drag a layer preset onto the Outliner.
+
+The Attributes panel's modifier tags can also be dragged sideways to change the order the modifiers are applied in.
+
 ### Tool Settings (switched off)
 
-The code of a fifth panel, for the options of the viewer's tools, is in the plugin but not offered in the menu: Autograph gives scripts no access to those tools, and the panel does not work well enough without it.
+The code of a sixth panel, for the options of the viewer's tools, is in the plugin but not offered in the menu: Autograph gives scripts no access to those tools, and the panel does not work well enough without it.
 
 ## Known limits
 
@@ -100,8 +110,9 @@ Besides the project file and the workspace, the plugin keeps a few files in `%LO
 
 | File | What |
 |---|---|
-| `Autograph-autograph_4d-presets.json` | Your layer and effect presets (Attributes) |
-| `Autograph-render_queue-presets.json` | Your output presets (Render Queue) |
+| `Autograph-autograph_4d-presets.json` | Your layer and effect presets (Attributes, Outliner, Presets) |
+| `Autograph-render_queue-presets.json` | Your output presets (Render Queue, Presets) |
+| `Autograph-autograph_4d-preset-library.json` | Your favourites and preset folders (Presets) |
 | `Autograph-autograph_4d-catalog.json` | A cache of generator and modifier names; safe to delete |
 | `Autograph-autograph_4d.log` | The plugin's log, started fresh each session |
 

@@ -188,6 +188,7 @@ class Backend(QObject):
         self._org = {}              # comp id -> {layer name: parent name}: tree places that are
         #                             only the Outliner's (layers that cannot be parented)
         self._engine = None         # an Attributes backend, used for its generator popup slots
+        self._keep = []             # layers made from layer presets (kept referenced, see building-panels.md)
         self._timeline_item = None  # the Timeline's QML item (drops from the Project panel)
         self._history = []          # composition ids to go back to (double click on a composition layer)
         self._snap_time = -1e9      # comp time a Shift-drag of a strip is snapped to (-1e9: none)
@@ -270,6 +271,7 @@ class Backend(QObject):
         self._pending_comp = None
         self._viewer_want = None
         self._drag = None
+        self._keep = []
         self._row_sig = None
         self._rows.reset([])
         self.changed.emit()
@@ -1862,6 +1864,80 @@ class Backend(QObject):
         ap_backend.DRAGGED["layers"] = layers
         ap_backend.DRAGGED["time"] = time.monotonic()
 
+    # ------------------------------------------------------------------ layer presets (Presets panel)
+
+    @Slot(int, result=str)
+    def layerName(self, uid):
+        L = self._by_uid.get(uid)
+        return L.name if L is not None else ""
+
+    @Slot(int, str, result=str)
+    def saveLayerPreset(self, uid, name):
+        """The layer menu's "Save as Layer Preset": the layer's settings, its generators and
+        modifiers and its place (position, rotation, scale) as a preset, shown in the Presets
+        panel under Layer Presets. A preset of the same name and kind of layer is replaced.
+        Returns the name used."""
+        import ap_presets
+        import pp_backend
+        L = self._by_uid.get(uid)
+        if L is None:
+            return ""
+        store = ap_presets.shared()
+        key = "item:" + _cls(L.layer)
+        name = str(name or "").strip() or store.free_name(key, L.name or "Layer")
+        snap = self._guard("layer preset", pp_backend.snap_layer, L.layer, self._tl)
+        if not snap:
+            self.message.emit("The layer could not be read.")
+            return ""
+        icon = self._guard("icon", self._icon, L.layer) or ""
+        if not store.add(key, name, icon, snap, "layer"):
+            self.message.emit("The preset could not be saved.")
+            return ""
+        self.message.emit("Saved \"%s\" as a layer preset." % name)
+        return name
+
+    @Slot(str, result=bool)
+    def presetIsLayer(self, refs_text):
+        """For the drop area: a drag from the Presets panel that holds a layer preset."""
+        import ap_live
+        pp = ap_live.get("presets")
+        return pp is not None and pp.refsCategory(refs_text) == "layer"
+
+    @Slot(str, int, str, result=int)
+    def dropLayerPreset(self, refs_text, target_uid, where):
+        """Layer presets dropped on the Outliner: a layer for each, placed where the line was
+        (the same way as a drop from the Project panel: made at the top, then moved). Returns
+        how many layers were made."""
+        import ap_live
+        import ap_presets
+        import pp_backend
+        pp = ap_live.get("presets")
+        if pp is None or self._comp is None or self._project is None:
+            return 0
+        presets = []
+        for r in str(refs_text or "").splitlines():
+            info = pp._by_ref.get(r.strip())
+            if info is not None and info["cat"] == "layer":
+                p = ap_presets.shared().get(info["pid"])
+                if p is not None:
+                    presets.append(p)
+        if not presets:
+            return 0
+        self.externalDropBegin()
+        made, miss = [], []
+
+        def run():
+            for p in presets:
+                layer, m = pp_backend.layer_from_preset(self._project, self._comp, p, "top", self._tl, self._keep)
+                if layer is not None:
+                    made.append(layer)
+                miss.extend(m)
+        self._macro("Outliner: add layer preset", run)
+        self.externalDropEnd(target_uid, where)
+        if miss:
+            self.message.emit("Added, except: %s." % ", ".join(sorted(set(miss))[:5]))
+        return len(made)
+
     # ------------------------------------------------------------------ right-click menu
 
     @Slot(int, result="QVariantList")
@@ -1882,6 +1958,7 @@ class Backend(QObject):
             out.append({"id": "", "label": label, "sep": True})
         if st.get("compId") and not many:
             add("Open Composition", "open")
+        add("Save as Layer Preset\u2026", "savePreset")
         add("Rename\u2026", "rename")
         add("Duplicate", "duplicate")
         add("Remove", "remove")
@@ -2015,6 +2092,7 @@ class Backend(QObject):
                     rest.append(x)
         group("more", "More", "", rest)
         line(out)
+        out.append(entry("savePreset", "Save as Layer Preset…", ICONS + "Panels/Presets/Add_Presets"))
         rename = top.get("rename") or {}
         out.append(entry("rename", rename.get("label") or "Rename", rename.get("icon", "")))
         return out

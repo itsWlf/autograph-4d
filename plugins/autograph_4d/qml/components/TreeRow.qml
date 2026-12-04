@@ -123,8 +123,50 @@ Item {
                        : slotComp
     }
 
+    // Moving tags and dropping modifier presets among them: a mark shows where it goes.
+    // markIndex is the place in the modifier list of markDim (the modifier now there moves
+    // one on); -1: the end.
+    property real markX: -1
+    property int markIndex: -1
+    property int markDim: 0
+    readonly property string presetKey: "application/x-ag4d-preset"
+
+    // Where something let go at x (this row's coordinates) goes among the tags: before the
+    // first tag (of dimension onlyDim, when it is >= 0) whose middle is right of x.
+    function insertAt(x, onlyDim) {
+        if (!tagsRow)
+            return { index: -1, dim: Math.max(0, onlyDim), x: -1 }
+        var kids = tagsRow.children
+        var last = null
+        for (var i = 0; i < kids.length; ++i) {
+            var c = kids[i]
+            if (!c.isTag || c.x + c.width > tagsRow.width + 1 || (onlyDim >= 0 && c.tagData.dim !== onlyDim))
+                continue
+            var cx = c.mapToItem(t, 0, 0).x
+            if (x < cx + c.width / 2)
+                return { index: c.tagData.index, dim: c.tagData.dim, x: cx - 2 * u }
+            last = c
+        }
+        if (last)
+            return { index: last.tagData.index + 1, dim: last.tagData.dim, x: last.mapToItem(t, 0, 0).x + last.width + 1 * u }
+        return { index: -1, dim: Math.max(0, onlyDim), x: tagsRow.mapToItem(t, 0, 0).x }
+    }
+
+    Rectangle {
+        objectName: "tagMark_" + (t.row ? t.row.id : -1)
+        visible: t.markX >= 0
+        x: t.markX
+        y: 2 * t.u
+        width: Math.max(2, Math.round(2 * t.u))
+        height: parent.height - 4 * t.u
+        color: UICore.Theme.textColor
+        z: 5
+    }
+
     // Tags: the icons of the applied modifiers. Click one to select it and open it in the
-    // Properties; Ctrl + click adds one; a drag draws a rectangle. Delete removes the selected.
+    // Properties; Ctrl + click adds one; Delete removes the selected. A drag along the row moves
+    // the tag (the modifier moves in its list: the order they are applied in); a drag up or down
+    // draws a selection rectangle.
     // The Repeater counts the tags and each one looks its data up, so that a change of state
     // (a tag becoming selected) does not make them anew under the mouse.
     component Tags: Row {
@@ -150,18 +192,57 @@ Item {
                 border.width: selected ? 1 : 0
                 border.color: Qt.rgba(1, 1, 1, 0.55)
                 MouseArea {
+                    objectName: "tagArea_" + t.row.id + "_" + tag.index
                     anchors.fill: parent
                     preventStealing: true
+                    property real px: 0
+                    property real py: 0
+                    property string mode: ""      // "": not decided yet, "move": the tag moves, "rect": a rectangle
                     onPressed: function(mouse) {
+                        px = mouse.x
+                        py = mouse.y
+                        mode = ""
                         t.panel.tagMarqueeBegin(tag, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
                     }
-                    onPositionChanged: function(mouse) { if (pressed) t.panel.tagMarqueeMove(tag, mouse.x, mouse.y) }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed)
+                            return
+                        if (mode === "") {
+                            var dx = Math.abs(mouse.x - px), dy = Math.abs(mouse.y - py)
+                            if (dy > 6 * t.u)
+                                mode = "rect"
+                            else if (dx > 6 * t.u)
+                                mode = "move"
+                        }
+                        if (mode === "move") {
+                            var at = t.insertAt(tag.mapToItem(t, mouse.x, mouse.y).x, tag.tagData.dim)
+                            t.markX = at.x
+                            t.markIndex = at.index
+                            t.markDim = at.dim
+                        } else if (mode === "rect") {
+                            t.panel.tagMarqueeMove(tag, mouse.x, mouse.y)
+                        }
+                    }
                     onReleased: function(mouse) {
+                        if (mode === "move") {
+                            var from = tag.tagData.index
+                            var to = t.markIndex
+                            t.markX = -1
+                            mode = ""
+                            t.panel.tagMarqueeEnd()
+                            if (to >= 0) {
+                                var dst = to > from ? to - 1 : to
+                                if (dst !== from)
+                                    t.backend.moveTag(t.row.id, tag.tagData.dim, from, dst)
+                            }
+                            return
+                        }
+                        mode = ""
                         if (!t.panel.tagMarqueeEnd())
                             t.backend.selectTag(t.row.id, tag.tagData.dim, tag.tagData.index,
                                                 (mouse.modifiers & Qt.ControlModifier) !== 0)
                     }
-                    onCanceled: t.panel.tagMarqueeEnd()
+                    onCanceled: { t.markX = -1; mode = ""; t.panel.tagMarqueeEnd() }
                 }
                 IconImage {
                     anchors.centerIn: parent
@@ -173,7 +254,7 @@ Item {
                 HoverHandler { id: tagHover }
                 UICore.ToolTip {
                     visible: tagHover.hovered && !t.panel.tagMarquee
-                    text: (tag.tagData.name ? tag.tagData.name : "") + "\nClick: select it and show its properties\nCtrl + click or drag a rectangle: select several\nDelete: remove the selected"
+                    text: (tag.tagData.name ? tag.tagData.name : "") + "\nClick: select it and show its properties\nCtrl + click or drag a rectangle: select several\nDrag sideways: move it (the order the modifiers are applied in)\nDelete: remove the selected"
                     delay: 400
                 }
             }
@@ -196,9 +277,12 @@ Item {
             iconUrl: t.appIcons + "Params/Modifiers_Button"
             applied: t.hasMods
             appliedColor: UICore.Style.param_modifier_button_with_modifiers_border_color
-            tip: "Add a modifier\nMiddle click: list the applied modifiers"
+            tip: "Add a modifier\nMiddle click: list the applied modifiers\nDrop a modifier preset from the Presets panel here or among the tags"
             onClicked: t.panel.openEffectPopup(flask, t.row.id, "mod", "add")
             onMiddleClicked: t.panel.openEffectPopup(flask, t.row.id, "mod", "applied")
+            acceptPresets: true
+            presetFits: function(data) { return t.backend.presetFits(t.row.id, "mod", data) }
+            onPresetDropped: function(data) { t.backend.dropPreset(t.row.id, 0, "mod", data, -1) }
         }
     }
 
@@ -250,6 +334,9 @@ Item {
                     onLayerDropped: t.backend.setLayerImage(t.row.sourceRow, 0)
                     acceptSources: true
                     onSourceDropped: function(data) { t.backend.dropSource(t.row.sourceRow, 0, data) }
+                    acceptPresets: true
+                    presetFits: function(data) { return t.backend.presetFits(t.row.sourceRow, "gen", data) }
+                    onPresetDropped: function(data) { t.backend.dropPreset(t.row.sourceRow, 0, "gen", data, -1) }
                 }
                 Item { Layout.fillWidth: true }
                 // The layer's switches, the same as on the Outliner's rows: the blend icon opens
@@ -374,6 +461,9 @@ Item {
                 onLayerDropped: t.backend.setLayerImage(t.row.id, 0)
                 acceptSources: true
                 onSourceDropped: function(data) { t.backend.dropSource(t.row.id, 0, data) }
+                acceptPresets: true
+                presetFits: function(data) { return t.backend.presetFits(t.row.id, "gen", data) }
+                onPresetDropped: function(data) { t.backend.dropPreset(t.row.id, 0, "gen", data, -1) }
             }
             IconImage {
                 visible: t.kind === "tparam"
@@ -404,6 +494,38 @@ Item {
               x: t.splitX + 5 * t.u
               width: Math.max(0, slotButtons.x - x - 4 * t.u)
               anchors.verticalCenter: parent.verticalCenter
+          }
+          // A modifier preset from the Presets panel dropped among the tags goes into the
+          // modifier list where the mark is; one that does not fit this value is refused.
+          DropArea {
+              id: tagDrop
+              objectName: "tagDrop_" + t.row.id
+              x: t.splitX
+              width: Math.max(0, slotButtons.x - x)
+              height: parent.height
+              enabled: !!t.row.canMod
+              keys: [t.presetKey]
+              function fits(drag) { return t.backend.presetFits(t.row.id, "mod", "" + drag.getDataAsString(t.presetKey)) }
+              function mark(drag) {
+                  var at = t.insertAt(drag.x + tagDrop.x, -1)
+                  t.markX = at.x
+                  t.markIndex = at.index
+                  t.markDim = at.dim
+              }
+              onEntered: function(drag) {
+                  drag.accepted = fits(drag)
+                  if (drag.accepted)
+                      mark(drag)
+              }
+              onPositionChanged: function(drag) { if (tagDrop.containsDrag) mark(drag) }
+              onExited: t.markX = -1
+              onDropped: function(drop) {
+                  var at = t.insertAt(drop.x + tagDrop.x, -1)
+                  t.markX = -1
+                  drop.accepted = fits(drop)
+                  if (drop.accepted)
+                      t.backend.dropPreset(t.row.id, at.dim, "mod", "" + drop.getDataAsString(t.presetKey), at.index)
+              }
           }
           RightButtons {
               id: slotButtons

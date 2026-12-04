@@ -35,7 +35,7 @@ from PySide6.QtQuick import QQuickItem  # noqa: F401
 
 from ap_backend import Row, RowModel, _children
 from ap_log import log
-from rq_presets import Presets
+import rq_presets
 from ap_projsel import ProjectSelection, resolve_item
 
 try:
@@ -133,7 +133,7 @@ class Backend(QObject):
         super().__init__(parent)
         self._rows = RowModel(self)
         self._fields = RowModel(self)
-        self._presets = Presets()
+        self._presets = rq_presets.shared()
         self._uid = 0
         self._rm = None
         self._project = None
@@ -2125,6 +2125,51 @@ class Backend(QObject):
             self._poll()
         else:
             self.message.emit("Only your own presets can be removed.")
+
+    # ---- for the Presets panel (pp_backend)
+
+    def preset_targets(self):
+        """(selected entries, selected outputs): what an output preset from the Presets panel
+        would go to."""
+        sel = self._selected()
+        return (sum(1 for x in sel if isinstance(x, _Comp)), sum(1 for x in sel if isinstance(x, _Out)))
+
+    def preset_to_selection(self, name, mode):
+        """An output preset from the Presets panel. "add": a new output on every selected entry,
+        with the preset's settings. "replace": the preset's settings on every selected output.
+        Returns (how many outputs, a message)."""
+        if self._presets.get(name) is None:
+            return 0, "The preset \"%s\" is gone." % name
+        sel = self._selected()
+        done = []
+        if mode == "add":
+            comps = [x for x in sel if isinstance(x, _Comp)]
+            if not comps:
+                return 0, "Select one or more entries in the Render Queue first."
+            for c in comps:
+                before = {id(o.file) for o in c.outs}
+                self.addOutput(c.uid)
+                for o in c.outs:
+                    if id(o.file) not in before:
+                        self._guard("applyPreset", self._apply_preset, o, name)
+                        done.append(o)
+            self._sel = [c.uid for c in comps if c.uid in self._by_uid]
+            text = "\"%s\": a new output on %d entr%s." % (name, len(comps), "y" if len(comps) == 1 else "ies")
+        else:
+            outs = [x for x in sel if isinstance(x, _Out)]
+            if not outs:
+                return 0, "Select one or more outputs in the Render Queue first."
+            for o in outs:
+                self._guard("applyPreset", self._apply_preset, o, name)
+                done.append(o)
+            text = "\"%s\" applied to %d output%s." % (name, len(outs), "" if len(outs) == 1 else "s")
+        self._menu_sig = None
+        self._field_sig = None
+        self.detailChanged.emit()
+        self._poll()
+        if not done:
+            return 0, "No output could take \"%s\"." % name
+        return len(done), text
 
     # ------------------------------------------------------------------ rendering
 
