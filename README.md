@@ -55,6 +55,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
 - Presets for layers and effects, a colour picker, and custom tabs and parameters on compositions.
 - Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.
+- Inherit Dimension (off by default): a layer takes the 2D / 3D of the layer it is parented to. 3D layers are not re-parented by the panels, and a layer with 3D layers parented below it is switched in an order that does not crash Autograph (switching it in the Timeline can).
 
 ### Outliner
 

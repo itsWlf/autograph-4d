@@ -26,6 +26,8 @@ import math
 
 import Autograph
 
+from ap_log import log
+
 INV = Autograph.KeyFrame.InvalidTime
 PARENT_MODS = {      # (child transform class, parent transform class) -> modifier class
     ("Transform2DParam", "Transform2DParam"): "Autograph.ParentTransform2DModifier",
@@ -40,6 +42,11 @@ PARENT_MODS = {      # (child transform class, parent transform class) -> modifi
 PLACES = {}
 # composition unique name -> set of layer unique names with Reset Parent ticked
 RESET = {}
+# composition unique name -> set of layer unique names with Inherit Dimension on (default off)
+INHERIT = {}
+_SEEN = {}          # (composition, layer) -> (parent name, parent 3D) at the last sync_dimensions
+PENDING = {}        # layer unique name -> time until which sync_dimensions leaves it alone
+_GEN = [0]          # grows when the project closes: a staged switch still waiting then does nothing
 _ASK = object()     # "read the real parent yourself"
 
 
@@ -72,30 +79,37 @@ def resets(comp):
 
 
 def save():
-    """What goes into the project file: {"organised": tree places, "resetParent": ticks}."""
+    """What goes into the project file: {"organised": tree places, "resetParent": ticks,
+    "inheritDimension": layers with Inherit Dimension on}."""
     return {"organised": {k: dict(v) for k, v in PLACES.items() if v},
-            "resetParent": {k: sorted(v) for k, v in RESET.items() if v}}
+            "resetParent": {k: sorted(v) for k, v in RESET.items() if v},
+            "inheritDimension": {k: sorted(v) for k, v in INHERIT.items() if v}}
 
 
 def load(data):
-    """Take both from a panel's project data (what save() gave, among the panel's other keys).
+    """Take them from a panel's project data (what save() gave, among the panel's other keys).
     Several panels hand over the same data; a panel without any changes nothing."""
     if not isinstance(data, dict) or not isinstance(data.get("organised"), dict):
         return
-    PLACES.clear()
-    RESET.clear()
+    clear()
     for k, v in data["organised"].items():
         if isinstance(v, dict):
             PLACES[str(k)] = {str(a): str(b) for a, b in v.items()}
-    for k, v in (data.get("resetParent") or {}).items():
-        if isinstance(v, list):
-            RESET[str(k)] = {str(x) for x in v}
+    for key, store in (("resetParent", RESET), ("inheritDimension", INHERIT)):
+        for k, v in (data.get(key) or {}).items():
+            if isinstance(v, list):
+                store[str(k)] = {str(x) for x in v}
 
 
 def clear():
-    """The project closed."""
+    """The project closed (or another is loaded): forget everything, and let no switch that
+    is still waiting run."""
     PLACES.clear()
     RESET.clear()
+    INHERIT.clear()
+    _SEEN.clear()
+    PENDING.clear()
+    _GEN[0] += 1
 
 
 # ------------------------------------------------------------------ reading
@@ -252,10 +266,40 @@ def keep_place(layer, wm, parent):
 
 # ------------------------------------------------------------------ writing the real parent
 
+def is3d(layer):
+    """True for a 2D layer switched to 3D (its enable3D is on)."""
+    try:
+        p = layer.param("enable3D")
+        return p is not None and bool(p.getValues(INV)[0])
+    except Exception:
+        return False
+
+
+def why_refused(layer, parent):
+    """Why set_parent(layer, parent) would refuse, in words for the panel's message; "" when
+    it would not."""
+    if layer.param("transform") is None:
+        return "%s has no transform" % layer.getDisplayName()
+    if _name(parent_layer(layer)) == _name(parent):
+        return ""
+    if is3d(layer):
+        return ("%s is 3D: changing the parent of a 3D layer crashed Autograph in a test, so it is "
+                "not done here. Switch it to 2D first." % layer.getDisplayName())
+    if parent is not None and parent.param("transform") is None:
+        return "%s cannot be a parent (no transform)" % parent.getDisplayName()
+    if parent is not None and _in_real_chain(parent, layer):
+        return "a layer cannot follow itself or one of the layers that follow it"
+    return ""
+
+
 def relink(layer, parent):
     """Make `parent` the real parent of `layer` (None: no parent). Parenting is a modifier on
     the child's transform whose "parent" Param is linked to the parent's transform; which
-    modifier class depends on whether child and parent are 2D or 3D."""
+    modifier class depends on whether child and parent are 2D or 3D. Refused (False) for a
+    layer switched to 3D: removing or adding the link of a 3D child crashed Autograph
+    (probes/probe_parent3d_crash.py, variant link3d, 2026-12-04)."""
+    if is3d(layer):
+        return False
     tr = layer.param("transform")
     if tr is None:
         return False
@@ -293,7 +337,8 @@ def relink(layer, parent):
 def set_parent(layer, parent, keep=True):
     """Parent the layer for real (None: un-parent). With keep, the layer stays where it is on
     screen: its own transform takes up the difference. Refused (False) when the parent has no
-    transform or is the layer itself or one of its real children."""
+    transform or is the layer itself or one of its real children, and for a 3D layer
+    (why_refused says which)."""
     if layer.param("transform") is None:
         return False
     if parent is not None and (parent.param("transform") is None or _in_real_chain(parent, layer)):
@@ -399,3 +444,158 @@ def unparent(comp, layer):
     else:
         m.pop(n, None)
     return True
+
+
+# ------------------------------------------------------------------ Inherit Dimension
+# A layer with Inherit Dimension on (off by default; the user's choice, 2026-12-04) takes the
+# 2D / 3D of the layer it really follows. Probes (probes/probe_parent3d_crash.py, 2026-12-04)
+# set the rules every switch here keeps to:
+# - switching a layer between 2D and 3D while a layer linked to it is 3D crashes Autograph a
+#   moment later, also when the child is switched in the same call;
+# - safe: the parent to 3D first and its children on a later turn; the children to 2D first and
+#   the parent on a later turn.
+SETTLE = 0.4        # s: how long a parent's new dimension must stand before a child follows
+STAGE_MS = 500      # ms between the steps of a staged switch
+
+
+def inherits(comp, layer):
+    """True when the layer has Inherit Dimension on."""
+    return _name(layer) in INHERIT.get(_key(comp), ())
+
+
+def set_inherit(comp, layer, on):
+    """Inherit Dimension on or off. Turned on, the layer takes its parent's dimension at the
+    next sync_dimensions."""
+    s = INHERIT.setdefault(_key(comp), set())
+    n = _name(layer)
+    if on:
+        s.add(n)
+        _SEEN.pop((_key(comp), n), None)
+        _SEEN[(_key(comp), n, "now")] = 0.0     # apply once, without waiting for a change
+    else:
+        s.discard(n)
+
+
+def _children(comp, layer):
+    """The layers of the composition really parented to layer."""
+    n = _name(layer)
+    out = []
+    for x in comp.getLayers():
+        try:
+            if _name(parent_layer(x)) == n:
+                out.append(x)
+        except Exception:
+            pass
+    return out
+
+
+def _set_3d(layer, on):
+    layer.param("enable3D").setValue(bool(on), INV, 0, True)
+
+
+def sync_dimensions(comp):
+    """Called by the panels on every poll: a layer with Inherit Dimension on takes the
+    dimension of the layer it follows once that has changed (a new parent, or the parent
+    switched) and stood for SETTLE seconds, or once the option was just turned on. It reacts to
+    a change, not to a mismatch, so that undoing the child's switch is not done again. A layer
+    with 3D children is never switched here (that crashes Autograph)."""
+    key = _key(comp)
+    names = INHERIT.get(key)
+    if not names or comp is None:
+        return
+    import time
+    now = time.monotonic()
+    for n in list(names):
+        if PENDING.get(n, 0.0) > now:
+            continue
+        layer = comp.getLayerByUniqueName(n)
+        if layer is None or layer.param("enable3D") is None:
+            continue
+        p = parent_layer(layer)
+        cur = (_name(p), is3d(p) if p is not None else None)
+        seen = _SEEN.get((key, n))
+        force = _SEEN.pop((key, n, "now"), None) is not None
+        if seen is None or seen[0] != cur:
+            _SEEN[(key, n)] = (cur, now, force or seen is not None)    # first sight: no change
+            continue
+        _, since, dirty = seen
+        if not dirty or now - since < SETTLE:
+            continue
+        _SEEN[(key, n)] = (cur, since, False)
+        if p is None or p.param("enable3D") is None or is3d(layer) == cur[1]:
+            continue
+        if any(is3d(k) for k in _children(comp, layer)):
+            continue        # switching it would crash Autograph
+        log("dimension: %s follows its parent to %s" % (n, "3D" if cur[1] else "2D"))
+        _set_3d(layer, cur[1])
+
+
+def switch_dimension(comp, layer, on):
+    """A panel's 2D / 3D switch of a layer. With no 3D layer linked below it, it is switched at
+    once. Otherwise, when all those layers have Inherit Dimension on, they go to 2D first, the
+    deepest first, one step every STAGE_MS, and the layer last (the order that does not crash
+    Autograph); they follow it again afterwards by sync_dimensions. Returns "" when done or
+    started, else why not (some 3D layer below does not inherit)."""
+    if layer.param("enable3D") is None or is3d(layer) == bool(on):
+        return ""
+    levels, todo, seen = [], [layer], {_name(layer)}
+    while todo:
+        nxt = []
+        for x in todo:
+            for k in _children(comp, x):
+                if _name(k) not in seen:
+                    seen.add(_name(k))
+                    nxt.append(k)
+        lvl = [k for k in nxt if is3d(k)]
+        if lvl:
+            levels.append(lvl)
+        todo = nxt
+    if not levels:
+        _set_3d(layer, on)
+        return ""
+    stuck = [k.getDisplayName() for lvl in levels for k in lvl if not inherits(comp, k)]
+    if stuck:
+        return ("%s cannot be switched while %s, parented below it, is 3D and does not inherit the "
+                "dimension (Autograph crashes on that). Switch %s to 2D first."
+                % (layer.getDisplayName(), ", ".join(stuck), "it" if len(stuck) == 1 else "them"))
+    import time
+    from PySide6.QtCore import QTimer
+    stages = [[_name(k) for k in lvl] for lvl in reversed(levels)] + [[_name(layer)]]
+    until = time.monotonic() + (len(stages) + 1) * STAGE_MS / 1000.0 + SETTLE
+    for st in stages:
+        for n in st:
+            PENDING[n] = until
+    gen = _GEN[0]
+    last = len(stages) - 1
+
+    def run(i):
+        if gen != _GEN[0]:
+            return
+        try:
+            proj = Autograph.app.getActiveProject()
+            if proj is None or proj.isClosingProject():
+                return
+            log("dimension: stage %d of %d: %s -> %s" % (i, last, stages[i], "3D" if (on and i == last) else "2D"))
+            for n in stages[i]:
+                x = comp.getLayerByUniqueName(n)
+                if x is not None and x.param("enable3D") is not None:
+                    _set_3d(x, on if i == last else False)
+            log("dimension: stage %d done" % i)
+        except Exception:
+            pass
+    run(0)
+    for i in range(1, len(stages)):
+        QTimer.singleShot(i * STAGE_MS, lambda i=i: run(i))
+    return ""
+
+
+def busy():
+    """True while a staged switch of switch_dimension is running. The panels skip their polls
+    meanwhile: with the Attributes panel polling, the staged switch back to 2D crashed
+    Autograph in five test runs out of five; with it paused, in none (2026-12-04; the read that
+    does it was not found)."""
+    if not PENDING:
+        return False
+    import time
+    now = time.monotonic()
+    return any(t > now for t in PENDING.values())

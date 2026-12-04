@@ -585,11 +585,15 @@ class Backend(QObject):
             if self._target_sig != ():
                 self._set_targets([])
             return
+        if ap_parent.busy():
+            return      # a staged 2D / 3D switch is running (ap_parent.busy says why)
         if ap_icons.load():
             self._rebuild_wanted = True     # rows drawn before the list was read get their icons
         self._native_tick()
         tl = self._timeline(project)
         self._tl = tl
+        if tl is not None and ap_parent.INHERIT:
+            self._guard("dimensions", ap_parent.sync_dimensions, tl.activeComposition)     # Inherit Dimension
         targets = []
         if tl is not None:
             try:
@@ -888,13 +892,18 @@ class Backend(QObject):
         self._guard("build tree", self._build_tree)
 
     def _add_parenting(self, rows, layer, section):
-        """The Parenting group of the Position tab: the 2D / 3D switch, Reset Parent and New
-        Parent (design: Attributes Panel_Details.png). The last two have no Param: they read
-        and write the real parent and the place in the tree through ap_parent."""
+        """The Parenting group of the Position tab: Inherit Dimension, the 2D / 3D switch, Reset
+        Parent and New Parent (design: Attributes Panel_Details.png). Inherit Dimension, Reset
+        Parent and New Parent have no Param: they go through ap_parent. The 2D / 3D switch
+        does too (ap_parent.switch_dimension), because some orders of switches crash Autograph."""
         p3 = _child(layer, "enable3D")
         if p3 is None:
             return
         group = self._new_row(rows, "group", 0, section, "position/parenting", {"label": "Parenting"})
+        if layer.param("transform") is not None:
+            self._new_row(rows, "value", 1, group, "position/parenting/inherit", {
+                "label": "Inherit Dimension", "editor": "bool", "nd": 1, "parentCtl": "inherit",
+                "canKey": False, "canGen": False, "canMod": False, "canDim": False})
         row = self._new_row(rows, "value", 1, group, "position/parenting/dimension", {
             "label": "Dimension", "editor": "seg", "nd": 1, "options": [
                 {"label": "2D", "value": False}, {"label": "3D", "value": True}],
@@ -919,11 +928,14 @@ class Backend(QObject):
         return [t for t in self._targets if isinstance(t, Autograph.LayerBase) and _alive(t) and t.param("transform") is not None]
 
     def _parent_state(self, row):
-        """State of the Reset Parent / New Parent rows, for every target layer."""
+        """State of the Inherit Dimension / Reset Parent / New Parent rows, for every target layer."""
         comp = self._layers_comp()
         layers = self._parent_layers()
         if comp is None or not layers:
             return {"vals": [False], "stored": [False], "text": "", "tree": "", "on": False}
+        if row.static.get("parentCtl") == "inherit":
+            ons = [ap_parent.inherits(comp, x) for x in layers]
+            return {"vals": [ons[0]], "stored": [ons[0]], "mixed": any(o != ons[0] for o in ons)}
         info = []
         for layer in layers:
             real = ap_parent.parent_layer(layer)
@@ -949,7 +961,8 @@ class Backend(QObject):
             for layer in layers:
                 try:
                     if not fn(comp, layer):
-                        refused.append(layer.getDisplayName())
+                        refused.append(ap_parent.why_refused(layer, None) if ap_parent.is3d(layer)
+                                       else "%s: a layer cannot follow itself or one of the layers that follow it" % layer.getDisplayName())
                 except Exception:
                     log("%s failed:%s%s" % (what, NL, traceback.format_exc()))
                     refused.append(layer.getDisplayName())
@@ -957,8 +970,7 @@ class Backend(QObject):
             if own:
                 self._end_macro()
         if refused:
-            self.message.emit("%s: not possible for %s (a layer cannot follow itself or one of its children)."
-                              % (what, ", ".join(refused)))
+            self.message.emit("%s: not possible. %s." % (what, "; ".join(refused)))
         for r in self._model.rows:
             if r.static.get("parentCtl"):
                 self._refresh_one(r)
@@ -966,6 +978,25 @@ class Backend(QObject):
 
     def _set_reset_parent(self, on):
         self._parent_edit("Reset Parent", lambda comp, layer: ap_parent.set_reset(comp, layer, bool(on)))
+
+    def _set_inherit(self, on):
+        """Inherit Dimension: the layer takes the 2D / 3D of the layer it follows (applied by
+        ap_parent.sync_dimensions on the next polls)."""
+        self._parent_edit("Inherit Dimension", lambda comp, layer: ap_parent.set_inherit(comp, layer, bool(on)) or True)
+
+    def _switch_dimension(self, layers, on):
+        """The 2D / 3D switches of this panel: through ap_parent.switch_dimension, which keeps
+        to the orders that do not crash Autograph; says why a layer was not switched."""
+        comp = self._layers_comp()
+        notes = []
+        for layer in layers:
+            if not _alive(layer) or layer.param("enable3D") is None:
+                continue
+            why = ap_parent.switch_dimension(comp, layer, bool(on)) if comp is not None else ""
+            if why:
+                notes.append(why)
+        if notes:
+            self.message.emit(" ".join(notes))
 
     @Slot(int, result="QVariantList")
     def parentCandidates(self, rid):
@@ -2130,6 +2161,14 @@ class Backend(QObject):
         if row.static.get("parentCtl") == "reset":
             self._set_reset_parent(bool(value))
             return
+        if row.static.get("parentCtl") == "inherit":
+            self._set_inherit(bool(value))
+            return
+        if row.key == "position/parenting/dimension":
+            self._guard("dimension", self._switch_dimension, [t for t in self._targets if isinstance(t, Autograph.LayerBase)], bool(value))
+            self._structural_edit()
+            self._refresh_one(row)
+            return
 
         def run():
             v = self._coerce(row, value)
@@ -3244,6 +3283,12 @@ class Backend(QObject):
             p = params.get(tuple(e.get("path", ())))
             if p is None or _cls(p) != e.get("cls"):
                 continue
+            if (e.get("path") or [""])[-1] == "enable3D" and isinstance(eff, Autograph.LayerBase) and e.get("values"):
+                # 2D / 3D only through ap_parent: some orders of switches crash Autograph
+                comp = self._layers_comp()
+                if comp is not None and ap_parent.switch_dimension(comp, eff, bool(e["values"][0])):
+                    miss.append("2D / 3D (3D layers are parented to %s)" % eff.getDisplayName())
+                continue
             try:
                 nd = p.numDimensions
                 if "mode" in e and nd > 1 and e["mode"] in _MODES and p.getDimensionMode().value != e["mode"]:
@@ -4070,11 +4115,7 @@ class Backend(QObject):
         if not (0 <= index < len(self._targets)):
             return
 
-        def run():
-            p = self._targets[index].param("enable3D")
-            if p is not None:
-                p.setValue(bool(enabled), INV, 0, True)
-        self._guard("setLayer3D", run)
+        self._guard("setLayer3D", self._switch_dimension, [self._targets[index]], bool(enabled))
         self._structural_edit()
 
     # ------------------------------------------------------------------ custom tabs and parameters

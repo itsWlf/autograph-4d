@@ -347,6 +347,8 @@ class Backend(QObject):
             if self._project is not None:
                 self.release_handles()
             return
+        if ap_parent.busy():
+            return      # a staged 2D / 3D switch is running (ap_parent.busy says why)
         if project is not self._project:
             self.release_handles()
             self._project = project
@@ -369,6 +371,7 @@ class Backend(QObject):
         self._refresh_time()
         if self._drag is None or self._tick % 2 == 0:
             self._refresh_layers()
+        self._guard("dimensions", ap_parent.sync_dimensions, self._comp)    # Inherit Dimension
         self._place_external_drop()
         self._refresh_selection()
         self._scan_keys()
@@ -1285,13 +1288,23 @@ class Backend(QObject):
         if pname is None or L is None:
             return
         cur = _val(L.layer.param(pname), False)
+        notes = []
 
         def run():
             for x in self._scope(uid):
                 p = x.layer.param(pname)
-                if p is not None:
+                if p is None:
+                    continue
+                if flag == "threeD":
+                    # 2D / 3D in the order that does not crash Autograph when layers below are 3D
+                    why = ap_parent.switch_dimension(self._comp, x.layer, not bool(cur))
+                    if why:
+                        notes.append(why)
+                else:
                     p.setValue(not bool(cur), INV, 0, True)
         self._macro("Outliner: " + flag, run)
+        if notes:
+            self.message.emit(" ".join(notes))
         self._refresh_rows()
 
     @Slot(int, result="QVariantList")
@@ -1475,12 +1488,14 @@ class Backend(QObject):
             for m in moving:
                 if m.parent is new_parent:
                     continue
-                if not ap_parent.place_in_tree(self._comp, m.layer, new_parent.layer if new_parent is not None else None):
-                    refused.append(m.name)
+                np = new_parent.layer if new_parent is not None else None
+                why = ap_parent.why_refused(m.layer, np) if not ap_parent.is_reset(self._comp, m.layer) else ""
+                if not ap_parent.place_in_tree(self._comp, m.layer, np):
+                    refused.append(why or m.name)
             self._apply_order(order)
         self._macro("Outliner: move layers", run)
         if refused:
-            self.message.emit("Could not parent: " + ", ".join(refused))
+            self.message.emit("Could not parent: " + "; ".join(refused))
         if where == "into" and target is not None:
             self._collapsed.discard(target.layer.getUniqueName())
         if drag_uid not in self._sel:
@@ -1998,7 +2013,9 @@ class Backend(QObject):
                 """No parent at all: top level in the tree, and following no layer (Reset Parent
                 stays as it is)."""
                 for x in scope:
-                    ap_parent.unparent(self._comp, x.layer)
+                    why = ap_parent.why_refused(x.layer, None)
+                    if not ap_parent.unparent(self._comp, x.layer) and why:
+                        self.message.emit("Could not unparent: " + why)
             self._macro("Outliner: unparent", run)
             self._ghost_watch = None
         elif arg == "children":
