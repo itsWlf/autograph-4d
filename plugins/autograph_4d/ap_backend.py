@@ -24,6 +24,7 @@ import ap_icons
 import ap_native
 from ap_catalog import Catalog, effect_icon, make_effect
 from ap_log import log
+import ap_parent
 import ap_presets
 from ap_presets import Presets  # noqa: F401  (tests construct one)
 from ap_projsel import ProjectSelection, resolve_item
@@ -44,12 +45,6 @@ MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
 # Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
 # on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
 DRAGGED = {"time": 0.0, "layers": []}
-PARENT_MODS = {      # (child transform class, parent transform class) -> modifier class
-    ("Transform2DParam", "Transform2DParam"): "Autograph.ParentTransform2DModifier",
-    ("Transform2DParam", "Transform3DParam"): "Autograph.ParentTransform3DTo2DModifier",
-    ("Transform3DParam", "Transform2DParam"): "Autograph.ParentTransform2DTo3DModifier",
-    ("Transform3DParam", "Transform3DParam"): "Autograph.ParentTransform3DModifier",
-}
 MAX_PARAM_DEPTH = 9
 # Not part of a preset: where the layer sits in time (its strip), which belongs to the
 # composition it is in, not to the layer's look.
@@ -489,6 +484,17 @@ class Backend(QObject):
         self.sectionsChanged.emit()
         self._rebuild_wanted = True
 
+    # ------------------------------------------------------------------ project state
+
+    def save_project(self):
+        """What the project file keeps: the layers' tree places that are not their real parents
+        (Reset Parent / New Parent; ap_parent.PLACES, shared with the Outliner, which saves the
+        same, so that it is kept whichever of the two panels is open)."""
+        return ap_parent.save()             # "organised", "resetParent"
+
+    def load_project(self, data):
+        ap_parent.load(data)
+
     # ------------------------------------------------------------------ lifetime
 
     def release_handles(self):
@@ -882,7 +888,9 @@ class Backend(QObject):
         self._guard("build tree", self._build_tree)
 
     def _add_parenting(self, rows, layer, section):
-        """The Parenting group of the Position tab (today only the 2D / 3D switch)."""
+        """The Parenting group of the Position tab: the 2D / 3D switch, Reset Parent and New
+        Parent (design: Attributes Panel_Details.png). The last two have no Param: they read
+        and write the real parent and the place in the tree through ap_parent."""
         p3 = _child(layer, "enable3D")
         if p3 is None:
             return
@@ -892,6 +900,119 @@ class Backend(QObject):
                 {"label": "2D", "value": False}, {"label": "3D", "value": True}],
             "canKey": False, "canGen": False, "canMod": False, "canDim": False, "structural": True})
         row.params = [_child(t, "enable3D") for t in self._targets]
+        if layer.param("transform") is None:
+            return
+        self._new_row(rows, "value", 1, group, "position/parenting/reset", {
+            "label": "Reset Parent", "editor": "bool", "nd": 1, "parentCtl": "reset",
+            "canKey": False, "canGen": False, "canMod": False, "canDim": False})
+        self._new_row(rows, "value", 1, group, "position/parenting/new", {
+            "label": "New Parent", "editor": "layerRef", "nd": 1, "parentCtl": "new",
+            "canKey": False, "canGen": False, "canMod": False, "canDim": False})
+
+    # ------------------------------------------------------------------ parenting (Reset / New Parent)
+    # A layer's place in the tree (the Outliner) and the layer it really follows are kept apart by
+    # ap_parent: Reset Parent makes it follow none, New Parent another one; it stays where it was
+    # put in the tree. Both keep the layer where it is on screen.
+
+    def _parent_layers(self):
+        """The targets that can have a parent: layers with a transform."""
+        return [t for t in self._targets if isinstance(t, Autograph.LayerBase) and _alive(t) and t.param("transform") is not None]
+
+    def _parent_state(self, row):
+        """State of the Reset Parent / New Parent rows, for every target layer."""
+        comp = self._layers_comp()
+        layers = self._parent_layers()
+        if comp is None or not layers:
+            return {"vals": [False], "stored": [False], "text": "", "tree": "", "on": False}
+        info = []
+        for layer in layers:
+            real = ap_parent.parent_layer(layer)
+            tree = ap_parent.tree_parent_name(comp, layer, real)
+            tl = comp.getLayerByUniqueName(tree) if tree else None
+            info.append((ap_parent.is_reset(comp, layer),
+                         real.getDisplayName() if real is not None else "",
+                         tl.getDisplayName() if tl is not None else ""))
+        on, text, tree = info[0]
+        mixed = any(x != info[0] for x in info[1:])
+        return {"vals": [on], "stored": [on], "mixed": mixed, "on": on,
+                "text": text if on else "", "tree": tree}
+
+    def _parent_edit(self, what, fn):
+        """Run fn(comp, layer) for every target layer, as one undo step; says which refused."""
+        comp = self._layers_comp()
+        layers = self._parent_layers()
+        if comp is None or not layers:
+            return
+        refused = []
+        own = self._begin_macro(what)
+        try:
+            for layer in layers:
+                try:
+                    if not fn(comp, layer):
+                        refused.append(layer.getDisplayName())
+                except Exception:
+                    log("%s failed:%s%s" % (what, NL, traceback.format_exc()))
+                    refused.append(layer.getDisplayName())
+        finally:
+            if own:
+                self._end_macro()
+        if refused:
+            self.message.emit("%s: not possible for %s (a layer cannot follow itself or one of its children)."
+                              % (what, ", ".join(refused)))
+        for r in self._model.rows:
+            if r.static.get("parentCtl"):
+                self._refresh_one(r)
+        self._structural_edit()
+
+    def _set_reset_parent(self, on):
+        self._parent_edit("Reset Parent", lambda comp, layer: ap_parent.set_reset(comp, layer, bool(on)))
+
+    @Slot(int, result="QVariantList")
+    def parentCandidates(self, rid):
+        """The layers that a New Parent can be, for the layer list popup: [{id, name: "003 |
+        Grid", color}], top first, without the targets; the first entry is "None"."""
+        out = [{"id": "", "name": "None (follow no layer)", "color": "", "icon": "image://plugin-res/com.leftangle.AppLib/Icons/Params/Link_OFF"}]
+
+        def run():
+            comp = self._layers_comp()
+            if comp is None:
+                return
+            own = {t.getUniqueName() for t in self._parent_layers()}
+            layers = list(comp.getLayers())
+            for layer in layers:
+                u = layer.getUniqueName()
+                if not u or u in own or layer.param("transform") is None:
+                    continue
+                color = "#808080"
+                try:
+                    c = layer.param("uiColor").getValues(INV)
+                    color = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v * 255)))) for v in c[:3])
+                except Exception:
+                    pass
+                number = len(layers) - layer.getIndexInComposition()
+                out.append({"id": u, "name": "%03d  |  %s" % (number, layer.getDisplayName()), "color": color, "order": number})
+            out[1:] = sorted(out[1:], key=lambda e: e["order"])
+        self._guard("parentCandidates", run)
+        return out
+
+    @Slot(int, str)
+    def setNewParent(self, rid, layer_id):
+        """New Parent chosen in the layer list ("": none): the targets follow that layer and keep
+        their place in the tree."""
+        comp = self._layers_comp()
+        parent = comp.getLayerByUniqueName(layer_id) if (comp is not None and layer_id) else None
+        if layer_id and parent is None:
+            return
+        self._parent_edit("New Parent", lambda comp, layer: ap_parent.set_new_parent(comp, layer, parent))
+
+    @Slot(int)
+    def dropNewParent(self, rid):
+        """A layer dragged from the Timeline or the Outliner onto the New Parent field."""
+        layer = self._dropped_layer()
+        if layer is None:
+            self.message.emit("Select the layer to follow in the Timeline or the Outliner, then drag it here.")
+            return
+        self._parent_edit("New Parent", lambda comp, child: ap_parent.set_new_parent(comp, child, layer))
 
     def _slot_type(self, param, mode):
         """EffectType name of the generators/modifiers that fit this Param in its current mode."""
@@ -1423,6 +1544,8 @@ class Backend(QObject):
         """The state of a row of any kind. None means the row's object is gone and the rows must
         be rebuilt."""
         if row.kind == "value":
+            if row.static.get("parentCtl"):
+                return self._parent_state(row)
             if row.static.get("editor") == "channels":
                 return self._channels_state(row)
             return self._value_state(row)
@@ -2003,6 +2126,9 @@ class Backend(QObject):
         One undo step when there are several targets."""
         row = self._rows_by_id.get(rid)
         if row is None or row.kind != "value":
+            return
+        if row.static.get("parentCtl") == "reset":
+            self._set_reset_parent(bool(value))
             return
 
         def run():
@@ -2844,13 +2970,25 @@ class Backend(QObject):
         dim = self._dim(row, dim)
 
         def as_parent(p):
-            """On a transform: make the dropped layer the parent, with the parent modifier that
-            fits the two transforms (2D or 3D on either side). An existing parent link is
-            replaced."""
+            """On a transform: make the dropped layer the parent (in the tree as well), keeping
+            the layer where it is on screen (ap_parent)."""
             owner = p.getParentEffect()
+            if not isinstance(owner, Autograph.LayerBase) or owner.getUniqueName() == layer.getUniqueName():
+                return False
+            comp = self._layers_comp()
+            if p.getUniqueName() == "transform":
+                # With Reset Parent ticked, the dropped layer becomes the New Parent (the tick
+                # and the tree place stay); otherwise it is the parent, in the tree as well (the
+                # user's rule, 2026-12-04).
+                if not ap_parent.set_parent(owner, layer):
+                    return False
+                if comp is not None and not ap_parent.is_reset(comp, owner):
+                    ap_parent.places(comp).pop(owner.getUniqueName(), None)
+                return True
+            # the 3D transform of a 2D layer switched to 3D: a plain link, as before
             ptr = layer.param("transform")
-            cid = PARENT_MODS.get((_cls(p), _cls(ptr))) if ptr is not None else None
-            if cid is None or (owner is not None and owner.getUniqueName() == layer.getUniqueName()):
+            cid = ap_parent.PARENT_MODS.get((_cls(p), _cls(ptr))) if ptr is not None else None
+            if cid is None:
                 return False
             ml = p.getModifiersList(0)
             for mod in list(ml.getModifiers()):

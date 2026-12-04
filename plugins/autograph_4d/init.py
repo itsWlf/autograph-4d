@@ -36,11 +36,12 @@ if PLUGIN_DIR not in sys.path:
 # sys.path is shared by every start-up script, so module names carry the "ap_" prefix.
 from ap_log import log  # noqa: E402
 
-ap_backend = ap_native = ap_store = ap_live = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
+ap_backend = ap_native = ap_parent = ap_store = ap_live = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
 if SUPPORTED:
     import ap_backend  # noqa: E402
     import ap_live  # noqa: E402
     import ap_native  # noqa: E402
+    import ap_parent  # noqa: E402
     import ap_store  # noqa: E402
 
     try:    # a fault in the second panel must not take the first one down
@@ -201,7 +202,8 @@ class _Panel(Autograph.CustomPanel):
 
 class _ProjectPanel(_Panel):
     """A panel that also keeps data in the project file (saveInProject / loadFromProject):
-    the Render Queue's folders, the Outliner's layer order, the Sources panel's item order."""
+    the Render Queue's folders, the Outliner's and Attributes' layer tree places, the Sources panel's item
+    order."""
 
     def saveInProject(self):
         """The panel's data to keep in the project file, packed like the workspace state."""
@@ -224,8 +226,9 @@ class _ProjectPanel(_Panel):
             log("%s: loadFromProject failed:%s%s" % (self.NAME, chr(10), traceback.format_exc()))
 
 
-class AttributesPanel(_Panel):
-    """The Attributes panel (ap_backend.py, qml/Main.qml)."""
+class AttributesPanel(_ProjectPanel):
+    """The Attributes panel (ap_backend.py, qml/Main.qml). Its project data: the layers' tree
+    places set by Reset Parent / New Parent (ap_parent.py; the Outliner keeps the same)."""
     NAME, QML = "attributes", MAIN_QML
 
     def new_backend(self):
@@ -452,7 +455,9 @@ def _start_menu_timer():
 
 def _on_project_about_to_close(project):
     """Autograph is about to close the project: every backend drops its layers, Params and other
-    Autograph objects now. Using one of them after the project is gone crashes."""
+    Autograph objects now. Using one of them after the project is gone crashes. The layers'
+    tree places (ap_parent) belong to that project too."""
+    ap_parent.clear()
     for panel in _live_panels:
         try:
             panel._backend.release_handles()

@@ -8,12 +8,15 @@ Everything goes through the Python API:
 - the strip is the layer's ``animatedVisibility`` Param (keyframes on / off) shifted by
   ``time_offset``; ``TimelinePanel.mapParamToTimelineTime`` converts layer time to comp time;
 - a parent is a "Parent Transform" modifier on the layer's ``transform`` whose ``parent`` Param
-  is linked (setDriverParam) to the other layer's ``transform``;
+  is linked (setDriverParam) to the other layer's ``transform`` (``ap_parent.py``). A layer's
+  place in the tree is its real parent, unless ``ap_parent.PLACES`` gives it another one (a
+  material; a layer with Reset Parent or a New Parent set in Attributes);
 - current time, selection and the active composition are the native Timeline panel's
   (``project.getLastFocusedTimelinePanel()``); that panel only has to exist in the workspace.
 
-The order of the rows is the Outliner's own (kept per composition in the project); the number
-on a row is the layer's place in the render order.
+The order of the rows is the render order: brothers are listed top of the stack first, and a
+reorder in the Outliner rewrites the composition's stack so that it reads like the tree, top
+row first (``_apply_order``). The number on a row is the layer's place in the render order.
 """
 import json
 import math
@@ -35,16 +38,11 @@ import ap_backend
 from ap_backend import Row, RowModel, _children
 from ap_log import log
 import ap_hints as hints
+import ap_parent
 
 POLL_MS = 150
 INV = Autograph.KeyFrame.InvalidTime
 ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/"
-PARENT_MODS = {      # (child transform class, parent transform class) -> modifier class
-    ("Transform2DParam", "Transform2DParam"): "Autograph.ParentTransform2DModifier",
-    ("Transform2DParam", "Transform3DParam"): "Autograph.ParentTransform3DTo2DModifier",
-    ("Transform3DParam", "Transform2DParam"): "Autograph.ParentTransform2DTo3DModifier",
-    ("Transform3DParam", "Transform3DParam"): "Autograph.ParentTransform3DModifier",
-}
 FLAGS = {"visible": "visible", "solo": "solo", "locked": "locked", "threeD": "enable3D"}
 
 # The layer menu (right click on a layer): which entries go into which of its lists. The
@@ -72,38 +70,6 @@ def _cls(o):
     return type(o).__name__
 
 
-# 2D affine matrices as [a, b, c, d, tx, ty]: x' = a x + c y + tx, y' = b x + d y + ty.
-# A layer's transform is  pos + R(rotation) * S(scale) * (x - anchor), rotation in degrees,
-# counter-clockwise; a parented layer is  parent * own  (checked against the layers' bounding
-# boxes in a test script). Autograph gives scripts no matrix: getMatrix needs numpy.
-IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-
-
-def _mat(v):
-    """The 2D matrix [a, b, c, d, tx, ty] of a layer's transform values (position, rotation in
-    degrees, scale, anchor point): a point x goes to pos + R * S * (x - anchor)."""
-    th = math.radians(v["rot"])
-    cs, sn = math.cos(th), math.sin(th)
-    sx, sy = v["scale"]
-    a, b, c, d = cs * sx, sn * sx, -sn * sy, cs * sy
-    ax, ay = v["anchor"]
-    return [a, b, c, d, v["pos"][0] - (a * ax + c * ay), v["pos"][1] - (b * ax + d * ay)]
-
-
-def _mul(m, n):
-    return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
-            m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]
-
-
-def _inv(m):
-    """The inverse of such a matrix, or None when it cannot be inverted (a scale of zero)."""
-    det = m[0] * m[3] - m[2] * m[1]
-    if abs(det) < 1e-12:
-        return None
-    a, b, c, d = m[3] / det, -m[1] / det, -m[2] / det, m[0] / det
-    return [a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])]
-
-
 def _val(p, default=None):
     try:
         return p.getValues(INV)[0]
@@ -112,14 +78,16 @@ def _val(p, default=None):
 
 
 class _Layer:
-    __slots__ = ("uid", "layer", "name", "parent", "kids", "depth", "index", "keyed", "keyed_params",
+    __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "kids", "depth", "index", "keyed", "keyed_params",
                  "a", "scale", "segs", "local_keys", "last")
 
     def __init__(self, uid, layer):
         self.uid = uid
         self.layer = layer
         self.name = ""
-        self.parent = None          # _Layer
+        self.parent = None          # _Layer: the parent in the tree
+        self.real = None            # _Layer: the layer it is really parented to
+        self.differs = False        # follows another layer than its tree parent (or none)
         self.kids = []
         self.depth = 0
         self.index = 0              # place in the composition's stack, 0 = bottom
@@ -159,7 +127,6 @@ class Backend(QObject):
         self._row_sig = None
         self._collapsed = set()     # layer names
         self._keys_open = set()     # layer names
-        self._order = {}            # comp id -> [layer names] in the Outliner's order
         self._sel = []
         self._anchor = -1
         self._time = 0.0
@@ -185,8 +152,6 @@ class Backend(QObject):
         self._viewer_want = None    # (composition, poll tick) the linked viewer should reach
         self._viewer_forced = 0
         self._add_button = None     # the Timeline's "new layer" button (its menu is reused)
-        self._org = {}              # comp id -> {layer name: parent name}: tree places that are
-        #                             only the Outliner's (layers that cannot be parented)
         self._engine = None         # an Attributes backend, used for its generator popup slots
         self._keep = []             # layers made from layer presets (kept referenced, see building-panels.md)
         self._timeline_item = None  # the Timeline's QML item (drops from the Project panel)
@@ -310,15 +275,18 @@ class Backend(QObject):
         self.changed.emit()
 
     def save_project(self):
-        """What the project file keeps: the Outliner's own layer order and tree places per
-        composition, the folded layers, and the composition shown."""
-        state = {"order": self._order, "collapsed": sorted(self._collapsed), "organised": self._org}
+        """What the project file keeps: the tree places that are not the real parents (shared
+        with the Attributes panel, ap_parent.PLACES), the folded layers, and the composition
+        shown. (The layer order is the render order, which the project holds itself.)"""
+        state = {"collapsed": sorted(self._collapsed)}
+        state.update(ap_parent.save())      # "organised", "resetParent"
         if self._comp_id:
             state["composition"] = self._comp_id
         return state
 
     def load_project(self, data):
         self._pending_project = data if isinstance(data, dict) else None
+        ap_parent.load(self._pending_project)
 
     # ------------------------------------------------------------------ helpers
 
@@ -393,10 +361,7 @@ class Backend(QObject):
             self._refresh_lists()
         if self._pending_project is not None and self._comp_objs:
             data, self._pending_project = self._pending_project, None
-            self._order = {str(k): [str(x) for x in v] for k, v in (data.get("order") or {}).items() if isinstance(v, list)}
             self._collapsed = set(str(x) for x in data.get("collapsed") or [])
-            self._org = {str(k): {str(a): str(b) for a, b in v.items()} for k, v in (data.get("organised") or {}).items()
-                         if isinstance(v, dict)}
             want = self._comp_objs.get(str(data.get("composition") or ""))
             if want is not None and not self._link:
                 self._use_composition(want)
@@ -548,27 +513,15 @@ class Backend(QObject):
     # ------------------------------------------------------------------ layers
 
     def _parent_layer(self, layer):
-        """The layer this one is parented to: the driver of a Parent Transform's 'parent'."""
-        for name in ("transform", "transform3D"):
-            tr = layer.param(name)
-            if tr is None:
-                continue
-            for mod in tr.getModifiersList(0).getModifiers():
-                p = mod.param("parent")
-                if p is None:
-                    continue
-                link = p.getDriverParam(0)
-                driver = link[0] if link else None
-                if driver is not None:
-                    return driver.getParentEffect()
-        return None
+        """The layer this one is really parented to."""
+        return ap_parent.parent_layer(layer)
 
     def _drop_ghost_parents(self, items):
         """Autograph remembers every layer that was ever parented to a layer. When that layer
         is switched between 2D and 3D it rebuilds the parent modifier of all of them a moment
         later, also of layers that were un-parented since (seen in a test script). So after
         a switch, a layer that had no parent before it and now hangs below the switched layer
-        is un-parented again."""
+        is un-parented again. Works on the real parents (L.real), before the tree is made."""
         names = {id(L): L.layer.getUniqueName() for L in items}
         now3d = {names[id(L)]: bool(_val(L.layer.param("enable3D"), False)) for L in items}
         switched = {n for n, v in now3d.items() if n in self._3d_prev and self._3d_prev[n] != v}
@@ -585,11 +538,11 @@ class Backend(QObject):
             else:
                 for L in items:
                     n = names[id(L)]
-                    if L.parent is not None and names[id(L.parent)] in who and n in base and base[n] is None:
+                    if L.real is not None and names[id(L.real)] in who and n in base and base[n] is None:
                         # keep=False: the layer jumped when the ghost link came; it jumps back
-                        if self._guard("ghost parent", self._set_parent, L.layer, None, False):
-                            L.parent = None
-        self._parents_prev = {names[id(L)]: (names[id(L.parent)] if L.parent is not None else None) for L in items}
+                        if self._guard("ghost parent", ap_parent.relink, L.layer, None):
+                            L.real = None
+        self._parents_prev = {names[id(L)]: (names[id(L.real)] if L.real is not None else None) for L in items}
 
     def _locked(self, L):
         return bool(_val(L.layer.param("locked"), False))
@@ -602,10 +555,10 @@ class Backend(QObject):
         return free
 
     def _refresh_layers(self):
-        """Read the composition's layers and build the tree. A layer's parent is read from the
-        parent modifier on its transform; layers without a transform (a material, for example)
-        keep the place the Outliner gave them. Brothers are ordered by the Outliner's own saved
-        order, then by their place in the composition's stack."""
+        """Read the composition's layers and build the tree. A layer's place in the tree is its
+        real parent (the parent modifier on its transform), unless ap_parent.PLACES gives it
+        another (a material; a layer with Reset Parent or a New Parent). Brothers are ordered
+        by their place in the composition's stack, top first."""
         comp = self._comp
         if comp is None:
             if self._layers:
@@ -627,6 +580,8 @@ class Backend(QObject):
             L.name = layer.getDisplayName()
             L.kids = []
             L.parent = None
+            L.real = None
+            L.differs = False
             items.append(L)
         # Matched by unique name: the wrapper a link hands back is not always the one the
         # composition lists (switching a layer between 2D and 3D broke the tree).
@@ -635,13 +590,14 @@ class Backend(QObject):
             p = self._guard("parent", self._parent_layer, L.layer)
             P = by_name.get(self._guard("parent name", p.getUniqueName)) if p is not None else None
             if P is not None and P is not L:
-                L.parent = P
-        org = self._org.get(self._comp_id) or {}
-        for L in items:     # a place in the tree that is only the Outliner's (materials...)
-            if L.parent is None:
-                P = by_name.get(org.get(L.layer.getUniqueName(), ""))
-                if P is not None and P is not L:
-                    L.parent = P
+                L.real = P
+        self._drop_ghost_parents(items)
+        for L in items:
+            # the real parent, or a place of its own (materials, Reset Parent)
+            real = L.real.layer if L.real is not None else None
+            P = by_name.get(ap_parent.tree_parent_name(self._comp, L.layer, real) or "")
+            L.parent = P if P is not L else None
+            L.differs = ap_parent.differs(self._comp, L.layer, real)
         for L in items:         # a loop of parents shows flat instead of vanishing
             seen, p = set(), L.parent
             while p is not None:
@@ -650,12 +606,8 @@ class Backend(QObject):
                     break
                 seen.add(id(p))
                 p = p.parent
-        self._drop_ghost_parents(items)
-        # the Outliner's own order, new layers by render order (top of the stack first)
-        order = self._order.get(self._comp_id) or []
-        pos = {n: k for k, n in enumerate(order)}
-        top = len(items)
-        items.sort(key=lambda L: (pos.get(L.layer.getUniqueName(), len(order)), top - L.index))
+        # brothers in render order, top of the stack first
+        items.sort(key=lambda L: -L.index)
         for L in items:
             if L.parent is not None:
                 L.parent.kids.append(L)
@@ -924,6 +876,8 @@ class Backend(QObject):
               "icon": self._icon(layer), "hasSource": layer.param("source") is not None,
               "compId": self._source_comp(layer),
               "blend": self._blend_label(layer),
+              # parented to another layer than the one it hangs below (Reset / New Parent)
+              "differs": L.differs, "follows": L.real.name if L.real is not None else "",
               "isAdjustment": bool(_val(layer.param("isAdjustmentLayer"), False))}
         op = layer.param("opacity")
         st["opacity"] = float(self._value_now(op, 1.0)) if op is not None else -1.0
@@ -1424,7 +1378,7 @@ class Backend(QObject):
     @Slot(int)
     def moveInRender(self, step):
         """The two arrows of the toolbar: selected layers one place up (+1) or down (-1) in
-        the render order. The Outliner's own order does not change."""
+        the render order. The rows follow: brothers are listed in render order."""
         comp = self._comp
         chosen = [self._by_uid[u] for u in self._sel if u in self._by_uid]
         if comp is None or not chosen:
@@ -1444,118 +1398,34 @@ class Backend(QObject):
         self._macro("Outliner: render order", run)
         self._poll()
 
-    def _xf(self, layer):
-        """Position, rotation, scale and anchor of a 2D layer, or None when they cannot simply
-        be rewritten (3D, a skew, keyframes or a generator on one of them)."""
-        tr = layer.param("transform")
-        if tr is None or _cls(tr) != "Transform2DParam":
-            return None
-        try:
-            out = {}
-            for key, p in (("pos", tr.position), ("rot", tr.rotation), ("scale", tr.scale), ("anchor", tr.anchorPoint), ("skew", tr.skew)):
-                if p.hasKeyFrames():
-                    return None
-                gen = p.getGeneratorEffect(0)
-                if gen is not None and (gen.getDisplayName() or gen.getUniqueName()):
-                    return None
-                out[key] = [float(x) for x in p.getValues(INV)]
-            if any(abs(x) > 1e-9 for x in out["skew"]):
-                return None
-            out["rot"] = out["rot"][0]
-            if len(out["scale"]) == 1:
-                out["scale"] = out["scale"] * 2
-            return out
-        except Exception:
-            return None
-
-    def _world(self, layer, depth=0):
-        """The layer's matrix in the composition: its own, times its parents'. None when a
-        layer on the way cannot be read by _xf."""
-        v = self._xf(layer)
-        if v is None or depth > 40:
-            return None
-        m = _mat(v)
-        parent = self._guard("parent", self._parent_layer, layer)
-        if parent is None:
-            return m
-        pm = self._world(parent, depth + 1)
-        return _mul(pm, m) if pm is not None else None
-
-    def _keep_place(self, layer, world, parent):
-        """Rewrite the layer's own position, rotation and scale so that, below parent (None =
-        no parent), it is on screen where the matrix world says."""
-        v = self._xf(layer)
-        pm = IDENTITY if parent is None else self._world(parent)
-        inv = _inv(pm) if pm is not None else None
-        if v is None or world is None or inv is None:
-            return False
-        m = _mul(inv, world)
-        sx = math.hypot(m[0], m[1])
-        if sx < 1e-12:
-            return False
-        sy = (m[0] * m[3] - m[2] * m[1]) / sx
-        ax, ay = v["anchor"]
-        tr = layer.param("transform")
-        tr.position.setValues([m[4] + m[0] * ax + m[2] * ay, m[5] + m[1] * ax + m[3] * ay], INV, True)
-        tr.rotation.setValue(math.degrees(math.atan2(m[1], m[0])), INV, 0, True)
-        n = len(tr.scale.getValues(INV))
-        tr.scale.setValues([sx, sy][:n] if n > 1 else [sx], INV, True)
-        return True
-
     def _set_parent(self, layer, parent, keep=True):
-        """Parent the layer (None: un-parent). With keep, the layer stays where it is on
-        screen, as with Autograph's parenting dock: its own transform takes up the difference.
-        That works for 2D layers without keyframes on position, rotation or scale."""
-        tr = layer.param("transform")
-        if tr is None:
-            return False
-        world = self._world(layer) if keep else None
-        done = self._relink_parent(layer, parent)
-        if done and world is not None:
-            self._guard("keep place", self._keep_place, layer, world, parent)
-        return done
+        """Parent the layer for real (None: un-parent), keeping it in place on screen."""
+        return ap_parent.set_parent(layer, parent, keep)
 
-    def _relink_parent(self, layer, parent):
-        """Make `parent` the parent of `layer` (None: no parent). Parenting is a modifier on the
-        child's transform whose "parent" Param is linked to the parent's transform; which
-        modifier class depends on whether child and parent are 2D or 3D."""
-        tr = layer.param("transform")
-        # Old parent links go first, from both transforms. The link is cut before the modifier
-        # is removed: a removed modifier that still pointed at its parent came back as a new
-        # parent link when that parent was later switched between 2D and 3D.
-        for name in ("transform", "transform3D"):
-            old = layer.param(name)
-            if old is None:
-                continue
-            oml = old.getModifiersList(0)
-            for mod in list(oml.getModifiers()):
-                pp = mod.param("parent")
-                if pp is not None:
-                    try:
-                        pp.setDriverParam(None, -1, -1, True)
-                    except Exception:
-                        pass
-                    oml.removeModifier(mod, True)
-        ml = tr.getModifiersList(0)
-        if parent is None:
-            return True
-        ptr = parent.param("transform")
-        cid = PARENT_MODS.get((_cls(tr), _cls(ptr)))
-        if ptr is None or cid is None:
-            return False
-        n = ml.getNumModifiers()
-        ml.addModifier(Autograph.Effect(cid), True)
-        if ml.getNumModifiers() != n + 1:
-            return False
-        mod = ml.getModifierAtIndex(n)
-        mod.param("parent").setDriverParam(ptr, -1, -1, True)
-        return True
+    def _apply_order(self, names):
+        """Make the composition's render order the given order of unique names, top of the stack
+        first (the Outliner's rows, depth first). Layers not named keep their place below."""
+        comp = self._comp
+        if comp is None:
+            return
+        layers = list(comp.getLayers())                 # bottom to top
+        by_name = {x.getUniqueName(): x for x in layers}
+        want = [by_name[n] for n in names if n in by_name]
+        named = {x.getUniqueName() for x in want}
+        rest = [x for x in layers if x.getUniqueName() not in named]
+        target = rest + list(reversed(want))            # bottom to top
+        for i, layer in enumerate(target):
+            cur = comp.getLayerIndex(layer)
+            if cur != i and cur >= 0:
+                comp.moveLayer(cur, i, True)
 
     @Slot(int, int, str)
     def dropLayer(self, drag_uid, target_uid, where):
         """A drag in the tree. 'into': the dragged layers (the selection when the dragged row
-        is part of it) become children of the target. 'before' / 'after': they get the
-        target's parent and that place in the Outliner's order. 'end': top level, last."""
+        is part of it) become children of the target, after its other children. 'before' /
+        'after': they get the target's parent and that place. 'end': top level, last. The
+        render order then follows the tree: the composition's stack is rewritten so that it
+        reads like the rows, top row first."""
         dragged = self._by_uid.get(drag_uid)
         target = self._by_uid.get(target_uid) if where != "end" else None
         if dragged is None or (target is None and where != "end"):
@@ -1581,31 +1451,8 @@ class Backend(QObject):
         new_parent = target if where == "into" else (target.parent if target is not None else None)
         refused = []
         self._ghost_watch = None
-
-        org = self._org.setdefault(self._comp_id, {})
-
-        def run():
-            """Give every moved layer its new parent; layers Autograph refuses are collected for
-            the message."""
-            for m in moving:
-                if m.parent is new_parent:
-                    continue
-                name = m.layer.getUniqueName()
-                has_xf = m.layer.param("transform") is not None
-                real = has_xf and (new_parent is None or new_parent.layer.param("transform") is not None)
-                if has_xf and not self._set_parent(m.layer, new_parent.layer if (real and new_parent is not None) else None):
-                    refused.append(m.name)
-                    continue
-                if real or new_parent is None:
-                    org.pop(name, None)
-                else:
-                    # A layer without a transform (a material) cannot be parented, nor can
-                    # anything be parented to it: the place in the tree is kept by the Outliner.
-                    org[name] = new_parent.layer.getUniqueName()
-        self._macro("Outliner: parent", run)
-        if refused:
-            self.message.emit("Could not parent: " + ", ".join(refused))
-        # the Outliner's own order
+        # the new order of the rows, top first: the moved blocks taken out and put back where
+        # the drop was made
         names = [L.layer.getUniqueName() for L in self._layers]
         block = []
         for m in moving:
@@ -1614,13 +1461,26 @@ class Backend(QObject):
         if where == "end" or target is None:
             at = len(rest)
         else:
-            tname = target.layer.getUniqueName()
-            at = rest.index(tname)
+            at = rest.index(target.layer.getUniqueName())
             if where != "before":
                 # after the target and everything below it
                 sub = [L.layer.getUniqueName() for L in self._layers if below(L, target)]
                 at = max(rest.index(n) for n in sub if n in rest) + 1
-        self._order[self._comp_id] = rest[:at] + block + rest[at:]
+        order = rest[:at] + block + rest[at:]
+
+        def run():
+            """Give every moved layer its new place in the tree (and its new parent when it
+            follows the tree; layers Autograph refuses are collected for the message), then
+            put the render order in step with the rows."""
+            for m in moving:
+                if m.parent is new_parent:
+                    continue
+                if not ap_parent.place_in_tree(self._comp, m.layer, new_parent.layer if new_parent is not None else None):
+                    refused.append(m.name)
+            self._apply_order(order)
+        self._macro("Outliner: move layers", run)
+        if refused:
+            self.message.emit("Could not parent: " + ", ".join(refused))
         if where == "into" and target is not None:
             self._collapsed.discard(target.layer.getUniqueName())
         if drag_uid not in self._sel:
@@ -1644,7 +1504,6 @@ class Backend(QObject):
         tops = [m for m in moving if not any(self._below(m.parent, o) for o in moving if o is not m)]
         group = [L for L in self._layers if any(self._below(L, t) for t in tops)]     # tops and everything below them
         before = {L.layer.getUniqueName() for L in self._layers}
-        org = self._org.setdefault(self._comp_id, {})
 
         def run():
             tl.setSelectedRows([tl.getRow(L.layer) for L in group])
@@ -1655,10 +1514,25 @@ class Backend(QObject):
         if not new:
             self.message.emit("The layers could not be duplicated.")
             return
-        # which copy belongs to which original: the paste keeps the stack order
+        # Which copy belongs to which original: Autograph names a copy "<name> <n>". Where the
+        # stack does not say it (the paste does not always keep the originals' stack order:
+        # seen with a parent rendered above its children), the names do; the stack order is
+        # only the fallback.
         originals = sorted(group, key=lambda L: L.index)
         copies = sorted(new, key=lambda L: L.index)
-        pairs = list(zip(originals, copies)) if len(originals) == len(copies) else []
+        pairs = []
+        if len(originals) == len(copies):
+            free = list(originals)
+            rest = []
+            for c in copies:
+                base = c.name.rsplit(" ", 1)[0] if c.name.rsplit(" ", 1)[-1].isdigit() else c.name
+                o = next((x for x in free if x.name == base), None)
+                if o is None:
+                    rest.append(c)
+                    continue
+                free.remove(o)
+                pairs.append((o, c))
+            pairs.extend(zip(free, rest))
         copy_of = {id(o): c for o, c in pairs}
 
         def fix():
@@ -1676,22 +1550,25 @@ class Backend(QObject):
                             c.layer.param("source").setGeneratorEffect(item, 0, True)
                 except Exception:
                     log("outliner: copying a source failed: " + traceback.format_exc())
+                places, resets = ap_parent.places(self._comp_id), ap_parent.resets(self._comp_id)
+                oname, cname = o.layer.getUniqueName(), c.layer.getUniqueName()
+                if oname in resets:
+                    resets.add(cname)       # a copy has Reset Parent when its original has
                 if o in tops:
-                    parent_name = org.get(o.layer.getUniqueName())
-                    if parent_name:
-                        org[c.layer.getUniqueName()] = parent_name
+                    # a copy follows what its original follows and takes its place in the tree
+                    if oname in places:
+                        places[cname] = places[oname]
                     continue
                 # a child of a copied layer hangs below the copy, not below the original
                 want = copy_of.get(id(o.parent))
                 if want is None:
                     continue
-                real = c.layer.param("transform") is not None and want.layer.param("transform") is not None
-                if c.layer.param("transform") is not None:
-                    self._set_parent(c.layer, want.layer if real else None)
-                if real:
-                    org.pop(c.layer.getUniqueName(), None)
+                if oname in resets:
+                    # it follows another layer than its tree parent: only its tree place changes
+                    places[cname] = want.layer.getUniqueName()
                 else:
-                    org[c.layer.getUniqueName()] = want.layer.getUniqueName()
+                    places.pop(cname, None)
+                    ap_parent.place_in_tree(self._comp, c.layer, want.layer)
         self._macro("Outliner: duplicate layers", fix)
         self._ghost_watch = None
         top_copies = [copy_of[id(t)] for t in tops if id(t) in copy_of] or new
@@ -2116,13 +1993,12 @@ class Backend(QObject):
             self.removeSelected()
         elif arg == "unparent":
             scope = self._unlocked(self._scope(uid), "moved in the tree")
-            org = self._org.setdefault(self._comp_id, {})
 
             def run():
+                """No parent at all: top level in the tree, and following no layer (Reset Parent
+                stays as it is)."""
                 for x in scope:
-                    if x.layer.param("transform") is not None:
-                        self._set_parent(x.layer, None)
-                    org.pop(x.layer.getUniqueName(), None)
+                    ap_parent.unparent(self._comp, x.layer)
             self._macro("Outliner: unparent", run)
             self._ghost_watch = None
         elif arg == "children":

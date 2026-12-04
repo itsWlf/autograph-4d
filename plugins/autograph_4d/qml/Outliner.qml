@@ -1305,8 +1305,17 @@ Rectangle {
                     x: parent.width - root.switchesWidth - width - 6 * root.u
                     anchors.verticalCenter: parent.verticalCenter
                     text: r.st.number ? r.st.number : ""
-                    color: UICore.Theme.disabledTextColor
-                    UICore.ToolTip { visible: numHover.hovered; delay: 800; text: "Place in the render order (001 renders on top)" }
+                    // yellow: the layer follows another parent than the one it hangs below
+                    // (Reset Parent / New Parent in the Attributes panel)
+                    color: r.st.differs ? UICore.Theme.mainYellowColor : UICore.Theme.disabledTextColor
+                    UICore.ToolTip {
+                        visible: numHover.hovered
+                        delay: 800
+                        text: "Place in the render order (001 renders on top)"
+                              + (r.st.differs ? (r.st.follows ? "\nParented to " + r.st.follows + ", not to the layer it is listed under"
+                                                              : "\nReset Parent: follows no layer, it is only listed here")
+                                              : "")
+                    }
                     HoverHandler { id: numHover }
                 }
                 Row {

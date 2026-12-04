@@ -54,12 +54,14 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Keyframe button, unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
 - Presets for layers and effects, a colour picker, and custom tabs and parameters on compositions.
+- Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.
 
 ### Outliner
 
 ![Outliner panel](readme_assets/outliner.png)
 
-- The layers of a composition as a tree by parenting. Drag a layer onto another to parent it, between two to reorder. A 2D layer stays where it is on screen when it is parented or unparented.
+- The layers of a composition as a tree by parenting, in render order. Drag a layer onto another to parent it, between two to reorder: the render order follows the rows, top row on top. A 2D layer stays where it is on screen when it is parented or unparented.
+- A layer given Reset Parent or a New Parent in Attributes stays where it is in the tree, with its number in yellow.
 - Per layer: source, blend mode and opacity, 2D / 3D, visible, solo, lock.
 - Bars to move and trim layers in time, keyframe rows with keyframes you can drag, rectangle selection, a time ruler and a zoom bar.
 - An add-layer list, and a right-click menu with the Timeline's own layer commands.

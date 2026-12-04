@@ -6,6 +6,8 @@
 //                   of the composition: choosing one makes a Layer Image linked to it.
 //   mode "applied"  middle click: the list of what is applied. Click a name to open it on its
 //                   own in the Properties (breadcrumb), the round button to remove it.
+//   mode "parent"   the New Parent field of the Parenting group: only the layer list, and
+//                   choosing a layer makes it the layer the selection follows.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.impl
@@ -68,6 +70,14 @@ UICore.Popup {
     function reload() {
         if (!backend || rowId < 0)
             return
+        if (mode === "parent") {
+            info = ({})
+            entries = []
+            sources = []
+            layers = backend.parentCandidates ? backend.parentCandidates(rowId) : []
+            showLayers = true
+            return
+        }
         info = backend.slotInfo(rowId)
         if (info.dims && info.dims.length > 0) {
             var ok = false
@@ -104,7 +114,12 @@ UICore.Popup {
     modal: false
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
-    onOpened: if (mode === "add") mainBox.filterInput.forceActiveFocus()
+    onOpened: {
+        if (mode === "add")
+            mainBox.filterInput.forceActiveFocus()
+        else if (mode === "parent")
+            layerBox.filterInput.forceActiveFocus()
+    }
 
     Connections {
         target: pop.backend
@@ -346,19 +361,28 @@ UICore.Popup {
             }
         }
 
+        UICore.Text {
+            visible: pop.mode === "parent"
+            text: "Follow this layer"
+            font: UICore.Theme.panelTitleFont
+        }
+
         RowLayout {
-            visible: pop.mode === "add" && pop.allowed
+            visible: (pop.mode === "add" && pop.allowed) || pop.mode === "parent"
             spacing: 2
 
             ListBox {
                 id: layerBox
                 objectName: "layerBox"
-                visible: pop.isGen && pop.showLayers
+                visible: (pop.isGen && pop.showLayers) || pop.mode === "parent"
                 placeholder: "Type existing layer number"
                 items: pop.matches(pop.layers, pop.layerFilter)
                 onFilterEdited: function(text) { pop.layerFilter = text }
                 onChosen: function(entry) {
-                    pop.backend.setLayerImageFrom(pop.rowId, pop.slotDim, entry.id)
+                    if (pop.mode === "parent")
+                        pop.backend.setNewParent(pop.rowId, entry.id)
+                    else
+                        pop.backend.setLayerImageFrom(pop.rowId, pop.slotDim, entry.id)
                     pop.close()
                 }
                 onVisibleChanged: {
@@ -381,6 +405,7 @@ UICore.Popup {
             }
             ListBox {
                 id: mainBox
+                visible: pop.mode === "add"
                 placeholder: pop.isGen ? "Type generator name" : "Type modifier name"
                 visibleItems: pop.isGen ? 10 : 14
                 items: {

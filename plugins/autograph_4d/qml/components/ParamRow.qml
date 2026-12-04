@@ -406,6 +406,7 @@ Item {
                                : d.row.editor === "seg" ? segEditor
                                : d.row.editor === "channels" ? channelsEditor
                                : d.row.editor === "choice" ? choiceEditor
+                               : d.row.editor === "layerRef" ? layerRefEditor
                                : stringEditor
             }
 
@@ -668,6 +669,75 @@ Item {
                         else
                             d.panel.openChoicePopup(choiceBox, d.row, choiceBox.current)
                     }
+                }
+            }
+        }
+    }
+
+    // New Parent (Parenting group): the layer the selected layers follow instead of the one
+    // they are listed under in the Outliner. Click or the list button: the composition's layers;
+    // a layer dragged from the Timeline or the Outliner onto the field sets it as well.
+    Component {
+        id: layerRefEditor
+        Item {
+            Rectangle {
+                id: refBox
+                objectName: "newParentField"
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: 22 * d.u
+                radius: 3
+                readonly property bool on: !!(d.st && d.st.on)
+                color: refHover.hovered ? Qt.lighter(d.panel ? d.panel.fieldColor : "#1b1b1b", 1.4) : (d.panel ? d.panel.fieldColor : "#1b1b1b")
+                HoverHandler { id: refHover }
+                UICore.Text {
+                    anchors.left: parent.left
+                    anchors.right: pickBtn.left
+                    anchors.leftMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
+                    text: !d.st ? ""
+                          : d.st.mixed ? "(differs between the selected layers)"
+                          : refBox.on ? (d.st.text ? d.st.text : "None")
+                          : (d.st.tree ? "Follows " + d.st.tree : "No parent")
+                    color: d.st && d.st.mixed ? UICore.Theme.mainYellowColor
+                           : (refBox.on && d.st.text ? UICore.Theme.textColor : UICore.Theme.disabledTextColor)
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: d.panel.openParentPopup(refBox, d.row.id)
+                }
+                IconBtn {
+                    id: pickBtn
+                    anchors.right: parent.right
+                    anchors.rightMargin: 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconPath: "Timeline/Parenting"
+                    tip: "Choose the layer to follow (or drag a layer from the Timeline or the Outliner here)"
+                    onClicked: d.panel.openParentPopup(refBox, d.row.id)
+                }
+                DropArea {
+                    id: refDrop
+                    anchors.fill: parent
+                    function isLayers(drag) {
+                        return drag.keys.indexOf("FrontendObjectTreeNodeListMimeTypeKey") >= 0 || drag.keys.indexOf("application/x-ag4d-layers") >= 0
+                    }
+                    onEntered: function(drag) { drag.accepted = isLayers(drag) }
+                    onDropped: function(drop) {
+                        if (!isLayers(drop))
+                            return
+                        drop.accepted = true
+                        d.backend.dropNewParent(d.row.id)
+                    }
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    visible: refDrop.containsDrag
+                    color: "transparent"
+                    radius: 3
+                    border.width: 2
+                    border.color: UICore.Theme.highlightColor
                 }
             }
         }

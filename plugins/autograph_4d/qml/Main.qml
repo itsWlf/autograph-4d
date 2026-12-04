@@ -54,6 +54,8 @@ Rectangle {
 
     // ---------------------------------------------------------------- popups shared by all rows
     function openEffectPopup(item, rowId, kind, mode) { effectPopup.openFor(item, rowId, kind, mode) }
+    // New Parent: the generator popup's layer list on its own
+    function openParentPopup(item, rowId) { effectPopup.openFor(item, rowId, "gen", "parent") }
 
     // Colour picker of a colour row: every change goes to the row's dimensions, and the whole
     // drag is one undo step (beginEdit / endEdit, as for a number field that is dragged).
