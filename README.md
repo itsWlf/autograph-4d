@@ -54,7 +54,8 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click shows several at once). Several selected layers are edited together.
 - Keyframe button, unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
-- Presets for layers and effects, a colour picker, and custom tabs and parameters on compositions.
+- Presets for layers and effects (also from a star on each generator's and modifier's own row), a colour picker, and custom tabs and parameters on compositions.
+- Tabs for every kind of object: a camera has Camera, Transform, Time; a light Light, Transform, Shadow, Environment, Time; a mesh Mesh, Transform, Material, Time; a media file Source, Video, Aspect.
 - Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.
 - Inherit Dimension (off by default): a layer takes the 2D / 3D of the layer it is parented to.
 - 2D and 3D layers can be parented to each other in any mix. The panels use the matching kind of parent link, change it when one of the two layers is switched between 2D and 3D, and keep the layer where it is on screen.

@@ -82,7 +82,14 @@ Rectangle {
 
     // The presets popup, below the star button.
     function openPresetPopup() {
+        presetPopup.rowId = -1
         presetPopup.parent = presetButton
+        presetPopup.open()
+    }
+    // The presets of one generator / modifier shown in place: the star on its row.
+    function openRowPresetPopup(item, rowId) {
+        presetPopup.rowId = rowId
+        presetPopup.parent = item
         presetPopup.open()
     }
 
@@ -117,17 +124,20 @@ Rectangle {
         objectName: "presetPopup"
         property var items: []
         property string filter: ""
+        // -1: the presets of what the Properties show; else the id of an effect row: the
+        // presets of that generator / modifier
+        property int rowId: -1
         readonly property var shown: {
             var f = filter.trim().toLowerCase()
             if (f === "")
                 return items
             return items.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
         }
-        function reload() { items = root.backend.presets() }
-        // Save what the Properties show as a preset. The text in the field is its name (empty: a
-        // name is made up).
+        function reload() { items = rowId >= 0 ? root.backend.presetsFor(rowId) : root.backend.presets() }
+        // Save what the Properties show (or the row's effect) as a preset. The text in the
+        // field is its name (empty: a name is made up).
         function save() {
-            var used = root.backend.savePreset(presetName.text)
+            var used = rowId >= 0 ? root.backend.savePresetFor(rowId, presetName.text) : root.backend.savePreset(presetName.text)
             if (used !== "") {
                 presetName.text = ""
                 filter = ""
@@ -191,8 +201,12 @@ Rectangle {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
+                            var rid = presetPopup.rowId
                             presetPopup.close()
-                            root.backend.applyPreset(presetRow.modelData.id)
+                            if (rid >= 0)
+                                root.backend.applyPresetTo(rid, presetRow.modelData.id)
+                            else
+                                root.backend.applyPreset(presetRow.modelData.id)
                         }
                     }
                     RowLayout {

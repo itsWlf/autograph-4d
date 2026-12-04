@@ -898,13 +898,20 @@ class Backend(QObject):
 
     def _effect_tabs(self, eff):
         """Tabs of an Effect that is not a 2D layer: [(tab id, label, [Params], whole form)].
-        One per form, except that ap_hints may split a generator's / modifier's main form."""
+        One per form, except that ap_hints splits the main form of a generator / modifier /
+        media file (effect_tabs) and of a layer (layer_tabs: base settings, Transform, Time...)."""
         out = []
+        is_layer = isinstance(eff, Autograph.LayerBase)
         splittable = not isinstance(eff, (Autograph.LayerBase, Autograph.Composition))
         for i, form in enumerate(self._guard("getForms", eff.getForms) or []):
             fname = form.getUniqueName()
             kids = _children(form)
-            spec = hints.effect_tabs([k.getUniqueName() for k in kids]) if (splittable and i == 0) else None
+            spec = None
+            if i == 0 and splittable:
+                spec = hints.effect_tabs([k.getUniqueName() for k in kids])
+            elif i == 0 and is_layer:
+                spec = hints.layer_tabs([k.getUniqueName() for k in kids],
+                                        [k.getUniqueName() for k in kids if _cls(k) in TRANSFORM_CLASSES])
             if spec:
                 for tid, tlabel, names in spec:
                     out.append(("form:%s/%s" % (fname, tid), tlabel,
@@ -3413,6 +3420,73 @@ class Backend(QObject):
         """The presets that fit what the Properties show: [{id, name, icon}]."""
         key = self._preset_key()
         return [{"id": p["id"], "name": p["name"], "icon": p.get("icon", "")} for p in self._presets.for_key(key)] if key else []
+
+    # ---- presets of a generator / modifier shown in place (the star on its row)
+
+    def _row_effects(self, rid):
+        """The generator or modifier of an effect row, in every target; [] for another row."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "effect":
+            return None, []
+        return row, [e for e in row.effects if _alive(e)]
+
+    @Slot(int, result="QVariantList")
+    def presetsFor(self, rid):
+        """The presets that fit the generator / modifier of this row: [{id, name, icon}]."""
+        row, effs = self._row_effects(rid)
+        key = self._preset_key(effs[0]) if effs else ""
+        return [{"id": p["id"], "name": p["name"], "icon": p.get("icon", "")} for p in self._presets.for_key(key)] if key else []
+
+    @Slot(int, str, result=str)
+    def savePresetFor(self, rid, name):
+        """Save the generator / modifier of this row as a preset (as savePreset does for what
+        the Properties show). Returns the name used."""
+        row, effs = self._row_effects(rid)
+        key = self._preset_key(effs[0]) if effs else ""
+        if not key:
+            return ""
+        eff = effs[0]
+        name = str(name or "").strip() or self._presets.free_name(key, eff.getDisplayName() or "Preset")
+        snap = self._guard("savePresetFor", self._snap_effect, eff)
+        if not snap:
+            self.message.emit("The preset could not be read.")
+            return ""
+        kind = "gen" if row.static.get("effKind") == "gen" else "mod"
+        if not self._presets.add(key, name, row.static.get("icon") or "", snap, kind):
+            self.message.emit("The preset could not be saved.")
+            return ""
+        return name
+
+    @Slot(int, int)
+    def applyPresetTo(self, rid, pid):
+        """Apply a preset to the generator / modifier of this row, in every target. One undo
+        step; what could not be re-created is reported."""
+        preset = self._presets.get(pid)
+        row, effs = self._row_effects(rid)
+        if preset is None or not effs:
+            return
+        targets = [e for e in effs if self._preset_key(e) == preset["key"]]
+        miss = []
+
+        def run():
+            own = self._begin_macro("Apply preset %s" % preset["name"])
+            try:
+                for t in targets:
+                    self._apply_snap(t, preset["data"], 0, miss)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("applyPresetTo", run)
+        if not targets:
+            self.message.emit("This preset is for another kind of effect.")
+        elif miss:
+            seen = []
+            for m in miss:
+                if m not in seen:
+                    seen.append(m)
+            self.message.emit("Preset applied, except: %s." % ", ".join(seen[:6]))
+        self._structural_edit()
+        self._poll()
 
     @Slot(str, result=str)
     def savePreset(self, name):

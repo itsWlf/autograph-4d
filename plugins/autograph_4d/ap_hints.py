@@ -48,6 +48,36 @@ EFFECT_TABS = [
     ]),
 ]
 
+# A media file (footage, an image sequence): its reader has one long tab (two, "Video" and
+# "Audio", when the file has sound). Marker Param -> the label of what is left over, where that
+# rest goes among the tabs, and the tabs split off.
+EFFECT_TABS.append(("inputFile", [
+    ("source", "Source", ["inputFile", "beforeFirst", "afterLast", "missingFrameMode", "proxyFile", "proxyMode",
+                          "enableCaching", "fpsOverride"]),
+    ("aspect", "Aspect", ["autoCropAlpha", "centered", "reformatMode", "outputFormat", "output_width", "output_height",
+                          "pixelAspect", "constraint", "mirror_h", "mirror_v", "turn_90_ccw"]),
+]))
+# What the rest of a split effect is called and where it goes: marker -> (label, position).
+# Without an entry it is "General", first.
+EFFECT_REST = {"inputFile": ("Video", 1)}
+
+# Tabs for layers that are not 2D layers (camera, light, mesh, material, 3D asset, audio):
+# Autograph gives them one "General" tab. Every such layer gets its base settings on a tab
+# named after what it is, then "Transform" (always a tab of its own, the user's rule,
+# 2026-12-04), then the tabs listed here, then "Time".
+# (marker Param of the layer's main tab, label of the base tab, [(tab id, label, names)])
+LAYER_KINDS = [
+    ("camera", "Camera", []),
+    ("meshParam", "Mesh", [("material", "Material", ["material"])]),
+    ("light_type", "Light", [("shadow", "Shadow", ["enable_shadow", "shadowOptions"]),
+                             ("environment", "Environment", ["texture_map"])]),
+    ("materialParam", "Material", []),
+    ("scene", "Scene", []),
+    ("audioSource", "Audio", []),
+]
+LAYER_TIME = ["retiming", "time_offset", "enableTimeRemap", "timeRemap", "outputSpeed", "enableVisibilityRetime",
+              "reverseTime", "motionBlur"]
+
 # COMMON_TABS: applied to every other effect with at least COMMON_TABS_MIN top-level Params.
 # A tab appears only when the effect has some of its Params.
 COMMON_TABS = [
@@ -66,9 +96,11 @@ def effect_tabs(names):
     the effect keeps its single tab."""
     present = set(names)
     spec = None
+    rest_label, rest_at = "General", 0
     for marker, tabs in EFFECT_TABS:
         if marker in present:
             spec = tabs
+            rest_label, rest_at = EFFECT_REST.get(marker, (rest_label, rest_at))
             break
     if spec is None:
         if len(names) < COMMON_TABS_MIN:
@@ -83,7 +115,32 @@ def effect_tabs(names):
     rest = present - claimed
     if not out or not rest - {"enabled"}:
         return None
-    return [("general", "General", rest)] + out
+    out.insert(min(rest_at, len(out)), ("general", rest_label, rest))
+    return out
+
+
+def layer_tabs(names, transforms):
+    """Tab split for a layer that is not a 2D layer, whose main tab holds the Params ``names``;
+    ``transforms`` are the names of its transforms among them. Returns [(tab id, label, set of
+    names)]: the base tab (named after the kind of layer), "Transform", the kind's own tabs,
+    "Time"; or None when nothing would be split off."""
+    present = set(names)
+    label, extra = "General", []
+    for marker, kind_label, tabs in LAYER_KINDS:
+        if marker in present:
+            label, extra = kind_label, tabs
+            break
+    spec = [("transform", "Transform", list(transforms))] + list(extra) + [("time", "Time", LAYER_TIME)]
+    out, claimed = [], set()
+    for tab_id, tab_label, members in spec:
+        mine = set(members) & present - claimed
+        if mine:
+            out.append((tab_id, tab_label, mine))
+            claimed |= mine
+    rest = present - claimed
+    if not out or not rest:
+        return None
+    return [("general", label, rest)] + out
 
 
 # Never shown: internal storage the native Inspector does not show either.

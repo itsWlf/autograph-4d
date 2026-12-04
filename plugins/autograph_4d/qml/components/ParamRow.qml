@@ -307,7 +307,16 @@ Item {
                     Layout.leftMargin: 4
                     Layout.fillWidth: true
                 }
+                // Presets of this generator / modifier, left of its FX button
                 IconBtn {
+                    id: rowPresetBtn
+                    objectName: "rowPreset_" + d.row.id
+                    iconPath: Qt.resolvedUrl("../icons/ap_star.svg")
+                    tip: "Presets of this " + (d.row.effKind === "gen" ? "generator" : "modifier") + ": apply one, or save its settings as one"
+                    onClicked: d.panel.openRowPresetPopup(rowPresetBtn, d.row.id)
+                }
+                IconBtn {
+                    objectName: "rowFx_" + d.row.id
                     tint: false
                     iconPath: d.st && d.st.enabled === false ? "Modifiers/fx_Off" : "Modifiers/fx_On"
                     tip: "Enable or disable this " + (d.row.effKind === "gen" ? "generator" : "modifier")
