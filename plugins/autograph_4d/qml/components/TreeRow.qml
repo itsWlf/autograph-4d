@@ -6,6 +6,9 @@
 //   effect  a modifier applied to the slot above, with its own FX toggle
 //   tparam  another value of the layer that has a generator or modifiers ("Other")
 //   tgroup  the "Other" heading
+//   tshape  an entry of a Shapes generator below Source: a folder, a shape, a path, a fill, a
+//           stroke, a cloner. On / off where a modifier has its FX button, and on a folder a
+//           plus (Autograph's own add menu) where a value has its add-modifier button
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.impl
@@ -120,6 +123,7 @@ Item {
         sourceComponent: t.kind === "tlayer" ? layerComp
                        : t.kind === "effect" ? effectComp
                        : t.kind === "tgroup" ? groupComp
+                       : t.kind === "tshape" ? shapeComp
                        : slotComp
     }
 
@@ -575,6 +579,87 @@ Item {
               iconPath: t.st && t.st.enabled === false ? "Modifiers/fx_Off" : "Modifiers/fx_On"
               tip: "Enable or disable this modifier"
               onClicked: t.backend.setEffectEnabled(t.row.id, t.st.enabled === false)
+          }
+        }
+    }
+
+    // ------------------------------------------------------------------ shape entry
+    Component {
+        id: shapeComp
+        Item {
+          RowLayout {
+            x: 0
+            width: Math.max(0, shapeOn.x - 4 * t.u)
+            height: parent.height
+            clip: true
+            spacing: 3 * t.u
+            Item { Layout.preferredWidth: 4 * t.u + (t.depth - 1) * 16 * t.u }
+            Chevron {
+                opacity: t.row.leaf ? 0 : 1
+                enabled: !t.row.leaf
+                collapsed: !!t.row.collapsed
+                onClicked: t.backend.toggleTreeCollapsed(t.row.id)
+            }
+            IconImage {
+                source: t.row.icon ? t.row.icon : t.appIcons + "Medias_Types/PathGroup"
+                sourceSize: Qt.size(16 * t.u, 16 * t.u)
+                color: UICore.Theme.textColor
+                opacity: t.st && t.st.enabled === false ? 0.4 : 1
+            }
+            UICore.Text {
+                id: shapeName
+                objectName: "shapeName_" + t.row.id
+                text: t.row.label
+                font.bold: t.row.shapeKind === "group"
+                elide: Text.ElideRight
+                opacity: t.st && t.st.enabled === false ? 0.5 : 1
+                Layout.leftMargin: 3 * t.u
+                Layout.fillWidth: true
+                // the name shows the entry in the Properties
+                MouseArea {
+                    width: Math.min(parent.width, parent.implicitWidth) + 6 * t.u
+                    height: parent.height
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton)
+                            t.panel.openShapeRowMenu(shapeName, t.row)
+                        else
+                            t.panel.revealShape(t.row.id)
+                    }
+                }
+                UICore.ToolTip {
+                    visible: shapeNameHover.hovered
+                    delay: 700
+                    text: "Click: show it in the Properties\nRight click: remove"
+                }
+                HoverHandler { id: shapeNameHover }
+            }
+          }
+          // on / off: where a modifier's row has its FX button
+          IconBtn {
+              id: shapeOn
+              objectName: "shapeOn_" + t.row.id
+              anchors.right: parent.right
+              anchors.rightMargin: (24 + 3 + 6) * t.u
+              anchors.verticalCenter: parent.verticalCenter
+              shown: !!t.row.hasSwitch
+              tint: false
+              iconPath: t.st && t.st.enabled === false ? "Layer/Visibility_OFF" : "Layer/Visibility"
+              tip: "Show or hide this " + (t.row.shapeKind === "group" ? "folder of shapes" : t.row.shapeKind)
+              onClicked: t.backend.setShapeEnabled(t.row.id, t.st.enabled === false)
+          }
+          // the plus of a folder: where a value has its add-modifier button
+          IconBtn {
+              id: shapeAdd
+              objectName: "shapeAdd_" + t.row.id
+              anchors.right: parent.right
+              anchors.rightMargin: 6 * t.u
+              anchors.verticalCenter: parent.verticalCenter
+              implicitWidth: 24 * t.u
+              shown: !!t.row.canAddShape
+              iconPath: "Params/Add_Element"
+              tip: "Add a shape, a fill, a stroke, a folder... to this folder"
+              onClicked: t.panel.openShapeMenu(shapeAdd, t.row)
           }
         }
     }

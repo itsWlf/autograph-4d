@@ -50,8 +50,17 @@ MAX_PARAM_DEPTH = 9
 # composition it is in, not to the layer's look.
 # Params shown with Autograph's own editors (qml/components/NativeParam.qml) instead of rows
 # of ours: what they hold is edited by a widget, not by a few values.
-NATIVE_CLASSES = {"GradientParam", "FCurveParam", "Path2DParam", "Geom2DParam", "GeomGroup2DParam", "DashPatternParam",
-                  "TextAnimatorListParam", "TextSelectorListParam", "ShapeGroupParam", "ShapeInstancerParam"}
+NATIVE_CLASSES = {"GradientParam", "FCurveParam", "Path2DParam", "Geom2DParam", "DashPatternParam",
+                  "TextAnimatorListParam", "TextSelectorListParam"}
+# What the list of a Shapes generator holds, by Param class: folders ("group"), shapes with their
+# paths, fill and stroke styles, cloners. Only ShapeGroupParam and ShapeInstancerParam can be
+# made from Python; the rest comes from Autograph's own add menu (qml/components/ShapeMenu.qml).
+SHAPE_KINDS = {"ShapeGroupParam": "group", "GeomGroup2DParam": "shape", "Geom2DParam": "shape", "Path2DParam": "path",
+               "FillStyleParam": "fill", "StrokeStyleParam": "stroke", "ShapeInstancerParam": "cloner"}
+SHAPE_ICONS = {"group": "General/NewFolder", "shape": "Medias_Types/PathGroup", "path": "Generators/Position_to_Path",
+               "fill": "Text/Foreground_Color", "stroke": "Text/Outline_Color", "cloner": "Generators/Instancer",
+               "item": "Params/Modifiers_Button"}
+APP_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/"
 PRESET_SKIP = {"animatedVisibility", "time_offset", "timeRemap"}
 POLL_MS = 120
 NL = chr(10)
@@ -118,6 +127,46 @@ def _children(param):
             names = {k.getUniqueName() for k in kids}
             kids.extend(k for k in param.getParamList() if k.getUniqueName() not in names)
         return kids
+    except Exception:
+        return []
+
+
+def _shape_kind(p):
+    """What a Param is inside a Shapes generator ("group", "shape", "path", "fill", "stroke",
+    "cloner"), or "" for any other Param."""
+    return SHAPE_KINDS.get(_cls(p), "")
+
+
+def _shape_items(p):
+    """The entries of a shape list, in order: a folder's shapes, styles and sub-folders; a
+    shape's paths. [] for anything else."""
+    try:
+        if _cls(p) in ("ShapeGroupParam", "GeomGroup2DParam") and hasattr(p, "getParamList"):
+            return list(p.getParamList())
+    except Exception:
+        pass
+    return []
+
+
+def _shape_switch(p):
+    """The checkbox that turns a shape entry on and off: "enabled" (folders, styles), else
+    "visible" (shapes, paths). None when it has neither."""
+    try:
+        for c in p.getParams():
+            if c.getUniqueName() == "enabled" and _cls(c) == "BoolParamBase":
+                return c
+        for c in p.getParams():
+            if c.getUniqueName() == "visible" and _cls(c) == "BoolParamBase":
+                return c
+    except Exception:
+        pass
+    return None
+
+
+def _shape_sig(p):
+    """The entries of a shape list as names, to notice one being added, removed or moved."""
+    try:
+        return [c.getUniqueName() for c in _shape_items(p)]
     except Exception:
         return []
 
@@ -254,6 +303,8 @@ class Backend(QObject):
         self._tree = RowModel(self)
         self._tree_hidden = set()      # target keys switched off with the chips
         self._tree_scan_ticks = 0
+        self._made = []                 # Params made or removed here: kept referenced
+        self._shape_add = None          # (top list, its entries before, own undo step) while an add menu entry runs
         self._tree_driven_sig = {}
         self._tree_other_sig = {}
         self._can_customize = False
@@ -408,6 +459,34 @@ class Backend(QObject):
             a = parent
             while a is not None:
                 if a.kind == "effect" and a.effects:
+                    owner = self._rows_by_id.get(a.static.get("owner"))
+                    e = a.effects[0]
+                    if owner is None or not owner.params:
+                        return None
+                    steps[0:0] = [owner.params[0].getUniqueName(), "@%s|%s" % (e.getUniqueName(), e.getDisplayName())]
+                a = a.parent
+            prefix = []
+            for f in self._focus:
+                if not f.get("owner"):
+                    return None
+                e = f["effect"]
+                prefix += [f["owner"], "@%s|%s" % (e.getUniqueName(), e.getDisplayName())]
+            return prefix + steps
+        except Exception:
+            return None
+
+    def _shape_steps(self, parent, p):
+        """As _native_steps, for an entry of a Shapes generator: the folders above it are steps
+        too (the Inspector's node of a list entry is only found through its list)."""
+        try:
+            if not self._targets or not isinstance(self._targets[0], Autograph.LayerBase):
+                return None
+            steps = [p.getUniqueName()]
+            a = parent
+            while a is not None:
+                if a.kind == "group" and a.static.get("shapeKind") and a.params:
+                    steps.insert(0, a.params[0].getUniqueName())
+                elif a.kind == "effect" and a.effects:
                     owner = self._rows_by_id.get(a.static.get("owner"))
                     e = a.effects[0]
                     if owner is None or not owner.params:
@@ -837,6 +916,18 @@ class Backend(QObject):
                 if label.endswith(" Form"):
                     label = label[:-5]
             out.append(("form:" + fname, label, kids, True))
+        if splittable and out:
+            # A Shapes generator keeps its list of shapes (and a few switches) outside its
+            # form: the Inspector draws them itself. They go first on its first tab.
+            try:
+                content = eff.param("content")
+                if content is not None and _cls(content) == "ShapeGroupParam":
+                    seen = {k.getUniqueName() for t in out for k in t[2]} | {"content", "enabled"}
+                    rest = [c for c in eff.getParams()
+                            if c.getUniqueName() not in seen and _cls(c) not in ("FormParam", "FormGroupParam")]
+                    out[0] = (out[0][0], out[0][1], [content] + list(out[0][2]) + rest, out[0][3])
+            except Exception:
+                pass
         return out
 
     def _new_row(self, rows, kind, depth, parent, key, static):
@@ -1058,11 +1149,11 @@ class Backend(QObject):
         anything else becomes a group with its children below it, or a row drawn by Autograph's
         own editor when the panel has none for it."""
         name = p.getUniqueName()
-        if not name or name in hints.HIDDEN:
+        if (not name and not _shape_kind(p)) or name in hints.HIDDEN:
             return
         cls = _cls(p)
         key = "%s/%s" % (key_prefix, "/".join(str(s) for s in path))
-        label = p.getDisplayName() or name
+        label = p.getDisplayName() or name or "(unnamed)"
         if cls in VALUE_CLASSES:
             self._add_value(rows, p, cls, depth, parent, path, key, label, key_prefix, parent_class, eff_depth)
             return
@@ -1082,10 +1173,27 @@ class Backend(QObject):
                 "label": label, "text": "Edit in the Inspector", "nativePath": steps or []})
             row.params = [p]
             return
-        row = self._new_row(rows, "group", depth, parent, key, {
-            "label": label, "canGen": slot, "canMod": slot,
-            "slotType": _dtype(p) if slot else "", "nd": 1,
-            "defaultCollapsed": depth > 0})
+        static = {"label": label, "canGen": slot, "canMod": slot,
+                  "slotType": _dtype(p) if slot else "", "nd": 1,
+                  "defaultCollapsed": depth > 0}
+        shape = _shape_kind(p)
+        if not shape and parent is not None and parent.static.get("shapeKind") == "group" \
+                and name in (parent.static.get("shapeSig") or ()):
+            shape = "item"          # an entry of a kind this panel has no name for
+        if shape:
+            # An entry of a Shapes generator: a folder, a shape, a fill, a stroke... It gets the
+            # Inspector's two buttons (on / off, and for a folder the plus that adds to it).
+            sw = _shape_switch(p)
+            pk = parent.static.get("shapeKey") if parent is not None else None
+            static.update({
+                "shapeKind": shape, "icon": APP_ICONS + SHAPE_ICONS.get(shape, SHAPE_ICONS["item"]),
+                "canAddShape": shape == "group", "hasSwitch": sw is not None,
+                "shapeSig": _shape_sig(p), "shapeKey": ("%s/%s" % (pk, name)) if pk else name,
+                "shapePath": self._shape_steps(parent, p) or [],
+                "canRemoveShape": bool(pk), "canGen": False, "canMod": False})
+            if sw is not None and sw.getUniqueName() == "enabled":
+                kids = [k for k in kids if k.getUniqueName() != "enabled"]
+        row = self._new_row(rows, "group", depth, parent, key, static)
         row.params = [p] + [_resolve(t, path) for t in self._ptargets[1:]]
         self._add_params(rows, kids, depth + 1, row, path, key_prefix, cls, eff_depth)
         if slot:
@@ -1123,7 +1231,7 @@ class Backend(QObject):
                 c = params[i]
                 i += 1
                 try:
-                    name = c.getUniqueName()
+                    name = c.getUniqueName() or ("#%d" % i if _shape_kind(c) else "")
                 except Exception:
                     continue
                 self._guard("add " + name, self._add_param, rows, c, depth, parent, path + (name,), key_prefix, parent_class, eff_depth)
@@ -1585,6 +1693,12 @@ class Backend(QObject):
             if not _alive(p):
                 return None
             state = {}
+            if row.static.get("shapeKind"):
+                if _shape_sig(p) != row.static.get("shapeSig"):
+                    return None         # an entry was added, removed or moved: build again
+                sw = _shape_switch(p)
+                state["enabled"] = bool(sw.getValues(INV)[0]) if sw is not None else True
+                return state
             self._slot_state(row, p, 1, state)
             return state
         if row.kind == "effect":
@@ -3808,15 +3922,74 @@ class Backend(QObject):
         normal = [c for c in out if c["id"] == "SourceOver" and not c["sep"]]
         return normal + [c for c in out if not (c["id"] == "SourceOver" and not c["sep"])]
 
-    def _tree_layer(self, rows, layer, index):
-        """The rows of one selected layer in the layer tree: its strip (with blend mode and
-        opacity as helper rows that are edited like any value), its Source, Mask and Transform
-        slots with their modifiers, and the other values that are driven by something."""
-        key = "tree/" + self._target_key(layer)
-        icons = "image://plugin-res/com.leftangle.AppLib/Icons/"
-        static = {"label": layer.getDisplayName(), "index": index, "isLayer2D": True}
-        blend = _child(layer, "blendMode")
-        opacity = _child(layer, "opacity")
+    def _shapes_of(self, p):
+        """(generator, its list of shapes) when the image input p is fed by a Shapes generator,
+        else None."""
+        try:
+            g = p.getGeneratorEffect(0)
+            if not _alive(g):
+                return None
+            c = g.param("content")
+            if c is not None and _cls(c) == "ShapeGroupParam":
+                return g, c
+        except Exception:
+            pass
+        return None
+
+    def _tree_shapes(self, rows, parent, depth, key, p, steps, owner, shape_key, label=None):
+        """The rows of a Shapes generator's content in the layer tree: one per folder, shape,
+        path, fill, stroke and cloner, nested as they are. ``steps`` is the way to the Param in
+        the Inspector's tree (for Autograph's own add menu, ShapeMenu.qml)."""
+        kind = _shape_kind(p) or "item"
+        items = _shape_items(p) if depth < 40 else []
+        row = self._tree_row(rows, "tshape", depth, parent, key, {
+            "label": label or p.getDisplayName() or p.getUniqueName() or "(unnamed)", "shapeKind": kind,
+            "icon": APP_ICONS + SHAPE_ICONS.get(kind, SHAPE_ICONS["item"]),
+            "canAddShape": kind == "group", "hasSwitch": _shape_switch(p) is not None,
+            "leaf": not items, "shapePath": list(steps), "shapeOwner": owner, "shapeKey": shape_key,
+            "canRemoveShape": label is None}, kind == "shape")
+        row.params = [p]
+        row.sig = _shape_sig(p)
+        for i, c in enumerate(items):
+            name = c.getUniqueName()
+            self._tree_shapes(rows, row, depth + 1, "%s/%s" % (key, name or "#%d" % i), c, list(steps) + [name],
+                              owner, "%s/%s" % (shape_key, name))
+        return row
+
+    def _driven_names(self, target, skip=()):
+        """The values of a layer, a composition or any other object that a generator or modifier
+        drives, apart from the top-level Params named in ``skip``: what "Other" lists."""
+        out = []
+        for form in self._guard("forms", target.getForms) or []:
+            for top in _children(form):
+                try:
+                    tname = top.getUniqueName()
+                    if tname in skip:
+                        continue
+                    cls = _cls(top)
+                    if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
+                        if self._is_driven(top, top.numDimensions):
+                            out.append(top)
+                    elif cls not in VALUE_CLASSES:
+                        self._driven_params(top, 0, out)
+                except Exception:
+                    continue
+        return out
+
+    def _tree_target(self, rows, target, index):
+        """The rows of one selected object in the layer tree. Any object gets them: its strip
+        (a 2D layer's has blend mode and opacity as helper rows that are edited like any
+        value), a slot for each image input and transform at its top level with their modifiers
+        (Source, Mask, Transform on a layer; a Shapes generator's content below Source), and the
+        other values that a generator or modifier drives. A composition's are its custom
+        parameters ("Parameters")."""
+        key = "tree/" + self._target_key(target)
+        icons = APP_ICONS
+        is2d = isinstance(target, Autograph.Layer2D)
+        is_comp = isinstance(target, Autograph.Composition)
+        static = {"label": target.getDisplayName(), "index": index, "isLayer2D": is2d}
+        blend = _child(target, "blendMode") if is2d else None
+        opacity = _child(target, "opacity") if is2d else None
         helpers = {}
         if blend is not None:
             helpers["blend"] = self._helper_value_row("Blend mode", blend, {
@@ -3827,57 +4000,70 @@ class Backend(QObject):
             helpers["opacity"] = self._helper_value_row("Opacity", opacity, h)
             static["opacityRow"] = helpers["opacity"].static
         row = self._tree_row(rows, "tlayer", 0, None, key, static)
-        row.effects = [layer]
+        row.effects = [target]
         row.params = [helpers.get("blend"), helpers.get("opacity")]   # helper Rows, not Params
         enable3d = False
         try:
-            enable3d = bool(layer.param("enable3D").getValues(INV)[0])
+            enable3d = is2d and bool(target.param("enable3D").getValues(INV)[0])
         except Exception:
             pass
-        slots = (("source", "Source", "Params/Generators_Button", True),
-                 ("mask", "Mask", "Layer/Enable_Mask", True),
-                 ("transform3D" if enable3d else "transform", "Transform", "Params/Transform", True))
+        # The slots: on a 2D layer the three of the design; on anything else every image input
+        # and transform found at its top level.
+        slots = []
+        if is2d:
+            slots = [("source", "Source", "Params/Generators_Button"), ("mask", "Mask", "Layer/Enable_Mask"),
+                     ("transform3D" if enable3d else "transform", "Transform", "Params/Transform")]
+        elif not is_comp:
+            for form in self._guard("forms", target.getForms) or []:
+                for top in _children(form):
+                    try:
+                        n = top.getUniqueName()
+                        if not n or n in hints.HIDDEN or any(n == x[0] for x in slots):
+                            continue
+                        if _cls(top) in TRANSFORM_CLASSES:
+                            slots.append((n, top.getDisplayName() or "Transform", "Params/Transform"))
+                        elif _dtype(top) == "Image" and _cls(top) not in VALUE_CLASSES:
+                            slots.append((n, top.getDisplayName() or n, "Params/Generators_Button"))
+                    except Exception:
+                        continue
         claimed = set()
-        for name, label, icon, can_gen in slots:
-            p = _child(layer, name)
+        for name, label, icon in slots:
+            p = _child(target, name)
             if p is None:
                 continue
-            claimed.add(name)
+            if _cls(p) not in TRANSFORM_CLASSES:
+                claimed.add(name)       # a transform's own values still count for "Other"
             has_mods = False
             try:
                 has_mods = p.getModifiersList(0).getNumModifiers() > 0
             except Exception:
                 pass
-            slot = self._tree_slot(rows, row, 1, "%s/%s" % (key, name), label, icons + icon, p, can_gen,
-                                   default_collapsed=not (name == "source" and has_mods))
+            shapes = self._shapes_of(p) if _dtype(p) == "Image" else None
+            slot = self._tree_slot(rows, row, 1, "%s/%s" % (key, name), label, icons + icon, p, True,
+                                   default_collapsed=not (name == "source" and (has_mods or shapes)))
             if name == "source":
                 row.static["sourceRow"] = slot.id
+            if shapes:
+                g, content = shapes
+                self._tree_shapes(rows, slot, 2, "%s/%s/shapes" % (key, name), content,
+                                  [name, "@%s|%s" % (g.getUniqueName(), g.getDisplayName()), "content"],
+                                  target.getUniqueName(), "content", label="Shapes")
             self._tree_modifiers(rows, slot, p, 2, "%s/%s" % (key, name))
             slot.static["leaf"] = not any(r.parent is slot for r in rows)
+        if is2d:
+            claimed.add("transform" if enable3d else "transform3D")
         # Everything else that is driven goes under "Other".
-        other = []
-        for form in self._guard("layer forms", layer.getForms) or []:
-            for top in _children(form):
-                try:
-                    tname = top.getUniqueName()
-                    if tname in ("source", "mask") or tname == ("transform" if enable3d else "transform3D"):
-                        continue
-                    cls = _cls(top)
-                    if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
-                        if self._is_driven(top, top.numDimensions):
-                            other.append(top)
-                    elif cls not in VALUE_CLASSES:
-                        self._driven_params(top, 0, other)
-                except Exception:
-                    continue
+        other = self._driven_names(target, claimed)
         if other:
-            group = self._tree_row(rows, "tgroup", 1, row, key + "/other", {"label": "Other"})
-            for dp in other:
-                self._tree_param(rows, group, 2, "%s/other/%s" % (key, dp.getUniqueName()), dp)
+            group = self._tree_row(rows, "tgroup", 1, row, key + "/other", {"label": "Parameters" if is_comp else "Other"})
+            for i, dp in enumerate(other):
+                self._tree_param(rows, group, 2, "%s/other/%s#%d" % (key, dp.getUniqueName(), i), dp)
+        row.static["leaf"] = not any(r.parent is row for r in rows)
+        row.static["skip"] = sorted(claimed)
         return tuple(dp.getUniqueName() for dp in other)
 
     def _build_tree(self):
-        """Build the layer tree of the Selection Overview: the selected layers, top layer first."""
+        """Build the layer tree of the Selection Overview: the selected objects, top layer first."""
         rows = []
         self._tree_other_sig = {}
         order = list(enumerate(self._targets))
@@ -3892,14 +4078,18 @@ class Backend(QObject):
         for index, t in order:
             if not _alive(t) or self._target_key(t) in self._tree_hidden:
                 continue
-            if isinstance(t, Autograph.Layer2D):
-                sig = self._guard("tree layer", self._tree_layer, rows, t, index)
-                self._tree_other_sig[self._target_key(t)] = sig
-            else:
+            before = len(rows)
+            sig = self._guard("tree rows", self._tree_target, rows, t, index) if hasattr(t, "getForms") else None
+            if sig is None:
+                # nothing could be read: the strip alone
+                del rows[before:]
                 row = self._tree_row(rows, "tlayer", 0, None, "tree/" + self._target_key(t), {
                     "label": t.getDisplayName(), "index": index, "isLayer2D": False, "leaf": True})
                 row.effects = [t]
                 row.params = [None, None]
+            else:
+                self._tree_other_sig[self._target_key(t)] = sig
+                self._tree_driven_sig[self._target_key(t)] = sig
         self._tree.reset(rows)
         self._apply_tree_visibility(refresh_all=True)
 
@@ -3999,6 +4189,12 @@ class Backend(QObject):
                 return None
             return {"enabled": bool(eff.enabled),
                     "selected": row.static.get("effKind") == "mod" and self._tag_selected(eff)}
+        if row.kind == "tshape":
+            p = row.params[0]
+            if not _alive(p) or _shape_sig(p) != row.sig:
+                return None             # gone, or its entries changed: build the tree again
+            sw = _shape_switch(p)
+            return {"enabled": bool(sw.getValues(INV)[0]) if sw is not None else True}
         return {}
 
     def _refresh_tree_row(self, row):
@@ -4030,28 +4226,228 @@ class Backend(QObject):
         if self._tree_scan_ticks >= 10:
             self._tree_scan_ticks = 0
             for row in self._tree.rows:
-                if row.kind != "tlayer" or not row.static.get("isLayer2D"):
+                if row.kind != "tlayer" or "skip" not in row.static:
                     continue
-                layer = row.effects[0]
-                if not _alive(layer):
+                target = row.effects[0]
+                if not _alive(target):
                     continue
-                names = []
-                for form in layer.getForms():
-                    for top in _children(form):
-                        tname = top.getUniqueName()
-                        if tname in ("source", "mask"):
-                            continue
-                        cls = _cls(top)
-                        if cls in NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
-                            if self._is_driven(top, top.numDimensions):
-                                names.append(tname)
-                        elif cls not in VALUE_CLASSES:
-                            names.extend(d.getUniqueName() for d in self._driven_params(top))
-                if tuple(names) != self._tree_driven_sig.get(self._target_key(layer)):
-                    known = self._target_key(layer) in self._tree_driven_sig
-                    self._tree_driven_sig[self._target_key(layer)] = tuple(names)
+                names = tuple(d.getUniqueName() for d in self._driven_names(target, row.static["skip"]))
+                tkey = self._target_key(target)
+                if names != self._tree_driven_sig.get(tkey):
+                    known = tkey in self._tree_driven_sig
+                    self._tree_driven_sig[tkey] = names
                     if known:
                         self._rebuild_wanted = True
+                # a Shapes generator connected or taken away changes the rows below Source
+                src = self._rows_by_id.get(row.static.get("sourceRow", -1))
+                if src is not None and src.params and _alive(src.params[0]):
+                    has = self._shapes_of(src.params[0]) is not None
+                    had = any(r.kind == "tshape" and r.parent is src for r in self._tree.rows)
+                    if has != had:
+                        self._rebuild_wanted = True
+
+    # ---- shapes (a Shapes generator's folders, shapes, fills, strokes)
+
+    def _shape_row(self, rid):
+        """(row, Param) of a shape row of the tree or of the Properties, or (None, None)."""
+        row = self._rows_by_id.get(rid)
+        if row is None or not row.static.get("shapeKind") or not row.params or not _alive(row.params[0]):
+            return None, None
+        return row, row.params[0]
+
+    def _shape_changed(self):
+        """A shape was added, removed or switched: read everything again now."""
+        self._rebuild_wanted = True
+        self._poll()
+
+    @Slot(int, bool)
+    def setShapeEnabled(self, rid, on):
+        """The on / off button of a shape row (where a modifier's FX button sits)."""
+        row, p = self._shape_row(rid)
+        if row is None:
+            return
+
+        def run():
+            for q in [x for x in row.params if _alive(x)]:
+                sw = _shape_switch(q)
+                if sw is not None:
+                    sw.setValue(bool(on), INV, 0, True)
+        own = self._begin_macro("Shape on / off")
+        try:
+            self._guard("setShapeEnabled", run)
+        finally:
+            if own:
+                self._end_macro()
+        for model in (self._model, self._tree):
+            for i, r in enumerate(model.rows):
+                if r.static.get("shapeKind"):
+                    changed = self._refresh_row(r) if model is self._model else self._refresh_tree_row(r)
+                    if changed:
+                        model.touch(i, RowModel.StateRole)
+
+    @Slot(int, result="QVariantList")
+    def shapeAddChoices(self, rid):
+        """What the plus of a folder can add without Autograph's own menu (the Inspector is not
+        there, or does not show this layer): only what a script can make."""
+        row, p = self._shape_row(rid)
+        if row is None or row.static.get("shapeKind") != "group":
+            return []
+        return [{"label": "Group", "arg": "group"}, {"label": "Shape Cloner", "arg": "cloner"}]
+
+    @Slot(int, str)
+    def addShape(self, rid, what):
+        """Add a folder or a cloner to a folder of shapes (the entries of shapeAddChoices)."""
+        row, p = self._shape_row(rid)
+        if row is None or _cls(p) != "ShapeGroupParam":
+            return
+
+        def run():
+            item = Autograph.ShapeGroupParam() if what == "group" else Autograph.ShapeInstancerParam()
+            self._made.append(item)
+            p.addParam(item, True)
+            if what == "group":
+                taken = {c.getDisplayName() for c in _shape_items(p)}
+                n = 1
+                while "Group %d" % n in taken:
+                    n += 1
+                for setter in ("setUniqueName", "setDisplayName"):
+                    try:
+                        getattr(item, setter)("Group %d" % n)
+                    except Exception:
+                        pass
+        self._guard("addShape", run)
+        self._shape_changed()
+
+    @Slot(int)
+    def removeShape(self, rid):
+        """Remove an entry of a Shapes generator from the folder (or shape) that holds it."""
+        row, p = self._shape_row(rid)
+        if row is None or not row.static.get("canRemoveShape"):
+            return
+
+        def run():
+            holder = p.getParentParam()
+            if holder is not None and hasattr(holder, "removeParam"):
+                self._made.append(p)
+                holder.removeParam(p, True)
+        self._guard("removeShape", run)
+        self._shape_changed()
+
+    @Slot(result=str)
+    def layersCompUnique(self):
+        """The unique name of the composition the shown layers are in ("" when unknown)."""
+        comp = self._guard("layers' composition", self._layers_comp)
+        try:
+            return comp.getUniqueName() if comp is not None else ""
+        except Exception:
+            return ""
+
+    @Slot(int, result="QVariantMap")
+    def shapeInfo(self, rid):
+        """A shape row's static data (for the add menu when only the row's id is known)."""
+        row, p = self._shape_row(rid)
+        return dict(row.static) if row is not None else {}
+
+    def _shape_root(self, p):
+        """The top list of the Shapes generator that the entry p belongs to."""
+        cur, top = p, p if _cls(p) == "ShapeGroupParam" else None
+        for _ in range(64):
+            cur = cur.getParentParam()
+            if cur is None:
+                break
+            if _cls(cur) == "ShapeGroupParam":
+                top = cur
+        return top
+
+    @Slot(int)
+    def beginShapeAdd(self, rid):
+        """Before an entry of Autograph's own add menu is run for the folder of this row.
+        That menu is the top list's (the only one the panel can reach, ShapeMenu.qml), so it
+        adds to the top list; endShapeAdd moves what came into this folder. One undo step."""
+        self._shape_add = None
+        row, p = self._shape_row(rid)
+        top = self._guard("shape root", self._shape_root, p) if row is not None else None
+        if top is None:
+            return
+        keep = None
+        try:
+            keep = list(self._tl.getSelectedRows()) if self._tl is not None else None
+        except Exception:
+            pass
+        self._shape_add = (top, _shape_sig(top), self._begin_macro("Add shape"), keep)
+
+    @Slot(int)
+    def endShapeAdd(self, rid):
+        """After that entry was run: move what it added into the row's folder when that is not
+        the top list, and read the rows again."""
+        pending, self._shape_add = self._shape_add, None
+        if pending is None:
+            return
+        top, before, own, keep = pending
+        row, p = self._shape_row(rid)
+
+        def run():
+            if row is None or _cls(p) != "ShapeGroupParam" or not _alive(top):
+                return
+            holder = p.getParentParam()
+            if holder is None or _cls(holder) != "ShapeGroupParam":
+                return      # the row is the top list itself
+            for c in [c for c in _shape_items(top) if c.getUniqueName() not in before]:
+                self._made.append(c)
+                top.removeParam(c, True)
+                p.addParam(c, True)
+        try:
+            self._guard("endShapeAdd", run)
+        finally:
+            if own:
+                self._end_macro()
+        # Autograph selects what it added in the Timeline; the panel would then show that
+        # entry alone. The layer stays the selection.
+        if keep is not None and self._tl is not None:
+            self._guard("selection back", self._tl.setSelectedRows, keep)
+        self._shape_changed()
+
+    @Slot(int, result=int)
+    def revealShape(self, rid):
+        """A click on a shape's name in the layer tree: show that entry in the Properties (its
+        layer becomes the one shown, the Source tab is opened, the rows above it unfolded).
+        Returns the index of its row there, -1 when it is not shown."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "tshape":
+            return -1
+        top = row
+        while top.parent is not None:
+            top = top.parent
+        owner = top.effects[0] if top.effects else None
+        key = row.static.get("shapeKey")
+
+        def find():
+            for i, r in enumerate(self._model.rows):
+                if r.kind == "group" and r.static.get("shapeKey") == key:
+                    return i
+            return -1
+        if owner is None or not _alive(owner):
+            return -1
+        if self._focus or not self._ptargets or self._ptargets[0].getUniqueName() != owner.getUniqueName():
+            self.setPrimary(top.static.get("index", 0))
+        i = find()
+        if i < 0 and any(t["id"] == "source" for t in self._tabs):
+            self.clickTab("source", False)
+            i = find()
+        if i < 0:
+            return -1
+        chain, a = [], self._model.rows[i].parent
+        while a is not None:
+            chain.append(a)
+            a = a.parent
+        for r in chain:
+            if r.collapsed:
+                r.collapsed = False
+                self._collapse[r.key] = False
+                r.static = dict(r.static, collapsed=False)
+                self._model.touch(self._model.rows.index(r), RowModel.RowRole)
+        self._apply_visibility(refresh_all=True)
+        return i
 
     @Slot(int)
     def toggleTreeCollapsed(self, rid):
@@ -4240,14 +4636,16 @@ class Backend(QObject):
                  "tabs": [t["label"] for t in r.static.get("tabs", [])], "icon": r.static.get("icon", ""),
                  "isColor": bool(r.static.get("isColor")), "nd": r.static.get("nd", 1), "collapsed": bool(r.collapsed),
                  "nativePath": list(r.static.get("nativePath") or []),
-                 "chans": list(r.static.get("chans") or [])}
+                 "chans": list(r.static.get("chans") or []), "shape": r.static.get("shapeKind", "")}
                 for r in self._model.rows]
 
     @Slot(result="QVariantList")
     def debugTree(self):
         """Plain snapshot of the layer tree, for the smoke test."""
         return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
-                 "hidden": r.hidden, "state": r.state} for r in self._tree.rows]
+                 "hidden": r.hidden, "state": r.state, "shape": r.static.get("shapeKind", ""),
+                 "canAdd": bool(r.static.get("canAddShape")), "shapeKey": r.static.get("shapeKey", "")}
+                for r in self._tree.rows]
 
     @Slot()
     def refreshNow(self):

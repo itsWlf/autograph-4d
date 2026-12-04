@@ -454,6 +454,77 @@ Rectangle {
         openMenu(item, entries, px, py)
     }
 
+    // ---- shapes (a Shapes generator's folders, shapes, fills, strokes)
+    // The plus of a folder of shapes: Autograph's own add menu when the Inspector shows the
+    // layer (ShapeMenu.qml), else what a script can make. `row` is the row's static data.
+    ShapeMenu {
+        id: shapeMenu
+        objectName: "shapeMenu"
+        docks: root.backend ? root.backend.nativeDocks : []
+        host: root.backend ? root.backend.nativeHost : null
+    }
+    function shapeMenuEntries(row) {
+        var owner = row.shapeOwner ? row.shapeOwner : root.backend.targetUnique
+        // always the menu of the generator's top list (the only one that can be reached); what
+        // it adds is moved into the folder of `row` afterwards
+        var path = row.shapePath ? row.shapePath : []
+        var at = path.indexOf("content")
+        var list = at >= 0 ? shapeMenu.read(owner, path.slice(0, at + 1), root.backend.layersCompUnique()) : []
+        if (list.length === 0)
+            list = root.backend.shapeAddChoices(row.id)
+        return list
+    }
+    function shapeMenuRun(row, entry) {
+        if (entry.native) {
+            root.backend.beginShapeAdd(row.id)
+            shapeMenu.trigger(entry.arg)
+            root.backend.endShapeAdd(row.id)
+        } else {
+            root.backend.addShape(row.id, entry.arg)
+        }
+    }
+    function openShapeMenu(item, row) {
+        var list = shapeMenuEntries(row)
+        if (list.length === 0)
+            return
+        menuPopup.action = function(entry) { root.shapeMenuRun(row, entry) }
+        openMenu(item, list)
+    }
+    // For the test: the add menu of a folder as JSON, and running one of its entries by name.
+    function shapeMenuJson(rowId) {
+        return JSON.stringify({ entries: shapeMenuEntries(root.backend.shapeInfo(rowId)), problem: shapeMenu.problem })
+    }
+    function shapeMenuPick(rowId, label) {
+        var row = root.backend.shapeInfo(rowId)
+        var list = shapeMenuEntries(row)
+        for (var i = 0; i < list.length; ++i) {
+            if (!list[i].sep && list[i].label === label) {
+                shapeMenuRun(row, list[i])
+                return true
+            }
+        }
+        return false
+    }
+    // Right click on a shape's name in the layer tree.
+    function openShapeRowMenu(item, row) {
+        var list = [ { label: "Show in the Properties", arg: "show" } ]
+        if (row.canRemoveShape)
+            list.push({ label: "Remove", arg: "remove" })
+        menuPopup.action = function(entry) {
+            if (entry.arg === "remove")
+                root.backend.removeShape(row.id)
+            else
+                root.revealShape(row.id)
+        }
+        openMenu(item, list)
+    }
+    // Show a shape entry in the Properties and scroll to it.
+    function revealShape(rowId) {
+        var i = root.backend.revealShape(rowId)
+        if (i >= 0)
+            rowList.positionViewAtIndex(i, ListView.Contain)
+    }
+
     // The list of parameter types that can be added to a custom tab.
     function openAddParamPopup(item, tabId) {
         var list = []

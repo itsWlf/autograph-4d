@@ -213,10 +213,19 @@ Item {
                     collapsed: !!d.row.collapsed
                     onClicked: d.backend.toggleCollapsed(d.row.id)
                 }
+                IconImage {
+                    visible: !!d.row.shapeKind
+                    source: d.row.shapeKind && d.row.icon ? d.row.icon : ""
+                    sourceSize: Qt.size(16 * d.u, 16 * d.u)
+                    color: UICore.Theme.textColor
+                    opacity: d.st && d.st.enabled === false ? 0.4 : 1
+                    Layout.rightMargin: 3
+                }
                 UICore.Text {
                     text: d.row.label
                     font.bold: true
                     elide: Text.ElideRight
+                    opacity: d.row.shapeKind && d.st && d.st.enabled === false ? 0.5 : 1
                     // the name itself selects the row
                     MouseArea {
                         width: Math.min(parent.width, parent.implicitWidth) + 6
@@ -232,6 +241,30 @@ Item {
                     Layout.leftMargin: 8
                 }
                 Item { Layout.fillWidth: true }
+                // An entry of a Shapes generator: on / off, and on a folder the plus that
+                // adds to it (Autograph's own menu), then remove.
+                IconBtn {
+                    objectName: "propShapeOn_" + d.row.id
+                    visible: !!d.row.shapeKind && !!d.row.hasSwitch
+                    tint: false
+                    iconPath: d.st && d.st.enabled === false ? "Layer/Visibility_OFF" : "Layer/Visibility"
+                    tip: "Show or hide this " + (d.row.shapeKind === "group" ? "folder of shapes" : (d.row.shapeKind ? d.row.shapeKind : ""))
+                    onClicked: d.backend.setShapeEnabled(d.row.id, d.st.enabled === false)
+                }
+                IconBtn {
+                    id: propShapeAdd
+                    objectName: "propShapeAdd_" + d.row.id
+                    visible: !!d.row.canAddShape
+                    iconPath: "Params/Add_Element"
+                    tip: "Add a shape, a fill, a stroke, a folder... to this folder"
+                    onClicked: d.panel.openShapeMenu(propShapeAdd, d.row)
+                }
+                IconBtn {
+                    visible: !!d.row.canRemoveShape
+                    iconPath: "Params/Remove"
+                    tip: "Remove"
+                    onClicked: d.backend.removeShape(d.row.id)
+                }
                 SlotButtons {
                     visible: !!d.row.canGen || !!d.row.canMod
                     showGen: !!d.row.canGen

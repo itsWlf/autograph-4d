@@ -49,7 +49,8 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 ![Attributes panel](readme_assets/attributes.png)
 
 - Follows the selection in the Timeline and the Project panel. With nothing selected it shows the composition that is open.
-- **Selection Overview**: one strip per selected layer with its blend mode, opacity and switches, the Source, Mask and Transform inputs below it, and the applied modifiers as tags.
+- **Selection Overview**: one strip per selected layer with its blend mode, opacity and switches, the Source, Mask and Transform inputs below it, and the applied modifiers as tags. Other objects (cameras, lights, meshes, compositions with custom parameters) get the rows that apply to them.
+- **Shapes**: the folders, shapes, fills and strokes of a Shapes generator are listed below Source and in the Properties, each with an on / off button; a plus on every folder adds to it with Autograph's own list.
 - **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click shows several at once). Several selected layers are edited together.
 - Keyframe button, unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
