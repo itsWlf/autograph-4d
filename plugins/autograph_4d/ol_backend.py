@@ -78,7 +78,7 @@ def _val(p, default=None):
 
 
 class _Layer:
-    __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "kids", "depth", "index", "keyed", "keyed_params",
+    __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "unlinked", "kids", "depth", "index", "keyed", "keyed_params",
                  "a", "scale", "segs", "local_keys", "last")
 
     def __init__(self, uid, layer):
@@ -88,6 +88,7 @@ class _Layer:
         self.parent = None          # _Layer: the parent in the tree
         self.real = None            # _Layer: the layer it is really parented to
         self.differs = False        # follows another layer than its tree parent (or none)
+        self.unlinked = False       # placed below a layer it should follow but is not linked to
         self.kids = []
         self.depth = 0
         self.index = 0              # place in the composition's stack, 0 = bottom
@@ -541,7 +542,8 @@ class Backend(QObject):
             else:
                 for L in items:
                     n = names[id(L)]
-                    if L.real is not None and names[id(L.real)] in who and n in base and base[n] is None:
+                    if (L.real is not None and names[id(L.real)] in who and n in base and base[n] is None
+                            and not ap_parent.recently_linked(L.layer)):
                         # keep=False: the layer jumped when the ghost link came; it jumps back
                         if self._guard("ghost parent", ap_parent.relink, L.layer, None):
                             L.real = None
@@ -585,6 +587,7 @@ class Backend(QObject):
             L.parent = None
             L.real = None
             L.differs = False
+            L.unlinked = False
             items.append(L)
         # Matched by unique name: the wrapper a link hands back is not always the one the
         # composition lists (switching a layer between 2D and 3D broke the tree).
@@ -601,6 +604,7 @@ class Backend(QObject):
             P = by_name.get(ap_parent.tree_parent_name(self._comp, L.layer, real) or "")
             L.parent = P if P is not L else None
             L.differs = ap_parent.differs(self._comp, L.layer, real)
+            L.unlinked = ap_parent.unlinked(self._comp, L.layer, real)
         for L in items:         # a loop of parents shows flat instead of vanishing
             seen, p = set(), L.parent
             while p is not None:
@@ -881,6 +885,7 @@ class Backend(QObject):
               "blend": self._blend_label(layer),
               # parented to another layer than the one it hangs below (Reset / New Parent)
               "differs": L.differs, "follows": L.real.name if L.real is not None else "",
+              "unlinked": L.unlinked,
               "isAdjustment": bool(_val(layer.param("isAdjustmentLayer"), False))}
         op = layer.param("opacity")
         st["opacity"] = float(self._value_now(op, 1.0)) if op is not None else -1.0
@@ -1288,7 +1293,8 @@ class Backend(QObject):
         if pname is None or L is None:
             return
         cur = _val(L.layer.param(pname), False)
-        notes = []
+        if flag == "threeD":
+            cur = ap_parent.wants_3d(self._comp, L.layer)      # a switch may still be waiting
 
         def run():
             for x in self._scope(uid):
@@ -1296,15 +1302,11 @@ class Backend(QObject):
                 if p is None:
                     continue
                 if flag == "threeD":
-                    # 2D / 3D in the order that does not crash Autograph when layers below are 3D
-                    why = ap_parent.switch_dimension(self._comp, x.layer, not bool(cur))
-                    if why:
-                        notes.append(why)
+                    # 2D / 3D with the parent links taken along (ap_parent)
+                    ap_parent.switch_dimension(self._comp, x.layer, not bool(cur))
                 else:
                     p.setValue(not bool(cur), INV, 0, True)
         self._macro("Outliner: " + flag, run)
-        if notes:
-            self.message.emit(" ".join(notes))
         self._refresh_rows()
 
     @Slot(int, result="QVariantList")
@@ -1462,7 +1464,6 @@ class Backend(QObject):
         # children of a moving layer travel with it and keep their parent
         moving = [m for m in moving if not any(below(m.parent, o) for o in moving if o is not m)]
         new_parent = target if where == "into" else (target.parent if target is not None else None)
-        refused = []
         self._ghost_watch = None
         # the new order of the rows, top first: the moved blocks taken out and put back where
         # the drop was made
@@ -1483,19 +1484,15 @@ class Backend(QObject):
 
         def run():
             """Give every moved layer its new place in the tree (and its new parent when it
-            follows the tree; layers Autograph refuses are collected for the message), then
-            put the render order in step with the rows."""
+            follows the tree; a layer that cannot be linked keeps the place and gets a red
+            number), then put the render order in step with the rows."""
             for m in moving:
                 if m.parent is new_parent:
                     continue
                 np = new_parent.layer if new_parent is not None else None
-                why = ap_parent.why_refused(m.layer, np) if not ap_parent.is_reset(self._comp, m.layer) else ""
-                if not ap_parent.place_in_tree(self._comp, m.layer, np):
-                    refused.append(why or m.name)
+                ap_parent.place_in_tree(self._comp, m.layer, np)
             self._apply_order(order)
         self._macro("Outliner: move layers", run)
-        if refused:
-            self.message.emit("Could not parent: " + "; ".join(refused))
         if where == "into" and target is not None:
             self._collapsed.discard(target.layer.getUniqueName())
         if drag_uid not in self._sel:
@@ -2013,9 +2010,7 @@ class Backend(QObject):
                 """No parent at all: top level in the tree, and following no layer (Reset Parent
                 stays as it is)."""
                 for x in scope:
-                    why = ap_parent.why_refused(x.layer, None)
-                    if not ap_parent.unparent(self._comp, x.layer) and why:
-                        self.message.emit("Could not unparent: " + why)
+                    ap_parent.unparent(self._comp, x.layer)
             self._macro("Outliner: unparent", run)
             self._ghost_watch = None
         elif arg == "children":

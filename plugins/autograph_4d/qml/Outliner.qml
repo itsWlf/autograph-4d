@@ -1306,8 +1306,10 @@ Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     text: r.st.number ? r.st.number : ""
                     // yellow: the layer follows another parent than the one it hangs below
-                    // (Reset Parent / New Parent in the Attributes panel)
-                    color: r.st.differs ? UICore.Theme.mainYellowColor : UICore.Theme.disabledTextColor
+                    // (Reset Parent / New Parent in the Attributes panel); red: it should
+                    // follow the layer it hangs below but could not be linked to it
+                    color: r.st.unlinked ? "#e05555"
+                           : r.st.differs ? UICore.Theme.mainYellowColor : UICore.Theme.disabledTextColor
                     UICore.ToolTip {
                         visible: numHover.hovered
                         delay: 800
@@ -1315,6 +1317,9 @@ Rectangle {
                               + (r.st.differs ? (r.st.follows ? "\nParented to " + r.st.follows + ", not to the layer it is listed under"
                                                               : "\nReset Parent: follows no layer, it is only listed here")
                                               : "")
+                              + (r.st.unlinked ? "
+Not linked: it is listed below this layer but does not follow it. Drag it there again, or switch its 2D / 3D here, to link it."
+                                               : "")
                     }
                     HoverHandler { id: numHover }
                 }

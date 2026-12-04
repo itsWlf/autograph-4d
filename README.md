@@ -55,14 +55,15 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
 - Presets for layers and effects, a colour picker, and custom tabs and parameters on compositions.
 - Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.
-- Inherit Dimension (off by default): a layer takes the 2D / 3D of the layer it is parented to. 3D layers are not re-parented by the panels, and a layer with 3D layers parented below it is switched in an order that does not crash Autograph (switching it in the Timeline can).
+- Inherit Dimension (off by default): a layer takes the 2D / 3D of the layer it is parented to.
+- 2D and 3D layers can be parented to each other in any mix. The panels use the matching kind of parent link, change it when one of the two layers is switched between 2D and 3D, and keep the layer where it is on screen.
 
 ### Outliner
 
 ![Outliner panel](readme_assets/outliner.png)
 
-- The layers of a composition as a tree by parenting, in render order. Drag a layer onto another to parent it, between two to reorder: the render order follows the rows, top row on top. A 2D layer stays where it is on screen when it is parented or unparented.
-- A layer given Reset Parent or a New Parent in Attributes stays where it is in the tree, with its number in yellow.
+- The layers of a composition as a tree by parenting, in render order. Drag a layer onto another to parent it, between two to reorder: the render order follows the rows, top row on top. A layer stays where it is on screen when it is parented or unparented (2D layers, and 3D layers that are only turned around z).
+- A layer given Reset Parent or a New Parent in Attributes stays where it is in the tree, with its number in yellow. A red number marks a layer that is listed below another but could not be linked to it.
 - Per layer: source, blend mode and opacity, 2D / 3D, visible, solo, lock.
 - Bars to move and trim layers in time, keyframe rows with keyframes you can drag, rectangle selection, a time ruler and a zoom bar.
 - An add-layer list, and a right-click menu with the Timeline's own layer commands.
@@ -104,7 +105,8 @@ The code of a sixth panel, for the options of the viewer's tools, is in the plug
 - **It leans on Autograph's internals.** Where the scripting API ends, the plugin calls into the QML items of Autograph's own panels. An Autograph update can break parts of it.
 - **Not everything can be undone.** Trimming a bar and moving keyframes in the Outliner, removing a keyframe in Attributes, and edits in the Render Queue have no undo.
 - **Drags from one panel to another are largely untried**, as are some dialogs. The automated tests drive the panels by script; they cannot judge how a control feels under a real mouse.
-- The Outliner has no work area, audio or curve editing. Parenting with 3D layers is untested.
+- The Outliner has no work area, audio or curve editing. Parenting with cameras, lights and meshes is untested.
+- Autograph crashes when a layer is switched between 2D and 3D while a layer parented to it was itself switched in the Timeline. The panels repair such a layer when they see it, but only while one of them is visible.
 - The Sources panel has no thumbnails or grid view.
 
 ## Files the plugin writes

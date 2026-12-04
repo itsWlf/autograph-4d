@@ -592,8 +592,9 @@ class Backend(QObject):
         self._native_tick()
         tl = self._timeline(project)
         self._tl = tl
-        if tl is not None and ap_parent.INHERIT:
-            self._guard("dimensions", ap_parent.sync_dimensions, tl.activeComposition)     # Inherit Dimension
+        if tl is not None:
+            # parent links around 2D / 3D switches, and Inherit Dimension
+            self._guard("dimensions", ap_parent.sync_dimensions, tl.activeComposition)
         targets = []
         if tl is not None:
             try:
@@ -961,8 +962,7 @@ class Backend(QObject):
             for layer in layers:
                 try:
                     if not fn(comp, layer):
-                        refused.append(ap_parent.why_refused(layer, None) if ap_parent.is3d(layer)
-                                       else "%s: a layer cannot follow itself or one of the layers that follow it" % layer.getDisplayName())
+                        refused.append("%s: a layer cannot follow itself or one of the layers that follow it" % layer.getDisplayName())
                 except Exception:
                     log("%s failed:%s%s" % (what, NL, traceback.format_exc()))
                     refused.append(layer.getDisplayName())
@@ -985,18 +985,16 @@ class Backend(QObject):
         self._parent_edit("Inherit Dimension", lambda comp, layer: ap_parent.set_inherit(comp, layer, bool(on)) or True)
 
     def _switch_dimension(self, layers, on):
-        """The 2D / 3D switches of this panel: through ap_parent.switch_dimension, which keeps
-        to the orders that do not crash Autograph; says why a layer was not switched."""
+        """The 2D / 3D switches of this panel: through ap_parent.switch_dimension, which takes
+        the parent links along and keeps to the orders that do not crash Autograph."""
         comp = self._layers_comp()
-        notes = []
         for layer in layers:
             if not _alive(layer) or layer.param("enable3D") is None:
                 continue
-            why = ap_parent.switch_dimension(comp, layer, bool(on)) if comp is not None else ""
-            if why:
-                notes.append(why)
-        if notes:
-            self.message.emit(" ".join(notes))
+            if comp is not None:
+                ap_parent.switch_dimension(comp, layer, bool(on))
+            else:
+                layer.param("enable3D").setValue(bool(on), INV, 0, True)
 
     @Slot(int, result="QVariantList")
     def parentCandidates(self, rid):
@@ -3015,31 +3013,18 @@ class Backend(QObject):
             if not isinstance(owner, Autograph.LayerBase) or owner.getUniqueName() == layer.getUniqueName():
                 return False
             comp = self._layers_comp()
-            if p.getUniqueName() == "transform":
-                # With Reset Parent ticked, the dropped layer becomes the New Parent (the tick
-                # and the tree place stay); otherwise it is the parent, in the tree as well (the
-                # user's rule, 2026-12-04).
-                if not ap_parent.set_parent(owner, layer):
-                    return False
-                if comp is not None and not ap_parent.is_reset(comp, owner):
-                    ap_parent.places(comp).pop(owner.getUniqueName(), None)
-                return True
-            # the 3D transform of a 2D layer switched to 3D: a plain link, as before
-            ptr = layer.param("transform")
-            cid = ap_parent.PARENT_MODS.get((_cls(p), _cls(ptr))) if ptr is not None else None
-            if cid is None:
+            if p.getUniqueName() not in ("transform", "transform3D"):
                 return False
-            ml = p.getModifiersList(0)
-            for mod in list(ml.getModifiers()):
-                link = mod.param("parent")
-                if link is not None:
-                    link.setDriverParam(None, -1, -1, True)
-                    ml.removeModifier(mod, True)
-            n = ml.getNumModifiers()
-            ml.addModifier(make_effect(cid), True)
-            if ml.getNumModifiers() != n + 1:
+            # With Reset Parent ticked, the dropped layer becomes the New Parent (the tick
+            # and the tree place stay); otherwise it is the parent, in the tree as well (the
+            # user's rule, 2026-12-04). The link goes onto the transform the layer uses, 2D
+            # or 3D, whichever of the two rows took the drop.
+            ap_parent.use_comp(comp)
+            if not ap_parent.set_parent(owner, layer):
                 return False
-            ml.getModifierAtIndex(n).param("parent").setDriverParam(ptr, -1, -1, True)
+            if comp is not None and not ap_parent.is_reset(comp, owner):
+                ap_parent.places(comp).pop(owner.getUniqueName(), None)
+                ap_parent.UNLINKED.get(comp.getUniqueName(), set()).discard(owner.getUniqueName())
             return True
 
         def as_image(p):
@@ -3286,9 +3271,9 @@ class Backend(QObject):
             if (e.get("path") or [""])[-1] == "enable3D" and isinstance(eff, Autograph.LayerBase) and e.get("values"):
                 # 2D / 3D only through ap_parent: some orders of switches crash Autograph
                 comp = self._layers_comp()
-                if comp is not None and ap_parent.switch_dimension(comp, eff, bool(e["values"][0])):
-                    miss.append("2D / 3D (3D layers are parented to %s)" % eff.getDisplayName())
-                continue
+                if comp is not None:
+                    ap_parent.switch_dimension(comp, eff, bool(e["values"][0]))
+                    continue
             try:
                 nd = p.numDimensions
                 if "mode" in e and nd > 1 and e["mode"] in _MODES and p.getDimensionMode().value != e["mode"]:
