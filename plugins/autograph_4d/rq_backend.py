@@ -2135,11 +2135,17 @@ class Backend(QObject):
         return (sum(1 for x in sel if isinstance(x, _Comp)), sum(1 for x in sel if isinstance(x, _Out)))
 
     def preset_to_selection(self, name, mode):
-        """An output preset from the Presets panel. "add": a new output on every selected entry,
-        with the preset's settings. "replace": the preset's settings on every selected output.
-        Returns (how many outputs, a message)."""
-        if self._presets.get(name) is None:
-            return 0, "The preset \"%s\" is gone." % name
+        """One output preset from the Presets panel (see presets_to_selection)."""
+        return self.presets_to_selection([name], mode)
+
+    def presets_to_selection(self, names, mode):
+        """Output presets from the Presets panel. "add": a new output for each preset on every
+        selected entry, with the preset's settings, in the order given. "replace": the first
+        preset's settings on every selected output. Returns (how many outputs, a message)."""
+        names = [n for n in names if self._presets.get(n) is not None]
+        if not names:
+            return 0, "The preset is gone."
+        title = "\"%s\"" % names[0] if len(names) == 1 else "%d presets" % len(names)
         sel = self._selected()
         done = []
         if mode == "add":
@@ -2147,15 +2153,19 @@ class Backend(QObject):
             if not comps:
                 return 0, "Select one or more entries in the Render Queue first."
             for c in comps:
-                before = {id(o.file) for o in c.outs}
-                self.addOutput(c.uid)
-                for o in c.outs:
-                    if id(o.file) not in before:
-                        self._guard("applyPreset", self._apply_preset, o, name)
-                        done.append(o)
+                for name in names:
+                    before = {id(o.file) for o in c.outs}
+                    self.addOutput(c.uid)
+                    c = self._by_uid.get(c.uid, c)
+                    for o in c.outs:
+                        if id(o.file) not in before:
+                            self._guard("applyPreset", self._apply_preset, o, name)
+                            done.append(o)
             self._sel = [c.uid for c in comps if c.uid in self._by_uid]
-            text = "\"%s\": a new output on %d entr%s." % (name, len(comps), "y" if len(comps) == 1 else "ies")
+            text = "%s: %s on %d entr%s." % (title, "a new output" if len(names) == 1 else "%d new outputs" % len(names),
+                                             len(comps), "y" if len(comps) == 1 else "ies")
         else:
+            name = names[0]
             outs = [x for x in sel if isinstance(x, _Out)]
             if not outs:
                 return 0, "Select one or more outputs in the Render Queue first."
@@ -2168,8 +2178,31 @@ class Backend(QObject):
         self.detailChanged.emit()
         self._poll()
         if not done:
-            return 0, "No output could take \"%s\"." % name
+            return 0, "No output could take %s." % title
         return len(done), text
+
+    # ---- rectangle selection
+
+    @Slot(bool)
+    def marqueeBegin(self, additive):
+        """A selection rectangle starts; with Ctrl it adds to what is selected."""
+        self._marquee_base = list(self._sel) if additive else []
+
+    @Slot("QVariantList")
+    def marqueeSelect(self, uids):
+        """The rows the rectangle covers right now (row ids, top to bottom)."""
+        base = list(getattr(self, "_marquee_base", []) or [])
+        uids = [int(u) for u in uids or [] if int(u) in self._by_uid]
+        sel = base + [u for u in uids if u not in base]
+        if sel != self._sel:
+            self._sel = sel
+            if uids:
+                self._anchor = uids[-1]
+            self._after_edit()
+
+    @Slot()
+    def marqueeEnd(self):
+        self._marquee_base = []
 
     # ------------------------------------------------------------------ rendering
 

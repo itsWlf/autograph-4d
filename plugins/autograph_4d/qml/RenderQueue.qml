@@ -70,6 +70,56 @@ Rectangle {
 
     function focusList() { list.forceActiveFocus() }
 
+    // ---------------------------------------------------------------- rectangle selection
+    // A press on the empty stretch of a row (right of its name / dropdown) or below the rows may
+    // become a selection rectangle; the rows it covers are sent to the backend on every move.
+    // Positions are in the list's own coordinates.
+    property bool marquee: false
+    property bool marqueeMoved: false
+    property bool marqueeCtrl: false
+    property real mx0: 0
+    property real my0: 0
+    property real mx1: 0
+    property real my1: 0
+
+    function marqueeBegin(item, x, y, ctrl) {
+        var q = item.mapToItem(list, x, y)
+        mx0 = q.x; my0 = q.y; mx1 = q.x; my1 = q.y
+        marqueeCtrl = ctrl
+        marqueeMoved = false
+    }
+
+    function marqueeMove(item, x, y) {
+        var q = item.mapToItem(list, x, y)
+        mx1 = q.x; my1 = q.y
+        if (!marqueeMoved && (Math.abs(mx1 - mx0) > 4 || Math.abs(my1 - my0) > 4)) {
+            marqueeMoved = true
+            marquee = true
+            backend.marqueeBegin(marqueeCtrl)
+        }
+        if (!marquee)
+            return
+        var top = Math.min(my0, my1) + list.contentY
+        var bottom = Math.max(my0, my1) + list.contentY
+        var uids = []
+        for (var i = 0; i < list.count; ++i) {
+            var it = list.itemAtIndex(i)
+            if (it && it.y + it.height >= top && it.y <= bottom)
+                uids.push(it.row.id)
+        }
+        backend.marqueeSelect(uids)
+    }
+
+    // Returns true when a rectangle was drawn (false: the press was a plain click).
+    function marqueeEnd() {
+        var was = marquee
+        if (was)
+            backend.marqueeEnd()
+        marquee = false
+        marqueeMoved = false
+        return was
+    }
+
     // A drag of a row starts. Entries and folders move in the list; an output only moves among its
     // entry's outputs.
     function dragStart(row) {
@@ -593,15 +643,46 @@ Rectangle {
                 }
             }
 
-            // Click below the rows: clear the selection. (Not inside the list: the list takes
-            // the press itself, so an area behind its rows never saw the click.)
+            // Click below the rows: clear the selection; a drag draws a selection rectangle.
+            // (Not inside the list: the list takes the press itself, so an area behind its rows
+            // never saw the click.)
             MouseArea {
+                id: listEmpty
+                objectName: "rqListEmpty"
                 x: list.x
                 y: list.y + Math.max(0, Math.min(list.height, list.contentHeight - list.contentY))
                 width: list.width
                 height: Math.max(0, list.y + list.height - y)
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onPressed: { root.focusList(); root.backend.clearSelection() }
+                preventStealing: true
+                onPressed: function(mouse) {
+                    root.focusList()
+                    if (mouse.button === Qt.RightButton)
+                        root.backend.clearSelection()
+                    else
+                        root.marqueeBegin(listEmpty, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
+                }
+                onPositionChanged: function(mouse) { if (pressed && (pressedButtons & Qt.LeftButton)) root.marqueeMove(listEmpty, mouse.x, mouse.y) }
+                onReleased: function(mouse) {
+                    if (mouse.button !== Qt.LeftButton)
+                        return
+                    if (!root.marqueeEnd() && !root.marqueeCtrl)
+                        root.backend.clearSelection()
+                }
+                onCanceled: root.marqueeEnd()
+            }
+
+            Rectangle {
+                objectName: "rqMarquee"
+                visible: root.marquee
+                x: list.x + Math.max(0, Math.min(root.mx0, root.mx1))
+                y: list.y + Math.max(0, Math.min(root.my0, root.my1))
+                width: Math.max(0, Math.min(list.width, Math.max(root.mx0, root.mx1)) - (x - list.x))
+                height: Math.max(0, Math.min(list.height, Math.max(root.my0, root.my1)) - (y - list.y))
+                color: Qt.rgba(0.23, 0.5, 0.85, 0.18)
+                border.width: 1
+                border.color: root.tabOnColor
+                z: 3
             }
 
             UICore.Text {

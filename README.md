@@ -53,7 +53,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - **Shapes**: the folders, shapes, fills and strokes of a Shapes generator are listed below Source and in the Properties, each with an on / off button; a plus on every folder adds to it with Autograph's own list.
 - **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click shows several at once). Several selected layers are edited together.
 - Keyframe button, unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
-- Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter.
+- Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter. With several values selected, the entry runs on all of them.
 - Presets for layers and effects (also from a star on each generator's and modifier's own row), a colour picker, and custom tabs and parameters on compositions.
 - Tabs for every kind of object: a camera has Camera, Transform, Time; a light Light, Transform, Shadow, Environment, Time; a mesh Mesh, Transform, Material, Time; a media file Source, Video, Aspect.
 - Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.
@@ -75,7 +75,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 ![Render Queue panel](readme_assets/render-queue.png)
 
-- Entries, their outputs, and folders in one list. Drag to reorder, Ctrl + drag to duplicate. Markers decide what renders.
+- Entries, their outputs, and folders in one list. Drag to reorder, Ctrl + drag to duplicate, drag a rectangle to select. Markers decide what renders.
 - File name pattern, path and container per output, with Format and Output settings and presets.
 - Render, quick render and cancel, with progress.
 - A Parameters tab for compositions that have custom parameters.
@@ -85,7 +85,8 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 ![Sources panel](readme_assets/sources.png)
 
 - The project's items as a tree with folders, in an order of your own that is saved with the project.
-- Make one composition per selected source, one composition from the whole selection, or one from the passes of a multi-layer EXR. Add compositions to the render queue.
+- Make one composition per selected source or composition, one composition from the whole selection, or one from the passes of a multi-layer EXR. Add compositions to the render queue.
+- With several items selected, the composition button makes one composition from them (layers in the order of the rows) and the folder button puts them into a new folder; "Add to New Folder" is also in the right-click menu.
 - Import with the same kinds as the Project panel, image sequences included.
 - Filters by name and type, and "Show Only This Folder" with back and forward.
 
@@ -95,6 +96,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - In each, a Favorited folder (click a preset's star), an All folder (for generators and modifiers sorted like Autograph's Generators and Modifiers menus, with their icons), and folders of your own: drag presets in, they stay everywhere else too.
 - Double-click a preset to use it: an output on the selected Render Queue entries, a layer on top of the open composition, a generator or modifier on the value selected in Attributes. Presets that do not fit that value are drawn darker. Right-click for more (layers into the compositions selected in Sources at the top, the bottom or a given layer number).
 - Drag a generator or modifier preset onto an input in Attributes, or among a layer's modifier tags; drag a layer preset onto the Outliner.
+- Select several presets (Ctrl, Shift or a rectangle) to use them together: modifiers as a stack, layers as several layers, render presets as several outputs.
 
 The Attributes panel's modifier tags can also be dragged sideways to change the order the modifiers are applied in.
 

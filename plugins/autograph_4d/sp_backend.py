@@ -970,13 +970,72 @@ class Backend(QObject):
 
     @Slot(result=int)
     def newFolder(self):
-        """Make a folder in the selected folder. Returns its row id (0 on failure), as the next
-        two do."""
+        """The folder button. With several items selected: a new folder that holds them (see
+        folderFromSelection). Else an empty folder in the selected folder. Returns its row id
+        (0 on failure), as the next two do."""
+        if len(self._top_most(self._sel)) > 1:
+            return self.folderFromSelection()
         return self._guard("new folder", self._create, "folder") or 0
 
     @Slot(result=int)
+    def folderFromSelection(self):
+        """"Add to New Folder": a new folder where the first selected item is, with every
+        selected item moved into it, in the order of the rows. Returns the folder's row id."""
+        items = self._top_most(self._sel)
+        project = Autograph.app.getActiveProject()
+        if project is None or not items:
+            return 0
+        if not self._native() or any(not it.ptr for it in items):
+            self.message.emit("Moving items into a folder needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+            return 0
+        first = items[0]
+        made = []
+
+        def run():
+            parent = project.getItemByName(first.parent) if first.parent else None
+            folder = project.createFolder(parent, True)
+            u = folder.getUniqueName()
+            made.append(u)
+            # the folder takes the first item's place in the panel's order
+            order = [x for x in (self._order.get(first.parent) or []) if x != u]
+            order += [k.u for k in self._children(first.parent) if k.u != u and k.u not in order]
+            order.insert(order.index(first.u) if first.u in order else len(order), u)
+            self._order[first.parent] = order
+            self._kids = None
+            self._py_sig = None
+            self._refresh(project, force=True)
+            if u in self._items:
+                self._place(items, u, None, False)
+        self._guard("folder from selection", self._macro, project, "Add to new folder", run)
+        self._py_sig = None
+        self._refresh(project, force=True)
+        it = self._items.get(made[0]) if made else None
+        if it is None:
+            return 0
+        self._expanded.add(it.u)
+        self._set_sel([it.uid])
+        self._refresh_rows()
+        self.changed.emit()
+        self.renameRequested.emit(it.uid)
+        return it.uid
+
+    def _rows_in_order(self):
+        """The selected sources and compositions in the order of the rows (a selected folder
+        stands for what is in it)."""
+        place = {it.uid: k for k, it in enumerate(self._flat)}
+        chosen = self._selection_in_order()
+        return sorted(chosen, key=lambda it: place.get(it.uid, len(place) + chosen.index(it)))
+
+    @Slot(result=int)
     def newComposition(self):
-        """Make a composition in the selected folder."""
+        """The composition button. With several sources / compositions selected: one new
+        composition that holds them as layers, in the order of the rows (the top row is the
+        top layer). Else an empty composition in the selected folder."""
+        if sum(1 for it in self._top_most(self._sel) if not it.folder) > 1:
+            items = self._rows_in_order()
+            if len(items) > 1:
+                self._comp_from(items)
+                return self._sel[-1] if self._sel else 0
         return self._guard("new composition", self._create, "comp") or 0
 
     @Slot(result=int)
@@ -1231,11 +1290,11 @@ class Backend(QObject):
 
     @Slot(result=int)
     def compsFromSelection(self):
-        """One composition per selected source, with the source's name, size, frame rate and
-        duration and the source as its only layer. Returns how many were made."""
+        """One composition per selected source or composition, with its name, size, frame rate
+        and duration and the item as its only layer. Returns how many were made."""
         project = Autograph.app.getActiveProject()
-        sources = [it for it in self._top_most(self._sel) if not it.folder and not it.comp]
-        # a selected folder stands for the sources in it
+        sources = [it for it in self._top_most(self._sel) if not it.folder]
+        # a selected folder stands for the sources in it (not for its compositions)
         for folder in [it for it in self._top_most(self._sel) if it.folder]:
             stack = list(self._children(folder.u))
             while stack:
@@ -1245,7 +1304,7 @@ class Backend(QObject):
                 elif not k.comp and k not in sources:
                     sources.append(k)
         if project is None or not sources:
-            self.message.emit("Select one or more sources (footage) first.")
+            self.message.emit("Select one or more sources or compositions first.")
             return 0
         made = []
         used = {}       # folder -> names given in this run
@@ -1265,7 +1324,9 @@ class Backend(QObject):
                 comp.addLayer(layer, True)
                 layer.setDisplayName(it.name)
                 w, h, fps, secs = self._specs(it, pyitem, layer)
-                self._shape(comp, w, h, fps, self._seconds(self._col(it, "Duration"), fps if fps > 0 else float(comp.framerate)))
+                if not it.comp:
+                    secs = self._seconds(self._col(it, "Duration"), fps if fps > 0 else float(comp.framerate))
+                self._shape(comp, w, h, fps, secs)
                 made.append(comp_item.getUniqueName())
                 self._behind(it, made[-1])      # the composition right behind its source
         self._guard("compositions from sources", self._macro, project, "Compositions from sources", run)
@@ -1279,8 +1340,12 @@ class Backend(QObject):
         """One composition that holds every selected source and composition as a layer, in
         the order they were selected: the first one is the top layer. Size and frame rate are
         the first one's, the duration the longest one's. Returns the number of layers."""
+        return self._comp_from(self._selection_in_order())
+
+    def _comp_from(self, items):
+        """One composition with these sources and compositions as its layers, the first one
+        on top. The composition ends up selected. Returns the number of layers."""
         project = Autograph.app.getActiveProject()
-        items = self._selection_in_order()
         if project is None or not items:
             self.message.emit("Select the sources and compositions that should go into the composition first.")
             return 0
@@ -1510,7 +1575,7 @@ class Backend(QObject):
         for a side list. uid 0 = the empty area: only what makes or imports something."""
         it = self._by_uid.get(uid)
         sel = self._top_most(self._sel) if it is not None else []
-        n_src = sum(1 for k in sel if not k.folder and not k.comp)
+        n_src = sum(1 for k in sel if not k.folder)      # sources and compositions
         n_fold = sum(1 for k in sel if k.folder)
         out = []
 
@@ -1537,6 +1602,7 @@ class Backend(QObject):
                 add("open", "Open in Timeline")
             if it.folder:
                 add("enter", "Show Only This Folder")
+            add("toFolder", "Add to New Folder")
             add("rename", "Rename")
             if any(not k.folder for k in sel):
                 add("duplicate", "Duplicate")
@@ -1575,11 +1641,13 @@ class Backend(QObject):
         elif action == "remove":
             self.removeSelected()
         elif action == "newComp":
-            self.newComposition()
+            self._guard("new composition", self._create, "comp")
         elif action == "newAudio":
             self.newAudioMix()
         elif action == "newFolder":
-            self.newFolder()
+            self._guard("new folder", self._create, "folder")
+        elif action == "toFolder":
+            self.folderFromSelection()
         elif action == "import":
             self.importFiles()
         elif action.startswith("import:"):

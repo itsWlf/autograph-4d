@@ -2531,10 +2531,73 @@ class Backend(QObject):
         self._guard("valueMenu", run)
         return out
 
+    # the entries of the value menu that go to every selected value when the row that was
+    # clicked is one of several selected ones (the others act on that row alone)
+    MENU_MULTI = ("reset", "paste", "pasteshared", "pastelink", "unlink", "unshare", "key", "clearanim",
+                  "clearmods", "expose", "remove", "reveal")
+
+    def _menu_rows(self, rid, arg):
+        """The rows an entry of the value menu acts on: the clicked one, and with it every
+        other selected value that offers the same entry right now."""
+        rids = [rid]
+        if rid in self._sel_rows and len(self._sel_rows) > 1 and arg in self.MENU_MULTI:
+            for r in self._sel_rows:
+                if r != rid and any(e["arg"] == arg and e["enabled"] for e in self.valueMenu(r)):
+                    rids.append(r)
+        return rids
+
     @Slot(int, str)
     def menuAction(self, rid, arg):
         """Run the entry of a value's right-click menu that was chosen (the args are the ones
-        valueMenu gave)."""
+        valueMenu gave). When the row is one of several selected values, the entry runs on
+        every selected value that offers it, as one undo step."""
+        rids = self._menu_rows(rid, arg)
+        if len(rids) == 1:
+            self._menu_action(rid, arg)
+            return
+        if arg == "remove":
+            self.removeParams(rids)
+            return
+        if arg == "reveal":
+            self._reveal_rows(rids)
+            return
+        if arg == "key":
+            # all of them end up like the clicked one: with a keyframe here, or without
+            on = self._rows_by_id[rid].state.get("key", 0) == 2
+            rids = [r for r in rids if (self._rows_by_id[r].state.get("key", 0) == 2) == on]
+        own = self._begin_macro("%s (%d values)" % (self.MENU_TITLES.get(arg, "Edit"), len(rids)))
+        try:
+            for r in rids:
+                self._menu_action(r, arg)
+        finally:
+            if own:
+                self._end_macro()
+
+    MENU_TITLES = {"reset": "Reset", "paste": "Paste", "pasteshared": "Paste as shared", "pastelink": "Link",
+                   "unlink": "Unlink", "unshare": "Unshare", "key": "Keyframe", "clearanim": "Remove animation",
+                   "clearmods": "Remove modifiers", "expose": "Expose"}
+
+    def _reveal_rows(self, rids):
+        """Show in timeline, for several values: all their rows are revealed and selected."""
+        if self._tl is None:
+            return
+
+        def run():
+            rows = []
+            for r in rids:
+                row = self._rows_by_id.get(r)
+                if row is None or row.kind != "value" or not row.params or not _alive(row.params[0]):
+                    continue
+                sd = row.static.get("subDim")
+                trow = self._tl.getRow(row.params[0], sd if sd is not None else 0)
+                self._tl.revealItem(trow)
+                rows.append(trow)
+            if rows:
+                self._tl.setSelectedRows(rows)
+        self._guard("reveal", run)
+
+    def _menu_action(self, rid, arg):
+        """One entry of the value menu on one row."""
         row = self._rows_by_id.get(rid)
         if row is not None and arg == "remove" and row.static.get("customTab"):
             self.removeParam(rid)
@@ -3552,6 +3615,18 @@ class Backend(QObject):
                 return info
         return None
 
+    def _preset_infos(self, refs_text, row, kind):
+        """Every preset of a drag's data that fits this input, in the drag's order. A generator
+        input takes one generator, so only the first fitting one; modifiers stack."""
+        import ap_live
+        pp = ap_live.get("presets")
+        out = []
+        for r in str(refs_text or "").splitlines():
+            info = pp._by_ref.get(r.strip()) if pp is not None else None
+            if info is not None and info not in out and self._preset_fits_row(info, row, kind):
+                out.append(info)
+        return out[:1] if kind == "gen" else out
+
     def _row_slot_type(self, row, dim=0):
         p = self._slot_param(row)
         if p is None:
@@ -3578,7 +3653,7 @@ class Backend(QObject):
     def presetFits(self, rid, kind, refs_text):
         """For a drop area: whether a preset dragged from the Presets panel fits this value's
         generator ("gen") or modifier ("mod") input. The drag is refused when it does not."""
-        return self._preset_fits_row(self._preset_info(refs_text), self._rows_by_id.get(int(rid)), kind)
+        return bool(self._preset_infos(refs_text, self._rows_by_id.get(int(rid)), kind))
 
     @Slot(int, int, str, str, int)
     def dropPreset(self, rid, dim, kind, refs_text, index):
@@ -3587,21 +3662,21 @@ class Backend(QObject):
         QTimer.singleShot(0, lambda: self._guard("dropPreset", self._drop_preset, int(rid), int(dim), kind, refs_text, int(index)))
 
     def _drop_preset(self, rid, dim, kind, refs_text, index):
-        info = self._preset_info(refs_text)
         row = self._rows_by_id.get(rid)
-        if not self._preset_fits_row(info, row, kind):
+        presets = [self._presets.get(i["pid"]) for i in self._preset_infos(refs_text, row, kind)]
+        presets = [p for p in presets if p is not None]
+        if not presets:
             self.message.emit("This preset does not fit %s." % (row.static.get("label", "this value") if row else "this value"))
             return
-        preset = self._presets.get(info["pid"])
-        if preset is None:
-            return
-        own = self._begin_macro("Apply preset %s" % preset["name"])
+        own = self._begin_macro("Apply preset %s" % presets[0]["name"] if len(presets) == 1 else "Apply %d presets" % len(presets))
         try:
-            done, miss = self._apply_effect_preset(row, dim, preset, kind, index)
+            # several modifiers: a stack in the drag's order, from where the drop was
+            for k, preset in enumerate(presets):
+                done, miss = self._apply_effect_preset(row, dim, preset, kind, index + k if index >= 0 else -1)
+                self._report_preset(preset, done, miss)
         finally:
             if own:
                 self._end_macro()
-        self._report_preset(preset, done, miss)
         self._structural_edit()
         self._poll()
 
@@ -3658,31 +3733,50 @@ class Backend(QObject):
         return done, miss
 
     def apply_preset_to_selection(self, pid):
-        """The Presets panel's double click on a generator / modifier preset: onto every
-        selected value it fits. Returns (how many values, a message)."""
-        preset = self._presets.get(pid)
-        info = None
+        """One generator / modifier preset onto every selected value it fits (see below)."""
+        return self.apply_presets_to_selection([pid])
+
+    def apply_presets_to_selection(self, pids):
+        """The Presets panel's double click on generator / modifier presets: onto every
+        selected value they fit. Several modifier presets become a stack, in the order given;
+        of several generator presets only the first one that fits a value is used on it (an
+        input has one generator). Returns (how many values, a message)."""
         import ap_live
         pp = ap_live.get("presets")
-        if pp is not None:
-            info = pp._by_ref.get("a:%d" % pid)
-        if preset is None or info is None:
+        pairs = []
+        for pid in pids:
+            preset = self._presets.get(pid)
+            info = pp._by_ref.get("a:%d" % pid) if pp is not None else None
+            if preset is not None and info is not None and info["cat"] in ("gen", "mod"):
+                pairs.append((preset, info))
+        if not pairs:
             return 0, "This preset is gone."
-        rows = [self._rows_by_id.get(r) for r in self._sel_rows]
-        rows = [r for r in rows if self._preset_fits_row(info, r, info["cat"])]
-        if not rows:
+        title = "\"%s\"" % pairs[0][0]["name"] if len(pairs) == 1 else "%d presets" % len(pairs)
+        plan = []       # (row, [(preset, info)]) for every selected value that takes any of them
+        for rid in self._sel_rows:
+            row = self._rows_by_id.get(rid)
+            fits = [(p, i) for p, i in pairs if self._preset_fits_row(i, row, i["cat"])]
+            gens = [x for x in fits if x[1]["cat"] == "gen"][:1]
+            fits = gens + [x for x in fits if x[1]["cat"] == "mod"]
+            if fits:
+                plan.append((row, fits))
+        if not plan:
             if not self._sel_rows:
                 return 0, "Select a value in the Attributes panel first (click its name)."
-            return 0, "\"%s\" does not fit the selected value." % preset["name"]
+            return 0, "%s %s not fit the selected value%s." % (title, "does" if len(pairs) == 1 else "do",
+                                                              "" if len(self._sel_rows) == 1 else "s")
         count, miss = [0], []
 
         def run():
-            own = self._begin_macro("Apply preset %s" % preset["name"])
+            own = self._begin_macro("Apply preset %s" % pairs[0][0]["name"] if len(pairs) == 1 else "Apply %d presets" % len(pairs))
             try:
-                for r in rows:
-                    d, m = self._apply_effect_preset(r, 0, preset, info["cat"], -1)
-                    count[0] += 1 if d else 0
-                    miss.extend(m)
+                for row, fits in plan:
+                    got = 0
+                    for preset, info in fits:
+                        d, m = self._apply_effect_preset(row, 0, preset, info["cat"], -1)
+                        got += 1 if d else 0
+                        miss.extend(m)
+                    count[0] += 1 if got else 0
             finally:
                 if own:
                     self._end_macro()
@@ -3691,9 +3785,9 @@ class Backend(QObject):
         self._structural_edit()
         self._poll()
         if not total:
-            return 0, "\"%s\" could not be applied." % preset["name"]
-        names = ", ".join(r.static.get("label", "") for r in rows[:3])
-        text = "\"%s\" applied to %s." % (preset["name"], names)
+            return 0, "%s could not be applied." % title
+        names = ", ".join(r.static.get("label", "") for r, _ in plan[:3]) + (" and %d more" % (len(plan) - 3) if len(plan) > 3 else "")
+        text = "%s applied to %s." % (title, names)
         if miss:
             text += " Missing: %s." % ", ".join(sorted(set(miss))[:5])
         return total, text

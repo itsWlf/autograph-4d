@@ -57,6 +57,8 @@ Item {
     }
 
     // Click selects (Ctrl / Shift extend); dragging an entry or folder moves the selection.
+    // A drag that starts on the empty stretch of the row (right of the name / dropdown) draws a
+    // selection rectangle instead.
     MouseArea {
         id: area
         anchors.fill: parent
@@ -64,9 +66,14 @@ Item {
         preventStealing: true
         property real pressY: 0
         property bool moved: false
+        property bool band: false
         onPressed: function(mouse) {
             moved = false
             pressY = mouse.y
+            band = mouse.button === Qt.LeftButton && !!content.item && content.item.handleEnd !== undefined
+                   && mouse.x > content.item.handleEnd + 4 * r.u
+            if (band)
+                r.panel.marqueeBegin(area, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
             r.panel.focusList()
             if (mouse.button === Qt.RightButton) {
                 if (!r.selected)
@@ -89,6 +96,10 @@ Item {
         onPositionChanged: function(mouse) {
             if (!(pressedButtons & Qt.LeftButton))
                 return
+            if (band) {
+                r.panel.marqueeMove(area, mouse.x, mouse.y)
+                return
+            }
             if (!moved && Math.abs(mouse.y - pressY) > 6 * r.u) {
                 moved = true
                 r.panel.dragStart(r.row)
@@ -100,13 +111,28 @@ Item {
         }
         onReleased: function(mouse) {
             var plain = !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
-            if (moved) {
+            var drawn = band && r.panel.marqueeEnd()
+            band = false
+            if (drawn) {
+                // a rectangle was drawn: the selection is what it covered
+            } else if (moved) {
                 r.panel.dragDropped((mouse.modifiers & Qt.ControlModifier) !== 0)
             } else if (mouse.button === Qt.LeftButton) {
+                // The composition dropdown: a plain click opens its list. A selection this row
+                // is part of is kept: the choice then goes to all of it.
+                var box = r.kind === "comp" && plain && content.item ? content.item.boxItem : null
+                var onBox = false
+                if (box) {
+                    var qb = area.mapToItem(box, mouse.x, mouse.y)
+                    onBox = qb.x >= 0 && qb.x <= box.width && qb.y >= 0 && qb.y <= box.height
+                }
                 if (pendingToggle)
                     r.backend.select(r.row.id, true, false)
-                else if (pendingSingle)
+                else if (pendingSingle && !onBox)
                     r.backend.select(r.row.id, false, false)   // click on one of several selected rows
+                if (onBox)
+                    r.panel.openList(box, r.backend.compositions, r.st.compId,
+                                     function(id) { r.backend.setComposition(r.row.id, id) })
                 // Quick output: a plain click on the file name opens the file dialog.
                 var name = r.kind === "out" && plain && content.item ? content.item.nameItem : null
                 if (name) {
@@ -119,7 +145,7 @@ Item {
             pendingToggle = false
             moved = false
         }
-        onCanceled: { moved = false; pendingSingle = false; pendingToggle = false; r.panel.dragging = false }
+        onCanceled: { moved = false; band = false; pendingSingle = false; pendingToggle = false; r.panel.dragging = false; r.panel.marqueeEnd() }
         onDoubleClicked: if (r.kind === "folder") r.panel.openRename(r, r.st.name, function(text) { r.backend.renameFolder(r.row.id, text) })
     }
 
@@ -187,6 +213,8 @@ Item {
     Component {
         id: compComp
         RowLayout {
+            readonly property real handleEnd: compBox.x + compBox.width
+            property alias boxItem: compBox
             spacing: 4 * r.u
             Item { Layout.preferredWidth: 2 * r.u + r.depth * 16 * r.u }
             Chevron {
@@ -229,16 +257,8 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     enabled: false
                 }
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: {
-                        // keep a selection this row is part of: the choice then goes to all of it
-                        if (!r.selected)
-                            r.backend.select(r.row.id, false, false)
-                        r.panel.openList(compBox, r.backend.compositions, r.st.compId,
-                                         function(id) { r.backend.setComposition(r.row.id, id) })
-                    }
-                }
+                // no mouse area of its own: the row's area opens the list on a click (see
+                // there), so that a drag can start on the dropdown too
             }
             Item { Layout.fillWidth: true; Layout.minimumWidth: 4 * r.u }
             Rectangle {
@@ -267,6 +287,7 @@ Item {
         id: outComp
         RowLayout {
             property alias nameItem: nameText
+            readonly property real handleEnd: pathBtn.x + pathBtn.width
             spacing: 4 * r.u
             Item { Layout.preferredWidth: 4 * r.u + r.depth * 8 * r.u }
             // Quick output: the file name. A click picks folder and name in a file dialog (the
@@ -362,6 +383,7 @@ Item {
     Component {
         id: folderComp
         RowLayout {
+            readonly property real handleEnd: folderName.x + Math.min(folderName.width, folderName.implicitWidth)
             spacing: 4 * r.u
             Item { Layout.preferredWidth: 2 * r.u }
             Chevron {
@@ -375,6 +397,7 @@ Item {
                 Layout.leftMargin: 4 * r.u
             }
             UICore.Text {
+                id: folderName
                 text: r.st.name ? r.st.name : ""
                 elide: Text.ElideRight
                 Layout.leftMargin: 4 * r.u

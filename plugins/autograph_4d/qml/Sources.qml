@@ -368,15 +368,15 @@ Rectangle {
             width: parent.width - 8 * root.u
             height: 28 * root.u
             spacing: 3 * root.u
-            BarButton { objectName: "spNewComp"; iconPath: "Medias_Types/Composition"; tip: "New composition"; onClicked: root.backend.newComposition() }
+            BarButton { objectName: "spNewComp"; iconPath: "Medias_Types/Composition"; tip: "New composition\nWith several sources / compositions selected: one composition\nthat holds them as layers, in the order of the rows"; onClicked: root.backend.newComposition() }
             BarButton { objectName: "spNewAudio"; iconPath: "ProjectWindow/AudioMix_FullWhite"; tip: "New audio mix"; onClicked: root.backend.newAudioMix() }
             BarButton {
                 objectName: "spCompsFromSources"
                 iconPath: "ProjectWindow/Composition_and_Audio_Mix"
-                tip: "New compositions from the selected sources: one composition per source,\nwith its name, size, frame rate and duration"
+                tip: "New compositions from the selected sources and compositions: one composition\nfor each, with its name, size, frame rate and duration"
                 onClicked: root.backend.compsFromSelection()
             }
-            BarButton { objectName: "spNewFolder"; iconPath: "General/NewFolder.svg"; tip: "New folder"; onClicked: root.backend.newFolder() }
+            BarButton { objectName: "spNewFolder"; iconPath: "General/NewFolder.svg"; tip: "New folder\nWith several items selected: they are put into the new folder"; onClicked: root.backend.newFolder() }
             Item { Layout.preferredWidth: 6 * root.u }
             Rectangle {
                 id: importButton

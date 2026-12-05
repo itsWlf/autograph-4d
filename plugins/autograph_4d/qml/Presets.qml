@@ -720,14 +720,89 @@ Rectangle {
         }
     }
 
-    // below the presets: a click clears the selection
+    // ---------------------------------------------------------------- rectangle selection
+    // A press beside a preset's icon and name, or below the presets, may become a selection
+    // rectangle (the Sources panel's mechanics). Without a move it is a click: on a row it
+    // selects that preset, below the rows it clears the selection.
+    property bool marquee: false
+    property bool marqueeMoved: false
+    property bool marqueeCtrl: false
+    property bool marqueeShift: false
+    property int marqueeRow: -1
+    property real mx0: 0
+    property real my0: 0
+    property real mx1: 0
+    property real my1: 0
+
+    function marqueeBegin(item, x, y, modifiers, rowId) {
+        var q = item.mapToItem(root, x, y)
+        mx0 = q.x; my0 = q.y; mx1 = q.x; my1 = q.y
+        marqueeCtrl = (modifiers & Qt.ControlModifier) !== 0
+        marqueeShift = (modifiers & Qt.ShiftModifier) !== 0
+        marqueeRow = rowId
+        marqueeMoved = false
+        focusItems()
+    }
+
+    function marqueeMove(item, x, y) {
+        var q = item.mapToItem(root, x, y)
+        mx1 = q.x; my1 = q.y
+        if (!marqueeMoved && (Math.abs(mx1 - mx0) > 4 || Math.abs(my1 - my0) > 4)) {
+            marqueeMoved = true
+            marquee = true
+            backend.marqueeBegin(marqueeCtrl)
+        }
+        if (!marquee)
+            return
+        var top = Math.min(my0, my1) - items.y + items.contentY
+        var bottom = Math.max(my0, my1) - items.y + items.contentY
+        var uids = []
+        for (var i = 0; i < items.count; ++i) {
+            var it = items.itemAtIndex(i)
+            if (it && it.y + it.height >= top && it.y <= bottom)
+                uids.push(it.row.id)
+        }
+        backend.marqueeSelect(uids)
+    }
+
+    function marqueeEnd() {
+        if (marquee)
+            backend.marqueeEnd()
+        else if (marqueeRow >= 0)
+            backend.selectItem(marqueeRow, marqueeCtrl, marqueeShift)
+        else if (!marqueeCtrl)
+            backend.clearSelection()
+        marquee = false
+        marqueeMoved = false
+        marqueeRow = -1
+    }
+
+    // below the presets: a click clears the selection, a drag draws the rectangle
     MouseArea {
+        id: itemsEmpty
         objectName: "ppItemsEmpty"
         x: items.x
         y: items.y + Math.max(0, Math.min(items.height, items.contentHeight - items.contentY))
         width: items.width
         height: Math.max(0, items.y + items.height - y)
-        onPressed: { root.focusItems(); root.backend.clearSelection() }
+        preventStealing: true
+        onPressed: function(mouse) { root.marqueeBegin(itemsEmpty, mouse.x, mouse.y, mouse.modifiers, -1) }
+        onPositionChanged: function(mouse) { if (pressed) root.marqueeMove(itemsEmpty, mouse.x, mouse.y) }
+        onReleased: root.marqueeEnd()
+        onCanceled: root.marqueeEnd()
+    }
+
+    Rectangle {
+        objectName: "ppMarquee"
+        visible: root.marquee
+        x: Math.max(items.x, Math.min(root.mx0, root.mx1))
+        y: Math.max(items.y, Math.min(root.my0, root.my1))
+        width: Math.max(0, Math.max(root.mx0, root.mx1) - x)
+        height: Math.max(0, Math.min(items.y + items.height, Math.max(root.my0, root.my1)) - y)
+        color: Qt.rgba(0.23, 0.5, 0.85, 0.18)
+        border.width: 1
+        border.color: root.markColor
+        z: 3
     }
 
     UICore.Text {
@@ -791,11 +866,41 @@ Rectangle {
                 font.italic: !!r.st.builtin
                 opacity: r.st.dim ? 0.4 : 1
             }
+            // beside the icon and the name: a rectangle selection may start here (a plain
+            // click still selects the preset); right click: the menu
+            MouseArea {
+                id: bandArea
+                objectName: "ppBand_" + r.row.ref
+                anchors.fill: parent
+                anchors.rightMargin: star.width + 6 * root.u
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                preventStealing: true
+                property bool menu: false
+                onPressed: function(mouse) {
+                    menu = mouse.button === Qt.RightButton
+                    if (menu) {
+                        root.focusItems()
+                        root.openItemMenu(bandArea, mouse.x, mouse.y, r.row.id)
+                    } else {
+                        root.marqueeBegin(bandArea, mouse.x, mouse.y, mouse.modifiers, r.row.id)
+                    }
+                }
+                onPositionChanged: function(mouse) { if (pressed && !menu) root.marqueeMove(bandArea, mouse.x, mouse.y) }
+                onReleased: if (!menu) root.marqueeEnd()
+                onCanceled: root.marqueeEnd()
+                onDoubleClicked: function(mouse) {
+                    if (mouse.button === Qt.LeftButton)
+                        root.backend.activate(r.row.id)
+                }
+            }
+            // the icon and the name select and drag
             MouseArea {
                 id: itemArea
                 objectName: "ppItemArea_" + r.row.ref
-                anchors.fill: parent
-                anchors.rightMargin: star.width + 6 * root.u
+                x: 0
+                y: 0
+                height: parent.height
+                width: Math.min(star.x - 6 * root.u, nameText.x + Math.min(nameText.width, nameText.implicitWidth) + 6 * root.u)
                 hoverEnabled: true
                 preventStealing: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton

@@ -23,6 +23,7 @@ owns what it acts on, reached through ap_live:
 Drags out of the panel carry the refs under the mime type PRESET_MIME, one per line.
 """
 import json
+import time
 import os
 import traceback
 
@@ -927,6 +928,40 @@ class Backend(QObject):
     def _sel_infos(self):
         return [self._by_ref[r] for r in self._isel if r in self._by_ref]
 
+    def _listed(self, refs):
+        """These presets in the order the list shows them (what is not shown goes last)."""
+        place = {i["ref"]: k for k, i in enumerate(self._shown_infos())}
+        return sorted(refs, key=lambda r: place.get(r, len(place)))
+
+    def _use_infos(self, info):
+        """What a use of this preset stands for: every selected preset of its category when it
+        is one of several selected ones, in the list's order; else the preset alone."""
+        if info["ref"] in self._isel and len(self._isel) > 1:
+            return [self._by_ref[r] for r in self._listed(self._isel)
+                    if r in self._by_ref and self._by_ref[r]["cat"] == info["cat"]]
+        return [info]
+
+    @Slot(bool)
+    def marqueeBegin(self, additive):
+        """A selection rectangle starts; with Ctrl it adds to what is selected."""
+        self._marquee_base = list(self._isel) if additive else []
+
+    @Slot("QVariantList")
+    def marqueeSelect(self, uids):
+        """The presets the rectangle covers right now (row ids, top to bottom)."""
+        base = list(getattr(self, "_marquee_base", []) or [])
+        refs = [self._uid_ref(int(u)) for u in uids or []]
+        sel = base + [r for r in refs if r and r not in base]
+        if sel != self._isel:
+            self._isel = sel
+            if refs and refs[-1]:
+                self._anchor = refs[-1]
+            self._poll()
+
+    @Slot()
+    def marqueeEnd(self):
+        self._marquee_base = []
+
     @Slot(int, bool, bool)
     def selectItem(self, uid, ctrl, shift):
         ref = self._uid_ref(uid)
@@ -943,6 +978,9 @@ class Backend(QObject):
                 self._isel.append(ref)
             self._anchor = ref
         else:
+            # the first click of a double click on one of several selected presets: activate()
+            # takes the selection back, so that the double click uses all of them
+            self._was_sel = (time.monotonic(), list(self._isel)) if ref in self._isel and len(self._isel) > 1 else None
             self._isel = [ref]
             self._anchor = ref
         self._poll()
@@ -1073,7 +1111,7 @@ class Backend(QObject):
         ref = self._uid_ref(uid)
         if not ref:
             return ""
-        refs = list(self._isel) if ref in self._isel else [ref]
+        refs = self._listed(self._isel) if ref in self._isel else [ref]
         self._drag_refs = refs
         ap_backend.DRAGGED["presets"] = refs
         return "\n".join(refs)
@@ -1135,7 +1173,8 @@ class Backend(QObject):
         if cat == "render":
             rq = ap_live.get("render queue")
             n_c, n_o = rq.preset_targets() if rq is not None else (0, 0)
-            add("rqAdd", "Add to All Selected Queue Items", ICONS + "Params/Add_Element", off=not n_c or many)
+            add("rqAdd", "Add to All Selected Queue Items" + (" (%d Outputs Each)" % len(self._use_infos(info)) if many else ""),
+                ICONS + "Params/Add_Element", off=not n_c)
             add("rqReplace", "Replace Current Selected Outputs", ICONS + "Panels/Presets/Apply_Preset", off=not n_o or many)
         elif cat == "layer":
             comps = self._sources_comps()
@@ -1145,8 +1184,10 @@ class Backend(QObject):
             add("compsBottom", "Add to Bottom of Selected Comps", off=not comps)
             add("compsAt", "Add as Layer # of Selected Comps…", off=not comps)
         else:
-            fits = bool(self._compat) and not self._dimmed(info)
-            add("apply", "Apply to Selected Value", ICONS + "Panels/Presets/Apply_Preset", off=not fits or many)
+            use = self._use_infos(info) if cat == "mod" else [info]
+            fits = bool(self._compat) and any(not self._dimmed(i) for i in use)
+            add("apply", "Apply to Selected Value" if len(use) == 1 else "Apply to Selected Value as a Stack (%d)" % len(use),
+                ICONS + "Panels/Presets/Apply_Preset", off=not fits)
         line()
         fav = self._lib.is_fav(ref)
         add("fav", "Remove from Favorites" if fav else "Add to Favorites", _star_url(not fav))
@@ -1187,14 +1228,16 @@ class Backend(QObject):
             self._lib.add_items(int(arg[5:]), [r for r in self._isel if self._by_ref.get(r, {}).get("cat") == info["cat"]])
             self.message.emit("Added to the folder.")
             self._poll()
-        elif arg in ("rqAdd", "rqReplace"):
-            self._use_render(info, "add" if arg == "rqAdd" else "replace")
+        elif arg == "rqAdd":
+            self._use_render(self._use_infos(info), "add")
+        elif arg == "rqReplace":
+            self._use_render([info], "replace")
         elif arg == "layerTop":
-            self._use_layer(info, None, "top")
+            self._use_layer(self._use_infos(info), None, "top")
         elif arg in ("compsTop", "compsBottom"):
-            self._use_layer(info, self._sources_comps(), "top" if arg == "compsTop" else "bottom")
+            self._use_layer(self._use_infos(info), self._sources_comps(), "top" if arg == "compsTop" else "bottom")
         elif arg == "apply":
-            self._use_effect(info)
+            self._use_effect(self._use_infos(info))
 
     @Slot(int, int)
     def addAsLayerNumber(self, uid, number):
@@ -1202,29 +1245,42 @@ class Backend(QObject):
         layer that had it moves down one. Past the last layer: the bottom."""
         info = self._by_ref.get(self._uid_ref(uid))
         if info is not None and info["cat"] == "layer":
-            self._use_layer(info, self._sources_comps(), str(max(1, int(number))))
+            self._use_layer(self._use_infos(info), self._sources_comps(), str(max(1, int(number))))
 
     @Slot(int)
     def activate(self, uid):
-        """A double click: use the preset where it belongs (see the module's docstring)."""
+        """A double click: use the preset where it belongs (see the module's docstring). When
+        it is one of several selected presets, all of them are used: modifiers as a stack,
+        layers as several layers, output presets as several outputs. A generator input takes
+        one generator, so of generators only what fits is used once per value."""
         info = self._by_ref.get(self._uid_ref(uid))
         if info is None:
             return
+        was = getattr(self, "_was_sel", None)
+        if was and time.monotonic() - was[0] < 1.0 and info["ref"] in was[1]:
+            self._isel = [r for r in was[1] if r in self._by_ref]
+            self._poll()
+        self._was_sel = None
+        infos = self._use_infos(info)
         if info["cat"] == "render":
             rq = ap_live.get("render queue")
             n_c, n_o = rq.preset_targets() if rq is not None else (0, 0)
-            self._use_render(info, "add" if n_c or not n_o else "replace")
+            if n_c or not n_o:
+                self._use_render(infos, "add")
+            else:
+                self._use_render([info], "replace")
         elif info["cat"] == "layer":
-            self._use_layer(info, None, "top")
+            self._use_layer(infos, None, "top")
         else:
-            self._use_effect(info)
+            self._use_effect(infos if info["cat"] == "mod" else [info])
 
-    def _use_render(self, info, mode):
+    def _use_render(self, infos, mode):
+        """Output presets onto the Render Queue's selection; several: an output for each."""
         rq = ap_live.get("render queue")
         if rq is None:
             self.message.emit("Open the Render Queue panel first: output presets go to its selection.")
             return
-        done, text = rq.preset_to_selection(info["name"], mode)
+        done, text = rq.presets_to_selection([i["name"] for i in infos], mode)
         self.message.emit(text)
 
     def _open_comp(self):
@@ -1254,13 +1310,17 @@ class Backend(QObject):
         except Exception:
             return []
 
-    def _use_layer(self, info, comps, where):
-        """Make the layer of a layer preset: in the open composition (comps None) or in each of
-        ``comps``, at ``where`` (top, bottom or a layer number)."""
+    def _use_layer(self, infos, comps, where):
+        """Make the layers of layer presets: in the open composition (comps None) or in each of
+        ``comps``, at ``where`` (top, bottom or a layer number). Several presets end up in the
+        list's order, the first one on top."""
         project = self._project()
-        preset = self._ap.get(info["pid"])
-        if project is None or preset is None:
+        infos = [i for i in infos if self._ap.get(i["pid"]) is not None]
+        if project is None or not infos:
             return
+        info = infos[0]
+        # each new layer goes above the one made before it (except at the bottom)
+        todo = [self._ap.get(i["pid"]) for i in (infos if where == "bottom" else reversed(infos))]
         tl = project.getLastFocusedTimelinePanel()
         if comps is None:
             comp = self._open_comp()
@@ -1274,26 +1334,28 @@ class Backend(QObject):
         made, miss = [], []
 
         def run():
-            project.beginUndoMacro("Add layer preset %s" % info["name"])
+            project.beginUndoMacro("Add layer preset %s" % info["name"] if len(todo) == 1 else "Add %d layer presets" % len(todo))
             try:
                 for comp in comps:
-                    layer, m = layer_from_preset(project, comp, preset, where, tl, self._keep)
-                    if layer is not None:
-                        made.append((comp, layer))
-                    miss.extend(m)
+                    for preset in todo:
+                        layer, m = layer_from_preset(project, comp, preset, where, tl, self._keep)
+                        if layer is not None:
+                            made.append((comp, layer))
+                        miss.extend(m)
             finally:
                 project.endUndoMacro()
         self._guard("add layer preset", run)
         if made and tl is not None and len(comps) == 1:
             # the new layer is selected, so that the Attributes panel shows it
-            comp, layer = made[0]
+            comp = made[0][0]
             try:
                 if tl.activeComposition is not None and tl.activeComposition.getUniqueName() == comp.getUniqueName():
-                    tl.setSelectedRows([tl.getRow(layer)])
+                    tl.setSelectedRows([tl.getRow(layer) for _, layer in made])
             except Exception:
                 pass
-        text = ("\"%s\" added to %s." % (info["name"], "\"%s\"" % comps[0].getDisplayName() if len(comps) == 1
-                                         else "%d compositions" % len(made))) if made else "The layer could not be made."
+        what = "\"%s\"" % info["name"] if len(todo) == 1 else "%d layers" % len(todo)
+        text = ("%s added to %s." % (what, "\"%s\"" % comps[0].getDisplayName() if len(comps) == 1
+                                     else "%d compositions" % len(comps))) if made else "The layer could not be made."
         if miss:
             seen = []
             for m in miss:
@@ -1302,12 +1364,13 @@ class Backend(QObject):
             text += " Not found: %s." % ", ".join(seen[:5])
         self.message.emit(text)
 
-    def _use_effect(self, info):
+    def _use_effect(self, infos):
+        """Generator / modifier presets onto the values selected in the Attributes panel."""
         b = self._attrs()
         if b is None:
             self.message.emit("Open the Attributes panel and select a value there first.")
             return
-        done, text = b.apply_preset_to_selection(info["pid"])
+        done, text = b.apply_presets_to_selection([i["pid"] for i in infos])
         self.message.emit(text)
 
     # ------------------------------------------------------------------ filters
