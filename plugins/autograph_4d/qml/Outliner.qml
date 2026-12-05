@@ -44,7 +44,32 @@ Rectangle {
 
     readonly property real rowHeight: 28 * u
     readonly property real treeWidth: Math.max(370 * u, Math.min(contentWidth - 120 * u, contentWidth * backend.split))
-    readonly property real switchesWidth: 266 * u       // type, blend icon, blend + opacity, 2D/3D, eye, solo, lock
+    // The sections of a row's tree side (keys, tree, source, settings, switches), in the user's order:
+    // [{id, title, x, width, icon}] in pixels. The one without a width of its own (the tree)
+    // takes what the others leave. secX / secOn: a section's x, and whether it is shown.
+    readonly property var secLayout: {
+        var list = backend.sections, fixed = 0, out = [], x = 0
+        for (var i = 0; i < list.length; ++i)
+            fixed += list[i].width * u
+        for (var k = 0; k < list.length; ++k) {
+            var w = list[k].width > 0 ? Math.round(list[k].width * u) : Math.max(60 * u, treeWidth - fixed)
+            out.push({ id: list[k].id, title: list[k].title, x: x, width: w, icon: list[k].icon, fixedWidth: !list[k].resizable })
+            x += w
+        }
+        return out
+    }
+    function sec(id) {
+        for (var i = 0; i < secLayout.length; ++i)
+            if (secLayout[i].id === id)
+                return secLayout[i]
+        return null
+    }
+    readonly property var secKeys: sec("keys")
+    readonly property var secTree: sec("tree")
+    readonly property var secSource: sec("source")
+    readonly property var secSettings: sec("settings")
+    readonly property var secSwitches: sec("switches")
+    readonly property real barHeight: 20 * u            // the titles of the sections, above the rows
     readonly property real stripX: treeWidth + splitter.width
     readonly property real stripWidth: Math.max(10, contentWidth - stripX)
     readonly property real span: Math.max(0.001, backend.viewEnd - backend.viewStart)
@@ -89,6 +114,7 @@ Rectangle {
     // The middle of a layer's row means "make it a child of this layer", the upper and lower edge
     // "place it above / below"; below the last row is the end of the list.
     function dragMoved(y) {
+        scroller.y = y
         var cy = y + list.contentY
         var i = list.indexAt(10, cy)
         var item = i >= 0 ? list.itemAtIndex(i) : null
@@ -445,7 +471,7 @@ Rectangle {
     function sourceSlotAt(x, y) {
         var i = list.indexAt(10, y + list.contentY)
         var item = i >= 0 ? list.itemAtIndex(i) : null
-        if (!item || !item.isLayer || !item.st.hasSource || !item.sourceSlotItem || !dropLoader.item)
+        if (!item || !item.isLayer || !item.st.hasSource || !item.sourceSlotItem || !item.sourceSlotItem.visible || !dropLoader.item)
             return -1
         var slot = item.sourceSlotItem
         var p = slot.mapFromItem(dropLoader.item, x, y)
@@ -652,8 +678,30 @@ Rectangle {
         Rectangle {
             id: header
             width: parent.width
-            height: 52 * root.u
+            height: 52 * root.u + root.barHeight
             color: root.barColor
+
+            // The titles of the rows' sections: drag to reorder, right click to show or hide.
+            ColumnBar {
+                objectName: "olSections"
+                namePrefix: "ol"
+                y: parent.height - height
+                width: root.treeWidth
+                height: root.barHeight
+                lineColor: root.lineColor
+                columns: root.secLayout
+                resizable: true         // only the sections that say so (Settings)
+                minWidth: 86 * root.u
+                onResized: function(id, width) { root.backend.setSectionWidth(id, width / root.u) }
+                onMoved: function(id, to) { root.backend.moveSection(id, to) }
+                onMenuRequested: function(item, x, y) {
+                    var q = item.mapToItem(header, x, y)
+                    sectionAnchor.x = q.x
+                    sectionAnchor.y = q.y
+                    listPopup.showSticky(sectionAnchor, root.backend.sectionMenu(), function(id) { return root.backend.toggleSection(id) })
+                }
+            }
+            Item { id: sectionAnchor; width: 1; height: 1 }
 
             RowLayout {
                 x: 4 * root.u
@@ -759,8 +807,9 @@ Rectangle {
                 id: ruler
                 objectName: "olRuler"
                 x: root.stripX
+                y: root.barHeight
                 width: root.stripWidth
-                height: parent.height
+                height: parent.height - root.barHeight
                 clip: true
                 readonly property var steps: [0.04, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600]
                 readonly property real step: {
@@ -840,6 +889,8 @@ Rectangle {
             bottomMargin: 0
             model: root.backend.rows
             reuseItems: false
+            // while a drag scrolls the list, the row it started on must stay alive
+            cacheBuffer: scroller.active ? 200000 : 320
             focus: true
             delegate: rowDelegate
             // Keys that Autograph also uses as shortcuts belong to the list while it has the
@@ -962,9 +1013,9 @@ Rectangle {
             readonly property real px: root.tx(root.backend.time)
             visible: px >= 0 && px <= root.stripWidth
             x: root.stripX + px
-            y: 0
+            y: root.barHeight
             width: Math.max(1, Math.round(root.u))
-            height: list.y + list.height
+            height: list.y + list.height - y
             color: root.playheadColor
             Rectangle {
                 x: -3 * root.u
@@ -1094,6 +1145,49 @@ Rectangle {
         }
     }
 
+    // ---------------------------------------------------------------- a drag over one kind of switch
+    // A press on Visible, Solo or Lock switches it; dragging on from there gives the same
+    // switch of every layer the mouse passes the same value. The rows are told to the backend
+    // by index, so rows skipped by a fast move, or scrolled past, are taken too.
+    property int paintIndex: -1
+    property real paintWx: 0
+    property real paintWy: 0
+    function flagPaintBegin(index, uid, flag, modifiers) {
+        scroller.y = list.height / 2
+        if (root.backend.flagPaintBegin(uid, flag, (modifiers & Qt.ControlModifier) !== 0, (modifiers & Qt.AltModifier) !== 0))
+            paintIndex = index
+    }
+    function flagPaintMove(wx, wy) {
+        if (paintIndex < 0)
+            return
+        paintWx = wx
+        paintWy = wy
+        var p = list.mapFromItem(null, wx, wy)
+        scroller.y = p.y
+        var at = list.indexAt(list.contentX + 2, list.contentY + Math.max(0, Math.min(list.height - 1, p.y)))
+        if (at < 0 || at === paintIndex)
+            return
+        root.backend.flagPaintRange(paintIndex + (at > paintIndex ? 1 : -1), at)
+        paintIndex = at
+    }
+    function flagPaintEnd() {
+        paintIndex = -1
+        root.backend.flagPaintEnd()
+    }
+
+    // The list scrolls while a layer or a switch is dragged at its upper or lower edge.
+    AutoScroll {
+        id: scroller
+        list: list
+        active: root.dragging || root.paintIndex >= 0
+        onScrolled: {
+            if (root.dragging)
+                root.dragMoved(scroller.y)
+            else
+                root.flagPaintMove(root.paintWx, root.paintWy)
+        }
+    }
+
     // ---------------------------------------------------------------- one row
     Component {
         id: rowDelegate
@@ -1108,7 +1202,8 @@ Rectangle {
             readonly property bool isLayer: row.kind === "layer"
             readonly property bool selected: !!st.selected
             readonly property Item sourceSlotItem: sourceSlot
-            readonly property real indent: 26 * root.u + row.depth * 18 * root.u
+            // inside the tree section
+            readonly property real indent: 2 * root.u + row.depth * 18 * root.u
             readonly property bool dropHere: (root.dragging || root.extDrag) && root.dropWhere !== "" && root.dropRow === row.id
 
             width: ListView.view ? ListView.view.width : 200
@@ -1152,9 +1247,23 @@ Rectangle {
                     onCanceled: root.marqueeEnd()
                 }
 
-                // key folder
+                // lines between the sections
+                Repeater {
+                    model: root.secLayout.length
+                    Rectangle {
+                        required property int index
+                        visible: index > 0 && r.isLayer
+                        x: root.secLayout[index] ? root.secLayout[index].x : 0
+                        width: 1
+                        height: parent.height
+                        color: "#0a0a0a"
+                    }
+                }
+
+                // section: keys (the key folder)
                 Item {
-                    visible: r.isLayer
+                    visible: r.isLayer && !!root.secKeys
+                    x: root.secKeys ? root.secKeys.x : 0
                     width: 24 * root.u
                     height: parent.height
                     IconBtn {
@@ -1177,7 +1286,13 @@ Rectangle {
                         color: root.barColor
                     }
                 }
-                Rectangle { x: 24 * root.u; width: 1; height: parent.height; color: "#0a0a0a" }
+                // section: tree (lines, arrow, colour dot, name, number)
+                Item {
+                id: treeCell
+                x: root.secTree ? root.secTree.x : 0
+                width: root.secTree ? root.secTree.width : parent.width
+                height: parent.height
+                clip: true
 
                 // tree lines
                 Repeater {
@@ -1187,7 +1302,7 @@ Rectangle {
                         required property var modelData
                         readonly property bool own: index === r.row.lines.length - 1
                         visible: own || !!modelData
-                        x: 26 * root.u + index * 18 * root.u + 8 * root.u
+                        x: 2 * root.u + index * 18 * root.u + 8 * root.u
                         width: 1
                         height: own && r.row.last ? parent.height / 2 : parent.height
                         color: root.lineColor
@@ -1195,7 +1310,7 @@ Rectangle {
                 }
                 Rectangle {
                     visible: r.isLayer && r.row.depth > 0
-                    x: 26 * root.u + (r.row.depth - 1) * 18 * root.u + 8 * root.u
+                    x: 2 * root.u + (r.row.depth - 1) * 18 * root.u + 8 * root.u
                     y: parent.height / 2
                     width: 10 * root.u
                     height: 1
@@ -1302,7 +1417,7 @@ Rectangle {
                 UICore.Text {
                     id: numberText
                     visible: r.isLayer
-                    x: parent.width - root.switchesWidth - width - 6 * root.u
+                    x: parent.width - width - 6 * root.u
                     anchors.verticalCenter: parent.verticalCenter
                     text: r.st.number ? r.st.number : ""
                     // yellow: the layer follows another parent than the one it hangs below
@@ -1323,17 +1438,16 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
                     }
                     HoverHandler { id: numHover }
                 }
-                Row {
-                    visible: r.isLayer
-                    x: parent.width - root.switchesWidth
-                    height: parent.height
-                    spacing: 2 * root.u
-                    Rectangle { width: 1; height: parent.height; color: "#0a0a0a" }
+                }   // treeCell
+
+                // section: source
                     // The layer's source. Click: choose a generator or a project item.
                     // Middle click: what is applied (remove it there).
                     Item {
                         id: sourceSlot
                         objectName: "olSource_" + r.row.uid
+                        visible: r.isLayer && !!root.secSource
+                        x: (root.secSource ? root.secSource.x : 0) + 3 * root.u
                         width: 22 * root.u
                         height: parent.height
                         Rectangle {
@@ -1379,6 +1493,13 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
                             text: "Source: click to choose a generator or a project item\nMiddle click: what is applied\nDrop a source from the Project or Sources panel here to replace it (on every selected layer)"
                         }
                     }
+                // section: settings (blend mode, opacity, 2D / 3D); the opacity box takes the
+                // width the user gives the section
+                Row {
+                    visible: r.isLayer && !!root.secSettings
+                    x: (root.secSettings ? root.secSettings.x : 0) + 4 * root.u
+                    height: parent.height
+                    spacing: 2 * root.u
                     // Blend mode: the icon opens the list. The box beside it shows the mode's name
                     // and the opacity, and edits the opacity (as in the Timeline).
                     IconBtn {
@@ -1395,6 +1516,7 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
                         id: opacityBox
                         objectName: "olOpacity_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(28 * root.u, (root.secSettings ? root.secSettings.width : 158 * root.u) - 58 * root.u)
                         value: r.st.opacity >= 0 ? r.st.opacity : -1
                         label: r.st.blend ? r.st.blend : ""
                         onMoved: function(value) { root.backend.setOpacity(r.row.uid, value) }
@@ -1409,29 +1531,56 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
                         tip: "2D / 3D layer"
                         onClicked: root.backend.toggleFlag(r.row.uid, "threeD")
                     }
-                    Rectangle { width: 1; height: parent.height; color: "#0a0a0a" }
+                }
+                // section: switches (visible, solo, lock)
+                Row {
+                    visible: r.isLayer && !!root.secSwitches
+                    x: (root.secSwitches ? root.secSwitches.x : 0) + 5 * root.u
+                    height: parent.height
+                    spacing: 2 * root.u
                     IconBtn {
                         objectName: "olVisible_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
-                        iconPath: r.st.visible === false ? "Layer/Visibility_OFF" : "Layer/Visibility"
-                        tint: false
-                        tip: "Visible"
-                        onClicked: root.backend.toggleFlag(r.row.uid, "visible")
+                        // a guide layer: yellow, and the eye without its dot (the user's design;
+                        // Autograph's own guide icon is a small eye in a blue frame)
+                        iconPath: r.st.visible === false ? "Layer/Visibility_OFF"
+                                                         : (r.st.guide ? Qt.resolvedUrl("icons/ol_guide.svg") : "Layer/Visibility")
+                        tint: !!r.st.guide
+                        lit: !!r.st.guide
+                        tip: (r.st.guide ? "Guide layer
+Click: hide or show   Alt + click: a normal layer again"
+                                         : "Visible
+Alt + click: guide layer")
+                             + "
+Ctrl + click: the layer's children too
+Drag up or down: the same for the layers there"
+                        paint: true
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "visible", modifiers) }
+                        onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
+                        onPaintEnd: root.flagPaintEnd()
                     }
                     IconBtn {
+                        objectName: "olSolo_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
                         iconPath: r.st.solo ? "Layer/Solo_ON" : "Layer/Solo"
                         tint: false
-                        tip: "Solo"
-                        onClicked: root.backend.toggleFlag(r.row.uid, "solo")
+                        tip: "Solo\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
+                        paint: true
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "solo", modifiers) }
+                        onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
+                        onPaintEnd: root.flagPaintEnd()
                     }
                     IconBtn {
+                        objectName: "olLock_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
                         iconPath: r.st.locked ? "Layer/Lock" : "Layer/Unlock"
                         tint: false
                         opacity: r.st.locked ? 1 : 0.55
-                        tip: "Lock"
-                        onClicked: root.backend.toggleFlag(r.row.uid, "locked")
+                        tip: "Lock\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
+                        paint: true
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "locked", modifiers) }
+                        onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
+                        onPaintEnd: root.flagPaintEnd()
                     }
                 }
             }
@@ -1439,7 +1588,7 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
             // drop mark of a tree drag
             Rectangle {
                 visible: r.dropHere && root.dropWhere !== "into"
-                x: r.indent
+                x: (root.secTree ? root.secTree.x : 0) + r.indent
                 y: root.dropWhere === "before" ? 0 : parent.height - height
                 width: (root.extDrag ? parent.width : root.treeWidth) - x
                 height: Math.max(2, Math.round(2 * root.u))

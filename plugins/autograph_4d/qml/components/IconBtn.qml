@@ -14,6 +14,12 @@ UICore.ToolButton {
     property bool tint: true        // false keeps the icon's own colours
     property bool shown: true       // false keeps the space but hides and disables the button
     signal middleClicked()
+    // paint: the button acts on the press, and a drag from it is reported (window coordinates),
+    // so that a panel can give the same switch of the rows below the same value.
+    property bool paint: false
+    signal paintBegin(int modifiers)
+    signal paintMove(real wx, real wy)
+    signal paintEnd()
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
 
     implicitWidth: 22 * u
@@ -42,5 +48,21 @@ UICore.ToolButton {
         anchors.fill: parent
         acceptedButtons: Qt.MiddleButton
         onClicked: btn.middleClicked()
+    }
+    MouseArea {
+        anchors.fill: parent
+        enabled: btn.paint
+        visible: btn.paint
+        acceptedButtons: Qt.LeftButton
+        preventStealing: true
+        onPressed: function(mouse) { btn.paintBegin(mouse.modifiers) }
+        onPositionChanged: function(mouse) {
+            if (!pressed)
+                return
+            var p = mapToItem(null, mouse.x, mouse.y)
+            btn.paintMove(p.x, p.y)
+        }
+        onReleased: btn.paintEnd()
+        onCanceled: btn.paintEnd()
     }
 }

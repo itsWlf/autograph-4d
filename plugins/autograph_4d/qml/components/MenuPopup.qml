@@ -11,6 +11,7 @@
 //   checked  a check mark at the right edge (a switch that is on, the current one of a set)
 // A list is as wide as its longest label needs (between minWidth and maxWidth).
 // `done(id)` is called with the id of the chosen entry, after everything has closed.
+// showSticky() opens a list of switches that stays open while its entries are clicked.
 //
 // The side list is a popup of its own. A press inside it is "outside" for the list it belongs
 // to, which therefore closes on that press, before the click has arrived: the side list must
@@ -43,7 +44,15 @@ Item {
         mainPopup.entries = entries ? entries : []
         mainPopup.current = current === undefined || current === null ? "" : String(current)
         mainPopup.done = done
+        mainPopup.sticky = false
         mainPopup.open()
+    }
+
+    // A list of switches that stays open: `done(id)` is called on every click and returns the
+    // entries as they are now (with their new check marks). A press outside closes it.
+    function showSticky(item, entries, done) {
+        show(item, entries, "", done, false)
+        mainPopup.sticky = true
     }
 
     // Close the list and its side list.
@@ -175,6 +184,7 @@ Item {
         property string current: ""
         property var done: null
         property bool above: false
+        property bool sticky: false
         readonly property bool icons: menu.hasIcons(entries)
         x: above && parent ? Math.min(0, parent.width - width) : 0
         y: !parent ? 0 : (above ? -height - 2 : parent.height + 2)
@@ -189,6 +199,12 @@ Item {
         // An entry was chosen: close both lists, then tell whoever opened the popup.
         function choose(id) {
             var fn = mainPopup.done
+            if (mainPopup.sticky) {
+                var now = fn ? fn(id) : null
+                if (now)
+                    mainPopup.entries = now
+                return
+            }
             sidePopup.close()
             mainPopup.close()
             if (fn)

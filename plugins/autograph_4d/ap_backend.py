@@ -1838,6 +1838,31 @@ class Backend(QObject):
         self.tabsChanged.emit()
         self._guard("build rows", self._build_rows)
 
+    @Slot("QVariantList")
+    def setTabs(self, tab_ids):
+        """Show exactly these tabs (a drag across the tab bar). At least one stays."""
+        ids = [t["id"] for t in self._tabs]
+        want = [t for t in ids if t in set(tab_ids or [])]
+        if not want or want == [t for t in ids if t in self._active_tabs]:
+            return
+        self._active_tabs = want
+        self.tabsChanged.emit()
+        self._guard("build rows", self._build_rows)
+
+    @Slot(int, "QVariantList")
+    def setNestedTabs(self, rid, tab_ids):
+        """Show exactly these tabs of a tab bar inside the list (a drag across it)."""
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "tabs":
+            return
+        ids = [t["id"] for t in row.static["tabs"]]
+        want = [t for t in ids if t in set(tab_ids or [])]
+        group = row.static["group"]
+        if not want or want == [t for t in ids if t in self._nested.get(group, [])]:
+            return
+        self._nested[group] = want
+        self._apply_visibility(refresh_all=True)
+
     @Slot(int)
     def toggleCollapsed(self, rid):
         """Fold or unfold a group, an effect or a value's rows. The choice is remembered by the
@@ -2322,9 +2347,58 @@ class Backend(QObject):
     def toggleKey(self, rid):
         """The keyframe button: add a keyframe at the current time, or remove the one that is
         there, on every target and every dimension the row stands for."""
+        self._set_key(rid, None)
+
+    @Slot(int, result=bool)
+    def keyPaintBegin(self, rid):
+        """The keyframe button is pressed: toggle it, and remember what it became for the rows
+        the mouse is dragged over next (keyPaintOver). Everything until keyPaintEnd is one undo
+        step. Returns whether the row now has a keyframe at the current time."""
+        self._key_paint = None
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "value" or not row.static.get("canKey"):
+            return False
+        self._begin_macro("Keyframes")
+        self._key_paint = self._set_key(rid, None)
+        return bool(self._key_paint)
+
+    @Slot(int)
+    def keyPaintOver(self, rid):
+        """The drag started on a keyframe button reached this row: give it the same state."""
+        if getattr(self, "_key_paint", None) is None:
+            return
+        row = self._rows_by_id.get(rid)
+        if row is None or row.kind != "value" or not row.static.get("canKey"):
+            return
+        self._set_key(rid, self._key_paint)
+
+    @Slot(int, int)
+    def keyPaintRange(self, first, last):
+        """The drag started on a keyframe button passed the rows first..last of the list (by
+        index, so rows scrolled out of sight count too): every value there that shows a
+        keyframe button gets the same state."""
+        if getattr(self, "_key_paint", None) is None:
+            return
+        rows = self._model.rows
+        lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
+        for r in rows[lo:hi + 1]:
+            if r.kind == "value" and not r.hidden and r.static.get("canKey") and not (r.state or {}).get("gen"):
+                self._set_key(r.id, self._key_paint)
+
+    @Slot()
+    def keyPaintEnd(self):
+        """The drag over the keyframe buttons is over."""
+        self._key_paint = None
+        self._end_macro()
+
+    def _set_key(self, rid, on):
+        """Add (on = True) or remove (False) the keyframe at the current time, or toggle it
+        (None), on every target and every dimension the row stands for. Returns whether there
+        is a keyframe afterwards, None when nothing could be done."""
         row = self._rows_by_id.get(rid)
         if row is None or row.kind != "value":
-            return
+            return None
+        result = [None]
 
         def run():
             params = [p for p in row.params if p is not None and _alive(p)]
@@ -2333,6 +2407,11 @@ class Backend(QObject):
             first = params[0]
             t0 = self._ptime(first)
             on_key = all(first.getCurve(d).hasKeyFrameAtTime(t0) for d in self._dims(row, first))
+            if on is not None:
+                result[0] = bool(on)
+                if on_key == bool(on):
+                    return
+            result[0] = not on_key
             own = self._begin_macro("%s keyframe" % ("Remove" if on_key else "Add"))
             try:
                 for p in params:
@@ -2349,6 +2428,7 @@ class Backend(QObject):
                     self._end_macro()
         self._guard("toggleKey", run)
         self._refresh_one(row)
+        return result[0]
 
     @Slot(int, int)
     def gotoKey(self, rid, direction):

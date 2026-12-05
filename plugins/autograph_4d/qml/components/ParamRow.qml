@@ -161,13 +161,36 @@ Item {
     Component {
         id: tabsComp
         RowLayout {
+            id: ntabRow
             spacing: 2 * d.u
+            // A press shows a tab (Ctrl / Shift: adds or removes it); dragging on from there
+            // takes the tabs up to the mouse along.
+            property var paintBase: []
+            property string paintStart: ""
+            property bool paintAdd: true
+            property bool paintPlain: true
+            function tabIds() { var a = []; for (var i = 0; i < d.row.tabs.length; i++) a.push(d.row.tabs[i].id); return a }
+            function paintTo(id) {
+                var ids = tabIds(), a = ids.indexOf(paintStart), b = ids.indexOf(id)
+                if (a < 0 || b < 0)
+                    return
+                var range = ids.slice(Math.min(a, b), Math.max(a, b) + 1), out = []
+                for (var i = 0; i < ids.length; i++) {
+                    var inRange = range.indexOf(ids[i]) >= 0, was = paintBase.indexOf(ids[i]) >= 0
+                    if (paintPlain ? inRange : (inRange ? paintAdd : was))
+                        out.push(ids[i])
+                }
+                if (out.length === 0)
+                    out = [paintStart]
+                d.backend.setNestedTabs(d.row.id, out)
+            }
             Item { Layout.preferredWidth: 6 * d.u + d.indent }
             Repeater {
                 model: d.row.tabs ? d.row.tabs : []
                 Rectangle {
                     id: ntab
                     required property var modelData
+                    readonly property string tabId: modelData.id
                     readonly property bool on: !!(d.st && d.st.active && d.st.active.indexOf(modelData.id) >= 0)
                     Layout.preferredWidth: ntabText.implicitWidth + 16 * d.u
                     Layout.minimumWidth: 22 * d.u
@@ -185,9 +208,22 @@ Item {
                     }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: function(mouse) {
-                            d.backend.clickNestedTab(d.row.id, ntab.modelData.id,
-                                                     (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0)
+                        preventStealing: true
+                        onPressed: function(mouse) {
+                            var mod = (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0
+                            ntabRow.paintBase = d.st && d.st.active ? d.st.active.slice() : []
+                            ntabRow.paintStart = ntab.tabId
+                            ntabRow.paintPlain = !mod
+                            ntabRow.paintAdd = ntabRow.paintBase.indexOf(ntab.tabId) < 0
+                            d.backend.clickNestedTab(d.row.id, ntab.tabId, mod)
+                        }
+                        onPositionChanged: function(mouse) {
+                            if (!pressed)
+                                return
+                            var p = mapToItem(ntabRow, mouse.x, mouse.y)
+                            var it = ntabRow.childAt(p.x, ntabRow.height / 2)
+                            if (it && it.tabId !== undefined)
+                                ntabRow.paintTo(it.tabId)
                         }
                     }
                 }
@@ -398,10 +434,13 @@ Item {
 
             KeyButton {
                 id: keyBtn
+                objectName: "keyBtn_" + d.row.id
                 Layout.leftMargin: 4
                 shown: !!d.row.canKey && !d.hasGen
                 keyState: d.st && d.st.key ? d.st.key : 0
-                onToggled: d.backend.toggleKey(d.row.id)
+                onPaintBegin: d.panel.keyPaintBegin(d.row.id)
+                onPaintMove: function(wx, wy) { d.panel.keyPaintMove(wx, wy) }
+                onPaintEnd: d.panel.keyPaintEnd()
                 onJump: function(direction) { d.backend.gotoKey(d.row.id, direction) }
             }
 

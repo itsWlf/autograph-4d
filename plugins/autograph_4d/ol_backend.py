@@ -101,6 +101,30 @@ class _Layer:
         self.last = False
 
 
+# The sections of a layer's row on the tree side, in their default order: id, title, width in
+# unscaled pixels (0 = takes what is left), whether it can be hidden, the icon the title bar
+# shows where the title does not fit, and (min, max) width when the user can resize it. The user reorders and hides them in the bar above
+# the rows; Outliner.qml has one block per id in its row (search "section:"). To add one: a
+# line here and a block there.
+SECTIONS = [("keys", "Keys", 25, True, ICONS + "ProjectWindow/Folder", None),
+            ("tree", "Tree", 0, False, "", None),
+            ("source", "Source", 27, True, ICONS + "Medias_Types/Video", None),
+            ("settings", "Settings", 158, True, "", (86, 600)),     # blend mode, opacity (takes the width), 2D / 3D
+            ("switches", "Switches", 80, True, "", None)]           # visible, solo, lock
+
+
+def _guide_param(layer):
+    """The Param that makes a layer a guide layer (shown in the viewer, left out of renders),
+    or None for a layer that has none (only 2D layers have it)."""
+    try:
+        p = layer.param("isGuideLayer")
+        if p is None:
+            p = getattr(layer, "isGuideLayer", None)
+        return p
+    except Exception:
+        return None
+
+
 class Backend(QObject):
     changed = Signal()          # composition, lists, switches of the panel
     timeChanged = Signal()
@@ -140,6 +164,8 @@ class Backend(QObject):
         self._filter = ""
         self._key_only = False
         self._split = 0.36
+        self._sections = [[x[0], True] for x in SECTIONS]     # [id, shown] in the user's order
+        self._sec_widths = {}       # id -> width, for the sections the user resized
         self._tick = 0
         self._scan_at = 0
         self._drag = None
@@ -258,7 +284,8 @@ class Backend(QObject):
     def save_state(self):
         """What the workspace keeps: the divider, and the viewer the panel follows when it
         follows one. (init.py packs this before Autograph gets it: see ap_store.py.)"""
-        state = {"split": self._split}
+        state = {"split": self._split, "sections": [[i, bool(on)] for i, on in self._sections],
+                 "sectionWidths": dict(self._sec_widths)}
         if self._link:
             state["link"] = self._link
         return state
@@ -273,7 +300,87 @@ class Backend(QObject):
             pass
         link = data.get("link")
         self._link = link if isinstance(link, str) and link.strip() and link.isprintable() else ""
+        known = [x[0] for x in SECTIONS]
+        got = []
+        for e in data.get("sections") or []:
+            try:
+                if e[0] in known and e[0] not in [g[0] for g in got]:
+                    got.append([e[0], bool(e[1]) or not self._section(e[0])[3]])
+            except Exception:
+                pass
+        # a section this version has and the saved data has not: shown, right behind the one
+        # it follows by default
+        for k, sid in enumerate(known):
+            if sid not in [g[0] for g in got]:
+                before = [g[0] for g in got]
+                at = before.index(known[k - 1]) + 1 if k > 0 and known[k - 1] in before else len(got)
+                got.insert(at, [sid, True])
+        self._sections = got
+        self._sec_widths = {}
+        widths = data.get("sectionWidths")
+        for sid, w in (widths.items() if isinstance(widths, dict) else []):
+            sec = self._section(sid)
+            try:
+                if sec is not None and sec[5]:
+                    self._sec_widths[sid] = max(sec[5][0], min(sec[5][1], float(w)))
+            except (TypeError, ValueError):
+                pass
         self.changed.emit()
+
+    # ------------------------------------------------------------------ sections of a row
+
+    @staticmethod
+    def _section(sid):
+        return next((x for x in SECTIONS if x[0] == sid), None)
+
+    def _section_list(self):
+        return [{"id": i, "title": self._section(i)[1], "width": self._sec_widths.get(i, self._section(i)[2]),
+                 "icon": self._section(i)[4], "resizable": bool(self._section(i)[5])}
+                for i, on in self._sections if on]
+
+    sections = Property("QVariantList", lambda self: self._section_list(), notify=changed)
+
+    @Slot(result="QVariantList")
+    def sectionMenu(self):
+        """The list behind a right click on the titles above the rows: every section, checked
+        when shown. The tree itself cannot be hidden."""
+        return [{"id": i, "label": self._section(i)[1], "checked": bool(on), "off": not self._section(i)[3]}
+                for i, on in self._sections]
+
+    @Slot(str, result="QVariantList")
+    def toggleSection(self, sid):
+        """Show or hide a section of the rows. Returns the menu as it is now."""
+        for e in self._sections:
+            if e[0] == sid and self._section(sid)[3]:
+                e[1] = not e[1]
+                self.changed.emit()
+        return self.sectionMenu()
+
+    @Slot(str, float)
+    def setSectionWidth(self, sid, width):
+        """The width of a section that can be resized, in unscaled pixels."""
+        sec = self._section(sid)
+        if sec is None or not sec[5]:
+            return
+        w = max(sec[5][0], min(sec[5][1], float(width)))
+        if abs(w - self._sec_widths.get(sid, sec[2])) > 0.5:
+            self._sec_widths[sid] = w
+            self.changed.emit()
+
+    @Slot(str, int)
+    def moveSection(self, sid, to):
+        """Put a section at place `to` among the shown ones."""
+        cur = next((e for e in self._sections if e[0] == sid), None)
+        if cur is None:
+            return
+        shown = [e for e in self._sections if e[1] and e is not cur]
+        hidden = [e for e in self._sections if not e[1] and e is not cur]
+        to = max(0, min(len(shown), int(to)))
+        shown.insert(to, cur)
+        new = shown + hidden
+        if [e[0] for e in new] != [e[0] for e in self._sections]:
+            self._sections = new
+            self.changed.emit()
 
     def save_project(self):
         """What the project file keeps: the tree places that are not the real parents (shared
@@ -892,6 +999,8 @@ class Backend(QObject):
         for flag, pname in FLAGS.items():
             p = layer.param(pname)
             st[flag] = bool(_val(p, False)) if p is not None else None
+        g = _guide_param(layer)
+        st["guide"] = bool(_val(g, False)) if g is not None else False
         return st
 
     def _value_now(self, p, default=None):
@@ -1308,6 +1417,88 @@ class Backend(QObject):
                     p.setValue(not bool(cur), INV, 0, True)
         self._macro("Outliner: " + flag, run)
         self._refresh_rows()
+
+    @Slot(int, str, bool, bool, result=bool)
+    def flagPaintBegin(self, uid, flag, ctrl, alt):
+        """A switch (visible, solo, locked) is pressed. It is switched, on the whole selection
+        when the layer is part of it, with Ctrl also on the children of those layers. Alt on
+        the visible switch makes the layer a (visible) guide layer, or a normal visible one
+        again; a plain press on a guide layer hides or shows it and it stays a guide, as in
+        the Timeline. The switch and its new value are
+        remembered for the rows the mouse is dragged over next (flagPaintRange). Everything
+        until flagPaintEnd is one undo step."""
+        self.flagPaintEnd()
+        L = self._by_uid.get(uid)
+        if L is None or flag not in ("visible", "solo", "locked"):
+            return False
+        cur = bool(_val(L.layer.param(FLAGS[flag]), False))
+        if flag == "visible":
+            g = _guide_param(L.layer)
+            guide = bool(_val(g, False)) if g is not None else False
+            if alt:
+                if g is None:
+                    return False                    # not a layer that can be a guide
+                value = (True, not guide)
+            else:
+                value = (not cur, guide)
+        else:
+            value = not cur
+        try:
+            self._project.beginUndoMacro("Outliner: " + flag)
+            self._paint_macro = True
+        except Exception:
+            self._paint_macro = False
+        self._paint = (flag, value, bool(ctrl))
+        for x in self._scope(uid):
+            self._paint_apply(x)
+        self._refresh_rows()
+        return True
+
+    def _paint_apply(self, L):
+        """Give a layer (with Ctrl: and the layers below it in the tree) the value of the
+        switch drag."""
+        flag, value, deep = self._paint
+        todo = [x for x in self._layers if self._below(x, L)] if deep else [L]
+        for x in todo:
+            try:
+                p = x.layer.param(FLAGS[flag])
+                if p is None:
+                    continue
+                on = value[0] if flag == "visible" else value
+                if bool(_val(p, False)) != on:
+                    p.setValue(on, INV, 0, True)
+                if flag == "visible":
+                    g = _guide_param(x.layer)
+                    if g is not None and bool(_val(g, False)) != value[1]:
+                        g.setValue(value[1], INV, 0, True)
+            except Exception:
+                log("outliner: switch drag failed:\n%s" % traceback.format_exc())
+
+    @Slot(int, int)
+    def flagPaintRange(self, first, last):
+        """The drag started on a switch passed the rows first..last of the list (by index, so
+        rows that are scrolled out of sight count too): their layers take the same value."""
+        if getattr(self, "_paint", None) is None:
+            return
+        rows = self._rows.rows
+        lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
+        for i in range(lo, hi + 1):
+            if rows[i].kind == "layer":
+                L = self._by_uid.get(rows[i].static.get("uid"))
+                if L is not None:
+                    self._paint_apply(L)
+        self._refresh_rows()
+
+    @Slot()
+    def flagPaintEnd(self):
+        """The drag over the switches is over."""
+        self._paint = None
+        if getattr(self, "_paint_macro", False):
+            self._paint_macro = False
+            try:
+                self._project.endUndoMacro()
+            except Exception:
+                pass
 
     @Slot(int, result="QVariantList")
     def blendModes(self, uid):

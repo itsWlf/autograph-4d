@@ -122,6 +122,17 @@ class _Item:
         return "folder" if self.folder else ("comp" if self.comp else ("footage" if self.plugin == FOOTAGE_PLUGIN else "other"))
 
 
+# The columns of the list. The titles are the native Project panel's (its model has these
+# sixteen; "Name" is the tree itself and always shown). A column is known by its title.
+ALL_COLUMNS = ["Name", "Type", "File Size", "Start TC", "End TC", "Duration", "Resolution", "Framerate", "Sample-Rate",
+               "Format", "Video Codec", "Image Bit-Depth", "Audio Channels", "Audio Bit-Depth", "Audio Codec", "File Path"]
+# [title, width]. The widths are shares of the panel's width (the columns always fill it); a
+# new column comes with the share below.
+DEFAULT_COLUMNS = [["Name", 280], ["Type", 110], ["File Size", 110]]
+COLUMN_WIDTHS = {"Name": 280, "File Path": 220}
+COLUMN_MIN, COLUMN_MAX = 30, 4000
+
+
 class Backend(QObject):
     changed = Signal()
     message = Signal(str)
@@ -155,6 +166,7 @@ class Backend(QObject):
         self._content = None        # the Project panel's QML item
         self._content_at = 0.0
         self._header = {}           # column title -> index in _Item.cols
+        self._cols = [list(c) for c in DEFAULT_COLUMNS]     # the columns shown: [title, width], in order
         self._py_sig = None
         self._scan_at = 0.0
         self._pinned = set()        # (unique name, address) of the items already set to C++ ownership
@@ -242,15 +254,93 @@ class Backend(QObject):
         self._bridge_comp = None
 
     def save_state(self):
-        return {"nameWidth": self._name_width}
+        """What the workspace keeps: the columns shown, in their order, with their widths."""
+        return {"nameWidth": self._name_width, "columns": [list(c) for c in self._cols]}
 
     def load_state(self, data):
-        """Take back what the workspace kept (the width of the name column)."""
+        """Take back what the workspace kept (the columns)."""
+        data = data or {}
         try:
-            self._name_width = max(0.25, min(0.85, float((data or {}).get("nameWidth", 0.56))))
+            self._name_width = max(0.25, min(0.85, float(data.get("nameWidth", 0.56))))
         except (TypeError, ValueError):
             pass
+        cols = []
+        for c in data.get("columns") or []:
+            try:
+                title, width = str(c[0]), max(COLUMN_MIN, min(COLUMN_MAX, float(c[1])))
+            except Exception:
+                continue
+            if title in ALL_COLUMNS and title not in [x[0] for x in cols]:
+                cols.append([title, width])
+        if cols:
+            if "Name" not in [x[0] for x in cols]:
+                cols.insert(0, list(DEFAULT_COLUMNS[0]))
+            self._cols = cols
         self.changed.emit()
+        self._refresh_all()
+
+    # ------------------------------------------------------------------ columns
+
+    def _all_columns(self):
+        """Every column there is: "Name" and the native model's, in its order (the known list
+        while the Project panel has not been read)."""
+        if self._header:
+            return ["Name"] + [t for t, _i in sorted(self._header.items(), key=lambda kv: kv[1])]
+        return list(ALL_COLUMNS)
+
+    columns = Property("QVariantList", lambda self: [{"id": t, "title": t, "width": w} for t, w in self._cols], notify=changed)
+
+    @Slot(result="QVariantList")
+    def columnMenu(self):
+        """The list behind a right click on the column titles: every column, checked when
+        shown. "Name" cannot be hidden."""
+        shown = [c[0] for c in self._cols]
+        return [{"id": t, "label": t, "checked": t in shown, "off": t == "Name"} for t in self._all_columns()]
+
+    @Slot(str, result="QVariantList")
+    def toggleColumn(self, title):
+        """Show a column (at the end) or hide it. Returns the menu as it is now."""
+        shown = [c[0] for c in self._cols]
+        if title in shown:
+            if title != "Name":
+                self._cols = [c for c in self._cols if c[0] != title]
+        elif title in self._all_columns():
+            self._cols.append([title, COLUMN_WIDTHS.get(title, 110)])
+        self.changed.emit()
+        self._refresh_all()
+        return self.columnMenu()
+
+    @Slot(str, int)
+    def moveColumn(self, title, to):
+        """Put a column at place `to` among the shown ones."""
+        cur = next((c for c in self._cols if c[0] == title), None)
+        if cur is None:
+            return
+        rest = [c for c in self._cols if c is not cur]
+        to = max(0, min(len(rest), int(to)))
+        rest.insert(to, cur)
+        if [c[0] for c in rest] != [c[0] for c in self._cols]:
+            self._cols = rest
+            self.changed.emit()
+
+    @Slot(str, float)
+    def setColumnWidth(self, title, width):
+        """A column's width (a share, as the widths are kept). What it gains or loses comes
+        from the column to its right, so the others stay as they are."""
+        for i, c in enumerate(self._cols[:-1]):
+            if c[0] == title:
+                nxt = self._cols[i + 1]
+                d = float(width) - c[1]
+                d = max(COLUMN_MIN - c[1], min(nxt[1] - COLUMN_MIN, d))
+                if abs(d) > 0.5:
+                    c[1] += d
+                    nxt[1] -= d
+                    self.changed.emit()
+                return
+
+    def _refresh_all(self):
+        """Give every row its state anew (the columns changed)."""
+        self._guard("refresh rows", self._refresh_rows)
 
     def save_project(self):
         """What the project file keeps: the panel's own order of the items, per folder, and the
@@ -547,7 +637,9 @@ class Backend(QObject):
         filtering = bool(self._filter.strip() or self._type)
         info = [x for x in (self._col(it, "Resolution"), self._col(it, "Duration"),
                             (self._col(it, "Framerate") + " fps") if self._col(it, "Framerate") else "", self._col(it, "File Path")) if x]
-        return {"name": it.name, "type": it.cols[0] if it.cols else {"folder": "Folder", "comp": "Composition"}.get(it.kind, ""),
+        kind = it.cols[0] if it.cols else {"folder": "Folder", "comp": "Composition"}.get(it.kind, "")
+        cells = {t: (kind if t == "Type" else self._col(it, t)) for t, _w in self._cols if t != "Name"}
+        return {"name": it.name, "type": kind, "cells": cells,
                 "size": self._col(it, "File Size"), "icon": it.icon, "kind": it.kind,
                 "selected": it.uid in self._sel, "primary": bool(self._sel) and self._sel[-1] == it.uid,
                 "expanded": it.folder and (filtering or it.u in self._expanded), "hasKids": bool(it.kids), "info": "   ".join(info)}
@@ -1683,5 +1775,5 @@ class Backend(QObject):
     def debugState(self):
         """A plain snapshot of the panel's state, for the test."""
         return {"native": self._native(), "items": len(self._items), "sel": [self._by_uid[u].u for u in self._sel if u in self._by_uid],
-                "root": self._root, "pending": self._pending is not None, "header": dict(self._header), "types": list(self._types),
+                "root": self._root, "pending": self._pending is not None, "header": dict(self._header), "types": list(self._types), "columns": [list(c) for c in self._cols],
                 "order": {k: list(v) for k, v in self._order.items()}}

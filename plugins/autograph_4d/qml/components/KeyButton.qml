@@ -2,7 +2,7 @@
 //   state 0  no animation        hollow grey diamond
 //   state 1  animated, no key at the current time   hollow yellow diamond
 //   state 2  key at the current time                filled yellow diamond
-// Left click toggles a key at the playhead. Right click goes to the previous key, middle click
+// A left press toggles a key at the playhead (and a drag from there is reported). Right click goes to the previous key, middle click
 // to the next one.
 import QtQuick
 import com.leftangle.UICore 1.0 as UICore
@@ -11,8 +11,12 @@ Item {
     id: key
     property int keyState: 0
     property bool shown: true
-    signal toggled()
     signal jump(int direction)
+    // The left button acts on the press; a drag from it is reported (window coordinates), so
+    // that the panel can give the keyframe buttons of the rows below the same state.
+    signal paintBegin()
+    signal paintMove(real wx, real wy)
+    signal paintEnd()
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
 
     implicitWidth: 20 * u
@@ -38,10 +42,23 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+        preventStealing: true
+        property bool painting: false
+        onPressed: function(mouse) {
+            painting = mouse.button === Qt.LeftButton
+            if (painting)
+                key.paintBegin()
+        }
+        onPositionChanged: function(mouse) {
+            if (!painting)
+                return
+            var p = mapToItem(null, mouse.x, mouse.y)
+            key.paintMove(p.x, p.y)
+        }
+        onReleased: { if (painting) { painting = false; key.paintEnd() } }
+        onCanceled: { if (painting) { painting = false; key.paintEnd() } }
         onClicked: function(mouse) {
-            if (mouse.button === Qt.LeftButton)
-                key.toggled()
-            else
+            if (mouse.button !== Qt.LeftButton)
                 key.jump(mouse.button === Qt.RightButton ? -1 : 1)
         }
     }
@@ -50,6 +67,7 @@ Item {
         visible: area.containsMouse
         delay: 900
         text: (key.keyState === 2 ? "Remove the keyframe at the current time" : "Add a keyframe at the current time")
+              + "\nDrag up or down: the same for the values there"
               + (key.keyState > 0 ? "\nRight click: previous keyframe   Middle click: next keyframe" : "")
     }
 }

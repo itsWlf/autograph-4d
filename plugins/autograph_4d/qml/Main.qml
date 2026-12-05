@@ -383,6 +383,50 @@ Rectangle {
     property real tmx1: 0
     property real tmy1: 0
 
+    // A press on a keyframe button switches it; dragging on from there gives the keyframe button
+    // of every value the mouse passes the same state (rows skipped by a fast move too).
+    property int keyPaintIndex: -1
+    property real keyPaintWx: 0
+    property real keyPaintWy: 0
+    function keyRowIndex(rid) {
+        for (var i = 0; i < rowList.count; i++) {
+            var it = rowList.itemAtIndex(i)
+            if (it && it.row && it.row.id === rid)
+                return i
+        }
+        return -1
+    }
+    function keyPaintBegin(rid) {
+        keyScroller.y = rowList.height / 2
+        keyPaintIndex = keyRowIndex(rid)
+        root.backend.keyPaintBegin(rid)
+    }
+    function keyPaintMove(wx, wy) {
+        if (keyPaintIndex < 0)
+            return
+        keyPaintWx = wx
+        keyPaintWy = wy
+        var p = rowList.mapFromItem(null, wx, wy)
+        keyScroller.y = p.y
+        var at = rowList.indexAt(rowList.contentX + 2, rowList.contentY + Math.max(0, Math.min(rowList.height - 1, p.y)))
+        if (at < 0 || at === keyPaintIndex)
+            return
+        // by index: rows skipped by a fast move, or scrolled past, are taken too
+        root.backend.keyPaintRange(keyPaintIndex + (at > keyPaintIndex ? 1 : -1), at)
+        keyPaintIndex = at
+    }
+    function keyPaintEnd() {
+        keyPaintIndex = -1
+        root.backend.keyPaintEnd()
+    }
+    // The Properties scroll while keyframe buttons are dragged over at the upper or lower edge.
+    AutoScroll {
+        id: keyScroller
+        list: rowList
+        active: root.keyPaintIndex >= 0
+        onScrolled: root.keyPaintMove(root.keyPaintWx, root.keyPaintWy)
+    }
+
     // A press in the layer tree that may become a selection rectangle over tags. The corner is kept
     // in the tree area's coordinates, since the rows scroll.
     function tagMarqueeBegin(item, x, y, ctrl) {
@@ -1070,21 +1114,30 @@ Rectangle {
                     }
                 }
 
-                // Tabs. Click shows one; Ctrl or Shift + click adds or removes one (as in Cinema 4D).
-                Flow {
-                    id: tabFlow
+                // Tabs. A press shows one; Ctrl or Shift adds or removes one (as in Cinema 4D);
+                // dragging on from there takes the tabs up to the mouse along. The mouse is
+                // handled by one area over the bar (tabArea), so a drag does not depend on
+                // the tab it started on.
+                Item {
                     visible: root.hasTarget
                     Layout.fillWidth: true
                     Layout.leftMargin: 10
                     Layout.rightMargin: 10
                     Layout.topMargin: 8
                     Layout.bottomMargin: 4
+                    implicitHeight: tabFlow.height
+                Flow {
+                    id: tabFlow
+                    width: parent.width
                     spacing: 2
                     Repeater {
-                        model: root.backend.tabs
+                        // counted, and each tab looks its data up: a change of the choice then
+                        // keeps the tabs instead of making them anew under the mouse
+                        model: root.backend.tabs.length
                         Rectangle {
                             id: tab
-                            required property var modelData
+                            required property int index
+                            readonly property var modelData: root.backend.tabs[index] ? root.backend.tabs[index] : ({ id: "", label: "", active: false })
                             objectName: "tab_" + modelData.id
                             width: tabText.implicitWidth + 20 * root.u
                             height: 20 * root.u
@@ -1096,23 +1149,6 @@ Rectangle {
                                 anchors.centerIn: parent
                                 text: tab.modelData.label
                                 color: tab.modelData.active ? "white" : UICore.Theme.textColor
-                            }
-                            MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.LeftButton | Qt.RightButton
-                                onClicked: function(mouse) {
-                                    if (mouse.button === Qt.RightButton) {
-                                        if (tab.modelData.custom && root.backend.canCustomize)
-                                            root.openTabMenu(tab, tab.modelData)
-                                        return
-                                    }
-                                    root.backend.clickTab(tab.modelData.id,
-                                                          (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0)
-                                }
-                                onDoubleClicked: function(mouse) {
-                                    if (tab.modelData.custom && root.backend.canCustomize)
-                                        root.openRename(tab, tab.modelData.label, function(text) { root.backend.renameTab(tab.modelData.id, text) })
-                                }
                             }
                         }
                     }
@@ -1134,6 +1170,79 @@ Rectangle {
                         MouseArea { anchors.fill: parent; onClicked: root.backend.addTab() }
                     }
                 }
+                MouseArea {
+                    id: tabArea
+                    objectName: "tabArea"
+                    anchors.fill: tabFlow
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    preventStealing: true
+                    property var base: []
+                    property string start: ""
+                    property bool plain: true
+                    property bool add: true
+                    property bool painting: false
+                    function tabAt(x, y) {
+                        var it = tabFlow.childAt(x, y)
+                        return it && it.modelData && it.modelData.id !== undefined ? it : null
+                    }
+                    function activeIds() {
+                        var a = [], t = root.backend.tabs
+                        for (var i = 0; i < t.length; i++)
+                            if (t[i].active)
+                                a.push(t[i].id)
+                        return a
+                    }
+                    function paintTo(id) {
+                        var t = root.backend.tabs, ids = []
+                        for (var i = 0; i < t.length; i++)
+                            ids.push(t[i].id)
+                        var a = ids.indexOf(start), b = ids.indexOf(id)
+                        if (a < 0 || b < 0)
+                            return
+                        var range = ids.slice(Math.min(a, b), Math.max(a, b) + 1), out = []
+                        for (var k = 0; k < ids.length; k++) {
+                            var inRange = range.indexOf(ids[k]) >= 0, was = base.indexOf(ids[k]) >= 0
+                            if (plain ? inRange : (inRange ? add : was))
+                                out.push(ids[k])
+                        }
+                        root.backend.setTabs(out.length ? out : [start])
+                    }
+                    onPressed: function(mouse) {
+                        var it = tabAt(mouse.x, mouse.y)
+                        if (!it) {
+                            mouse.accepted = false      // the add button, or the free space
+                            return
+                        }
+                        painting = false
+                        if (mouse.button === Qt.RightButton) {
+                            if (it.modelData.custom && root.backend.canCustomize)
+                                root.openTabMenu(it, it.modelData)
+                            return
+                        }
+                        var mod = (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)) !== 0
+                        base = activeIds()
+                        start = it.modelData.id
+                        plain = !mod
+                        add = base.indexOf(start) < 0
+                        painting = true
+                        root.backend.clickTab(start, mod)
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!painting || !pressed)
+                            return
+                        var it = tabAt(mouse.x, mouse.y)
+                        if (it)
+                            paintTo(it.modelData.id)
+                    }
+                    onReleased: painting = false
+                    onCanceled: painting = false
+                    onDoubleClicked: function(mouse) {
+                        var it = tabAt(mouse.x, mouse.y)
+                        if (it && mouse.button === Qt.LeftButton && it.modelData.custom && root.backend.canCustomize)
+                            root.openRename(it, it.modelData.label, function(text) { root.backend.renameTab(it.modelData.id, text) })
+                    }
+                }
+                }
 
                 UICore.DesktopListView {
                     id: rowList
@@ -1144,7 +1253,7 @@ Rectangle {
                     bottomMargin: 0
                     model: root.backend.model
                     reuseItems: false
-                    cacheBuffer: 400
+                    cacheBuffer: keyScroller.active ? 200000 : 400    // the pressed row stays alive while a drag scrolls
                     delegate: ParamRow {
                         backend: root.backend
                         panel: root

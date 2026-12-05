@@ -33,9 +33,35 @@ Rectangle {
     readonly property color markColor: "#3b7fd9"
 
     readonly property real rowHeight: 26 * u
-    readonly property real nameWidth: Math.max(120 * u, Math.round(width * backend.nameWidth))
-    readonly property real typeWidth: Math.max(40 * u, Math.round((width - nameWidth) * 0.5))
-    readonly property real sizeWidth: Math.max(0, width - nameWidth - typeWidth)
+    // The columns as the rows and the title bar use them: [{id, title, x, width, ...}] in
+    // pixels, in the backend's order. The backend's widths are shares: together the columns
+    // always fill the panel's width, so none can end up out of reach in a narrow panel.
+    readonly property real colScale: {
+        var cols = backend.columns, sum = 0
+        for (var i = 0; i < cols.length; ++i)
+            sum += cols[i].width
+        return sum > 0 ? width / sum : 1
+    }
+    readonly property var colLayout: {
+        var cols = backend.columns, out = [], x = 0
+        for (var i = 0; i < cols.length; ++i) {
+            var w = i === cols.length - 1 ? Math.max(0, width - x) : Math.round(cols[i].width * colScale)
+            out.push({ id: cols[i].id, title: cols[i].title, x: x, width: w, sortMark: cols[i].id === "Name",
+                       fixedWidth: i === cols.length - 1,
+                       tip: cols[i].id === "Name" ? "Click to sort everything by name once.
+The order stays yours: drag items to rearrange." : "" })
+            x += w
+        }
+        return out
+    }
+    readonly property var nameCol: {
+        for (var i = 0; i < colLayout.length; ++i)
+            if (colLayout[i].id === "Name")
+                return colLayout[i]
+        return { id: "Name", x: 0, width: width }
+    }
+    readonly property real nameX: nameCol.x
+    readonly property real nameWidth: nameCol.width
 
     property string notice: ""
 
@@ -86,6 +112,7 @@ Rectangle {
     // y: the mouse in the list's coordinates. A folder takes a drop in its middle four sixths
     // ("into"); every other row has a top and a bottom half.
     function dragMoved(y) {
+        scroller.y = y
         var cy = y + list.contentY
         var i = list.indexAt(10, cy)
         var item = i >= 0 ? list.itemAtIndex(i) : null
@@ -108,6 +135,14 @@ Rectangle {
             dropWhere = rel < 1 / 6 ? "before" : (rel > 5 / 6 ? "after" : "into")
         else
             dropWhere = rel < 0.5 ? "before" : "after"
+    }
+
+    // The list scrolls while items are dragged at its upper or lower edge.
+    AutoScroll {
+        id: scroller
+        list: list
+        active: root.dragging
+        onScrolled: root.dragMoved(scroller.y)
     }
 
     // The mouse was let go after a drag inside the panel: move the items (with Ctrl: duplicate
@@ -200,6 +235,7 @@ Rectangle {
     }
 
     // above: the list opens over its item instead of below it (for the footer's button)
+    function closeLists() { listPopup.close() }
     function openList(item, entries, current, done, above) {
         listPopup.show(item, entries, current, done, above)
     }
@@ -298,40 +334,6 @@ Rectangle {
         IconBtn { id: bbBtn; anchors.fill: parent; onClicked: bb.clicked() }
     }
 
-    component HeaderCell: Item {
-        id: hc
-        property alias text: hcText.text
-        property bool sortMark: false
-        signal clicked()
-        height: parent.height
-        UICore.Text {
-            id: hcText
-            x: 6 * root.u
-            anchors.verticalCenter: parent.verticalCenter
-            width: parent.width - 20 * root.u
-            elide: Text.ElideRight
-            color: UICore.Theme.disabledTextColor
-        }
-        Canvas {
-            visible: hc.sortMark
-            anchors.right: parent.right
-            anchors.rightMargin: 6 * root.u
-            anchors.verticalCenter: parent.verticalCenter
-            width: 9
-            height: 6
-            scale: root.u
-            onPaint: {
-                var ctx = getContext("2d")
-                ctx.reset()
-                ctx.fillStyle = "#b0b0b0"
-                ctx.beginPath()
-                ctx.moveTo(0, 0); ctx.lineTo(9, 0); ctx.lineTo(4.5, 6)
-                ctx.closePath()
-                ctx.fill()
-            }
-        }
-        MouseArea { anchors.fill: parent; onClicked: hc.clicked() }
-    }
 
     // ---------------------------------------------------------------- header
     Rectangle {
@@ -424,43 +426,24 @@ Rectangle {
             }
         }
 
-        // column titles
-        Rectangle {
+        // column titles: drag to reorder, the right edge to resize, right click for the list
+        ColumnBar {
             id: columns
+            objectName: "spColumns"
+            namePrefix: "sp"
             y: navRow.height + toolRow.height
             width: parent.width
-            height: 20 * root.u
-            color: "#101010"
-            Rectangle { width: parent.width; height: 1; color: root.lineColor }
-            Rectangle { y: parent.height - 1; width: parent.width; height: 1; color: root.lineColor }
-            HeaderCell {
-                objectName: "spNameHeader"
-                width: root.nameWidth
-                text: "Name"
-                sortMark: true
-                onClicked: root.backend.sortByName(0)
-                UICore.ToolTip { visible: nameHeaderHover.hovered; delay: 800; text: "Click to sort everything by name once.\nThe order stays yours: drag items to rearrange." }
-                HoverHandler { id: nameHeaderHover }
-            }
-            HeaderCell { x: root.nameWidth; width: root.typeWidth; text: "Type" }
-            HeaderCell { x: root.nameWidth + root.typeWidth; width: root.sizeWidth; text: "File Size" }
-            Rectangle { x: root.nameWidth + root.typeWidth; width: 1; height: parent.height; color: root.lineColor }
-            // Name | Type: drag to resize
-            Rectangle {
-                x: root.nameWidth - 1
-                width: 1
-                height: parent.height
-                color: root.lineColor
-                MouseArea {
-                    anchors.fill: parent
-                    anchors.margins: -4 * root.u
-                    cursorShape: Qt.SplitHCursor
-                    preventStealing: true
-                    onPositionChanged: function(mouse) {
-                        if (pressed)
-                            root.backend.nameWidth = mapToItem(root, mouse.x, 0).x / Math.max(1, root.width)
-                    }
-                }
+            lineColor: root.lineColor
+            resizable: true
+            columns: root.colLayout
+            onClicked: function(id) { if (id === "Name") root.backend.sortByName(0) }
+            onMoved: function(id, to) { root.backend.moveColumn(id, to) }
+            onResized: function(id, width) { root.backend.setColumnWidth(id, width / Math.max(0.01, root.colScale)) }
+            onMenuRequested: function(item, x, y) {
+                var q = item.mapToItem(root, x, y)
+                menuAnchor.x = q.x
+                menuAnchor.y = q.y
+                listPopup.showSticky(menuAnchor, root.backend.columnMenu(), function(id) { return root.backend.toggleColumn(id) })
             }
         }
     }
@@ -489,6 +472,8 @@ Rectangle {
         bottomMargin: 0
         model: root.backend.rows
         reuseItems: false
+        // while a drag scrolls the list, the row it started on must stay alive
+        cacheBuffer: scroller.active ? 200000 : 320
         focus: true
         delegate: rowDelegate
         // Keys that Autograph also uses as shortcuts belong to the list while it has the keyboard.
@@ -647,6 +632,7 @@ Rectangle {
 
             Item {
                 id: nameCell
+                x: root.nameX
                 width: root.nameWidth
                 height: parent.height
                 clip: true
@@ -778,27 +764,26 @@ Rectangle {
                 }
             }
 
-            UICore.Text {
-                x: root.nameWidth + 6 * root.u
-                width: root.typeWidth - 10 * root.u
-                anchors.verticalCenter: parent.verticalCenter
-                text: r.st.type ? r.st.type : ""
-                elide: Text.ElideRight
-                color: UICore.Theme.disabledTextColor
-            }
-            UICore.Text {
-                x: root.nameWidth + root.typeWidth + 6 * root.u
-                width: root.sizeWidth - 10 * root.u
-                anchors.verticalCenter: parent.verticalCenter
-                text: r.st.size ? r.st.size : ""
-                elide: Text.ElideRight
-                color: UICore.Theme.disabledTextColor
+            // the other columns, as the title bar orders them
+            Repeater {
+                model: root.colLayout.length
+                UICore.Text {
+                    required property int index
+                    readonly property var col: root.colLayout[index] ? root.colLayout[index] : ({ id: "Name", x: 0, width: 0 })
+                    visible: col.id !== "Name"
+                    x: col.x + 6 * root.u
+                    width: Math.max(0, col.width - 10 * root.u)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: col.id !== "Name" && r.st.cells && r.st.cells[col.id] ? r.st.cells[col.id] : ""
+                    elide: col.id === "File Path" ? Text.ElideLeft : Text.ElideRight
+                    color: UICore.Theme.disabledTextColor
+                }
             }
 
             // drop marks: a line between rows, a frame on the folder that takes the drop
             Rectangle {
                 visible: r.dropHere && root.dropWhere !== "into"
-                x: r.indent
+                x: root.nameX + r.indent
                 y: root.dropWhere === "before" ? 0 : parent.height - height
                 width: parent.width - x
                 height: Math.max(2, Math.round(2 * root.u))

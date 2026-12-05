@@ -51,8 +51,8 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Follows the selection in the Timeline and the Project panel. With nothing selected it shows the composition that is open.
 - **Selection Overview**: one strip per selected layer with its blend mode, opacity and switches, the Source, Mask and Transform inputs below it, and the applied modifiers as tags. Other objects (cameras, lights, meshes, compositions with custom parameters) get the rows that apply to them.
 - **Shapes**: the folders, shapes, fills and strokes of a Shapes generator are listed below Source and in the Properties, each with an on / off button; a plus on every folder adds to it with Autograph's own list.
-- **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click shows several at once). Several selected layers are edited together.
-- Keyframe button, unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
+- **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click, or press and drag along the bar, shows several at once). Several selected layers are edited together.
+- Keyframe button (press and drag down to set keyframes on several values), unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter. With several values selected, the entry runs on all of them.
 - Presets for layers and effects (also from a star on each generator's and modifier's own row), a colour picker, and custom tabs and parameters on compositions.
 - Tabs for every kind of object: a camera has Camera, Transform, Time; a light Light, Transform, Shadow, Environment, Time; a mesh Mesh, Transform, Material, Time; a media file Source, Video, Aspect.
@@ -66,7 +66,8 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 - The layers of a composition as a tree by parenting, in render order. Drag a layer onto another to parent it, between two to reorder: the render order follows the rows, top row on top. A layer stays where it is on screen when it is parented or unparented (2D layers, and 3D layers that are only turned around z).
 - A layer given Reset Parent or a New Parent in Attributes stays where it is in the tree, with its number in yellow. A red number marks a layer that is listed below another but could not be linked to it.
-- Per layer: source, blend mode and opacity, 2D / 3D, visible, solo, lock.
+- A title bar above the rows (Keys, Tree, Source, Settings, Switches): drag a title to reorder the parts of a row, right-click to hide or show them; Settings can be made wider for a longer opacity bar.
+- Per layer: source, blend mode and opacity, 2D / 3D, visible, solo, lock. Press visible, solo or lock and drag down to switch several layers; Ctrl + click includes the children, Alt + click on the eye makes a guide layer.
 - Bars to move and trim layers in time, keyframe rows with keyframes you can drag, rectangle selection, a time ruler and a zoom bar.
 - An add-layer list, and a right-click menu with the Timeline's own layer commands.
 - Double-click a layer that shows a composition to go into it. The panel can follow a viewer.
