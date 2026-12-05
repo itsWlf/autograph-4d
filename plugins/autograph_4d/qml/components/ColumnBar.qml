@@ -5,7 +5,7 @@
 //
 // `columns` is a list of {id, title, x, width, icon, tip, sortMark, fixedWidth}: x and width
 // in pixels, as the rows use them. `icon` (an image url) is shown in place of a title that does
-// not fit. `fixedWidth` leaves the right edge of that column alone.
+// not fit. `fixedWidth` gives that column no edge to drag; `resizeLeft` puts it on the left.
 // For tests: a title is named <namePrefix>Header_<id>, the mark of a drag <namePrefix>HeaderMark.
 import QtQuick
 import QtQuick.Controls
@@ -166,17 +166,21 @@ Rectangle {
                 text: (cell.col.tip ? cell.col.tip + "\n" : (cell.fits ? "" : cell.col.title + "\n"))
                       + "Drag sideways to reorder. Right click: show or hide columns."
             }
-            // the right edge: drag to resize
+            // an edge: drag to resize. The right one, or the left one for a column that says
+            // `resizeLeft` (its right edge stays where it is, so the left one follows the mouse).
             MouseArea {
+                objectName: bar.namePrefix + "HeaderEdge_" + cell.col.id
                 visible: bar.resizable && !cell.col.fixedWidth
-                x: parent.width - 4 * bar.u
+                x: cell.col.resizeLeft ? -4 * bar.u : parent.width - 4 * bar.u
                 width: 8 * bar.u
                 height: parent.height
                 cursorShape: Qt.SplitHCursor
                 preventStealing: true
                 onPositionChanged: function(mouse) {
-                    if (pressed)
-                        bar.resized(cell.col.id, Math.max(bar.minWidth, mapToItem(bar, mouse.x, 0).x - cell.col.x))
+                    if (!pressed)
+                        return
+                    var x = mapToItem(bar, mouse.x, 0).x
+                    bar.resized(cell.col.id, Math.max(bar.minWidth, cell.col.resizeLeft ? cell.col.x + cell.col.width - x : x - cell.col.x))
                 }
             }
         }

@@ -48,12 +48,18 @@ Rectangle {
     // [{id, title, x, width, icon}] in pixels. The one without a width of its own (the tree)
     // takes what the others leave. secX / secOn: a section's x, and whether it is shown.
     readonly property var secLayout: {
-        var list = backend.sections, fixed = 0, out = [], x = 0
-        for (var i = 0; i < list.length; ++i)
+        var list = backend.sections, fixed = 0, out = [], x = 0, treeAt = list.length
+        for (var i = 0; i < list.length; ++i) {
             fixed += list[i].width * u
+            if (list[i].width <= 0)
+                treeAt = i
+        }
         for (var k = 0; k < list.length; ++k) {
             var w = list[k].width > 0 ? Math.round(list[k].width * u) : Math.max(60 * u, treeWidth - fixed)
-            out.push({ id: list[k].id, title: list[k].title, x: x, width: w, icon: list[k].icon, fixedWidth: !list[k].resizable })
+            out.push({ id: list[k].id, title: list[k].title, x: x, width: w, icon: list[k].icon, fixedWidth: !list[k].resizable,
+                       // the edge that faces the tree is the one that can follow the mouse:
+                       // the tree gives or takes the room
+                       resizeLeft: k > treeAt })
             x += w
         }
         return out
@@ -692,7 +698,12 @@ Rectangle {
                 columns: root.secLayout
                 resizable: true         // only the sections that say so (Settings)
                 minWidth: 86 * root.u
-                onResized: function(id, width) { root.backend.setSectionWidth(id, width / root.u) }
+                onResized: function(id, width) {
+                    // no wider than the tree can pay for: it keeps its least width
+                    var s = root.sec(id), t = root.secTree
+                    var most = s && t ? s.width + Math.max(0, t.width - 60 * root.u) : width
+                    root.backend.setSectionWidth(id, Math.min(width, most) / root.u)
+                }
                 onMoved: function(id, to) { root.backend.moveSection(id, to) }
                 onMenuRequested: function(item, x, y) {
                     var q = item.mapToItem(header, x, y)
