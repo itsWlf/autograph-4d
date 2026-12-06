@@ -86,8 +86,7 @@ Item {
         onCanceled: t.panel.tagMarqueeEnd()
     }
 
-    // The tags of this row (and a modifier's own row) that a rectangle covers; the rectangle
-    // is given in ``item``'s coordinates. A flat list: row id, dimension, index, row id, ...
+    // The Row that holds this row's tags (set by Tags); picksIn and insertAt read its children.
     property Item tagsRow: null
 
     // What of this row a selection rectangle covers (given in `item`'s coordinates): its tags, or
@@ -128,11 +127,10 @@ Item {
     }
 
     // Moving tags and dropping modifier presets among them: a mark shows where it goes.
-    // markIndex is the place in the modifier list of markDim (the modifier now there moves
-    // one on); -1: the end.
+    // markIndex is the place in the modifier list (the modifier now there moves one on); -1: the
+    // end.
     property real markX: -1
     property int markIndex: -1
-    property int markDim: 0
     readonly property string presetKey: "application/x-ag4d-preset"
 
     // Where something let go at x (this row's coordinates) goes among the tags: before the
@@ -222,7 +220,6 @@ Item {
                             var at = t.insertAt(tag.mapToItem(t, mouse.x, mouse.y).x, tag.tagData.dim)
                             t.markX = at.x
                             t.markIndex = at.index
-                            t.markDim = at.dim
                         } else if (mode === "rect") {
                             t.panel.tagMarqueeMove(tag, mouse.x, mouse.y)
                         }
@@ -451,7 +448,7 @@ Item {
                 collapsed: !!t.row.collapsed
                 onClicked: t.backend.toggleTreeCollapsed(t.row.id)
             }
-            // Generator input, on the left as in the design.
+            // Generator input, on the left.
             SlotButton {
                 id: genBtn
                 shown: !!t.row.canGen
@@ -514,7 +511,6 @@ Item {
                   var at = t.insertAt(drag.x + tagDrop.x, -1)
                   t.markX = at.x
                   t.markIndex = at.index
-                  t.markDim = at.dim
               }
               onEntered: function(drag) {
                   drag.accepted = fits(drag)
@@ -630,7 +626,7 @@ Item {
                 UICore.ToolTip {
                     visible: shapeNameHover.hovered
                     delay: 700
-                    text: "Click: show it in the Properties\nRight click: remove"
+                    text: "Click: show it in the Properties\nRight click: menu"
                 }
                 HoverHandler { id: shapeNameHover }
             }
@@ -645,7 +641,7 @@ Item {
               shown: !!t.row.hasSwitch
               tint: false
               iconPath: t.st && t.st.enabled === false ? "Layer/Visibility_OFF" : "Layer/Visibility"
-              tip: "Show or hide this " + (t.row.shapeKind === "group" ? "folder of shapes" : t.row.shapeKind)
+              tip: "Show or hide this " + (t.row.shapeKind === "group" ? "folder of shapes" : (t.row.shapeKind ? t.row.shapeKind : ""))
               onClicked: t.backend.setShapeEnabled(t.row.id, t.st.enabled === false)
           }
           // the plus of a folder: where a value has its add-modifier button

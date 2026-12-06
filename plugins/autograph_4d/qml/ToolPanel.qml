@@ -1,5 +1,4 @@
-// Tool Settings panel: the settings of the viewer's tools in a compact panel with tabs
-// (design: designs/Tool Panel/Tool Panel Mockup.png).
+// Tool Settings panel: the settings of the viewer's tools in a compact panel with tabs.
 //
 // Selected / Color / Text / Anchor show the option controls of a viewer tool. Those controls are
 // Autograph's own QML items (backend.controls: objectName -> item, only of the tool that is
@@ -99,6 +98,7 @@ Rectangle {
 
     // ------------------------------------------------------------------ small parts
 
+    // A tab title; a click chooses the tab (setTab).
     component Tab: Rectangle {
         id: tabItem
         property string tabId: ""
@@ -117,6 +117,7 @@ Rectangle {
         MouseArea { id: tabArea; anchors.fill: parent; hoverEnabled: true; onClicked: root.setTab(tabItem.tabId) }
     }
 
+    // The bold label column of a settings row.
     component Label: UICore.Text {
         Layout.preferredWidth: 134 * root.u
         elide: Text.ElideRight
@@ -277,19 +278,20 @@ Rectangle {
         }
     }
 
+    // A titled block; its children go into the body. The arrow is drawn only (it does not fold).
     component Section: ColumnLayout {
         property alias title: secTitle.text
         default property alias content: secBody.data
         spacing: 6 * root.u
         RowLayout {
             spacing: 6 * root.u
-            Chevron { }
+            Chevron { enabled: false }
             UICore.Text { id: secTitle; font: UICore.Theme.panelTitleFont }
         }
         ColumnLayout { id: secBody; spacing: 6 * root.u; Layout.leftMargin: 4 * root.u }
     }
 
-    // For the test: the anchor menu's entries as the panel sees them.
+    // Test hook: the anchor menu's entries as the panel sees them.
     function debugAnchor() {
         var out = []
         for (var i = 0; i < anchorSection.entries.length; ++i) {
@@ -506,6 +508,7 @@ Rectangle {
                         RowLayout {
                             spacing: 4 * root.u
                             Label { text: "Editing" }
+                            // "rippple" (sic) is Autograph's own objectName
                             NativeToggle { kind: "pen"; name: "ShapeToolUI_rippple"; label: "Ripple Edit" }
                             NativeToggle { kind: "pen"; name: "ShapeToolUI_showXform"; label: "Transform Box"; tip: "Show the transform box of the selected points" }
                             NativeToggle { kind: "pen"; name: "ShapeToolUI_reverse"; label: "Reverse Points" }
@@ -740,6 +743,7 @@ Rectangle {
                                 Label { text: "Distribute Vertical" }
                                 OpButton { op: "distVSpacing"; iconPath: "Viewer/Tools/Distribute_V__Spacing"; tip: "Equal gaps between the layers, down the frame" }
                                 OpButton { op: "distVCenter"; iconPath: "Viewer/Tools/Distribute_V__Center"; tip: "Centres at equal steps down the frame" }
+                                // Autograph names its vertical distribute icons Left / Right
                                 OpButton { op: "distVBottom"; iconPath: "Viewer/Tools/Distribute_V__Right"; tip: "Bottom sides at equal steps down the frame" }
                                 OpButton { op: "distVTop"; iconPath: "Viewer/Tools/Distribute_V__Left"; tip: "Top sides at equal steps down the frame" }
                             }

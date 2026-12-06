@@ -26,7 +26,6 @@ from ap_catalog import Catalog, effect_icon, make_effect
 from ap_log import log
 import ap_parent
 import ap_presets
-from ap_presets import Presets  # noqa: F401  (tests construct one)
 from ap_projsel import ProjectSelection, resolve_item
 
 INV = Autograph.KeyFrame.InvalidTime
@@ -44,10 +43,10 @@ LAYER_IMAGE_ID = "Autograph.GetLayerImageGenerator"
 MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
 # Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
 # on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
+# "time" is time.monotonic() at the start of the drag; "layers" the layers dragged.
 DRAGGED = {"time": 0.0, "layers": []}
-MAX_PARAM_DEPTH = 9
-# Not part of a preset: where the layer sits in time (its strip), which belongs to the
-# composition it is in, not to the layer's look.
+DRAG_MAX_AGE = 120          # seconds: a DRAGGED note older than this is stale and ignored
+MAX_PARAM_DEPTH = 9         # how deep nested Params (groups in groups) are turned into rows
 # Params shown with Autograph's own editors (qml/components/NativeParam.qml) instead of rows
 # of ours: what they hold is edited by a widget, not by a few values.
 NATIVE_CLASSES = {"GradientParam", "FCurveParam", "Path2DParam", "Geom2DParam", "DashPatternParam",
@@ -61,11 +60,13 @@ SHAPE_ICONS = {"group": "General/NewFolder", "shape": "Medias_Types/PathGroup", 
                "fill": "Text/Foreground_Color", "stroke": "Text/Outline_Color", "cloner": "Generators/Instancer",
                "item": "Params/Modifiers_Button"}
 APP_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/"
+# Not part of a preset: where the layer sits in time (its strip), which belongs to the
+# composition it is in, not to the layer's look.
 PRESET_SKIP = {"animatedVisibility", "time_offset", "timeRemap"}
 POLL_MS = 120
 NL = chr(10)
 # The bridge to the Timeline's own right-click menu, for the commands of a parameter's row
-# that have no Python API (attributes-panel.md "Shared and exposed parameters").
+# that have no Python API (Paste as Shared, Unshare, Expose as Composition Parameter).
 TL_MENU_QML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qml", "components", "OlNativeMenu.qml")
 TL_COMMANDS = {"unshare": "unshare", "expose": "exposeAsCompositionParam"}
 
@@ -226,6 +227,8 @@ def _owning_effect(param):
 
 
 class Row:
+    """One row of the Properties or the layer tree: static data for QML, polled state, and the
+    Params / Effects it edits (one per target)."""
     __slots__ = ("id", "kind", "depth", "parent", "key", "static", "state", "params", "effects",
                  "collapsed", "hidden", "match", "sig", "tabkey")
 
@@ -247,6 +250,7 @@ class Row:
 
 
 class RowModel(QAbstractListModel):
+    """Flat list model of Rows with the roles row, st and rowHidden."""
     RowRole = Qt.UserRole + 1
     StateRole = Qt.UserRole + 2
     HiddenRole = Qt.UserRole + 3
@@ -286,6 +290,25 @@ class RowModel(QAbstractListModel):
         self.dataChanged.emit(idx, idx, [role])
 
 
+_stack_kept = []
+
+
+def refresh_stack(comp):
+    """Make Autograph rebuild a composition's layer stack: an empty layer goes in at the bottom
+    and comes out again, in the undo step the caller has open.
+
+    Needed after a layer that is already in the composition was made an adjustment layer by the
+    scripting API: until the stack changes, the whole composition renders black (Autograph
+    2027.0.1; a change of time or of the layer's visibility does not help). The layer made here
+    stays referenced, because the undo stack still holds it."""
+    if comp is None:
+        return
+    tmp = Autograph.Layer2D()
+    _stack_kept.append(tmp)
+    comp.insertLayer(tmp, 0, True)
+    comp.removeLayer(tmp, True)
+
+
 class Backend(QObject):
     targetChanged = Signal()
     tabsChanged = Signal()
@@ -304,9 +327,8 @@ class Backend(QObject):
         self._tree_hidden = set()      # target keys switched off with the chips
         self._tree_scan_ticks = 0
         self._made = []                 # Params made or removed here: kept referenced
-        self._shape_add = None          # (top list, its entries before, own undo step) while an add menu entry runs
+        self._shape_add = None          # (top list, its entries before, own undo step, Timeline selection to restore) while an add menu entry runs
         self._tree_driven_sig = {}
-        self._tree_other_sig = {}
         self._can_customize = False
         self._catalog = Catalog(self)
         self._catalog.changed.connect(self.catalogChanged)
@@ -334,6 +356,7 @@ class Backend(QObject):
         self._count = 0
         self._active = True
         self._macro = False
+        self._stack_comp = None     # the composition refresh_stack works on, when it is not the Timeline's
         self._secs = 0.0
         self._tl = None
         self._rebuild_wanted = False
@@ -363,6 +386,9 @@ class Backend(QObject):
         self._tl_item = None        # the Timeline's QML item the bridge works on
         self._defaults = {}         # (effect kind, Param path) -> default values, or None
         self._nested = {}           # nested tab bar key -> ids of its active tabs
+        self._focus_count = 0       # how many modifiers the Properties edit at once (focusCount)
+        self._key_paint = None      # state a drag over the keyframe buttons gives (None: no drag)
+        self._key_paint_own = False  # keyPaintBegin opened the undo step, so keyPaintEnd closes it
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -378,7 +404,7 @@ class Backend(QObject):
     targetName = Property(str, lambda self: self._title, notify=targetChanged)
     targetCount = Property(int, lambda self: self._count, notify=targetChanged)
     # how many selected modifiers the Properties edit at once (0 when a layer is shown)
-    focusCount = Property(int, lambda self: getattr(self, "_focus_count", 0), notify=targetChanged)
+    focusCount = Property(int, lambda self: self._focus_count, notify=targetChanged)
     targetKind = Property(str, lambda self: self._kind, notify=targetChanged)
     targetIcon = Property(str, lambda self: self._icon, notify=targetChanged)
 
@@ -393,7 +419,6 @@ class Backend(QObject):
     tabs = Property("QVariantList", lambda self: [dict(t, active=t["id"] in self._active_tabs) for t in self._tabs],
                     notify=tabsChanged)
     overview = Property("QVariantList", lambda self: self._overview, notify=overviewChanged)
-    appVersion = Property(str, lambda self: Autograph.VERSION_STRING, constant=True)
 
     def _set_show_overview(self, v):
         if bool(v) != self._show_overview:
@@ -444,6 +469,8 @@ class Backend(QObject):
         self.nativeChanged.emit()
 
     def _native_tick(self):
+        """Run the next pending Inspector look-up when its time has come (one every 0.6 s,
+        _native_scans times)."""
         if self._native_scans > 0 and time.monotonic() >= self._native_at:
             self._native_scans -= 1
             self._native_at = time.monotonic() + 0.6
@@ -539,6 +566,8 @@ class Backend(QObject):
     # ------------------------------------------------------------------ workspace state
 
     def save_state(self):
+        """What the workspace keeps: which sections show, where the dividers sit, the chosen
+        tabs (the layer's own while an effect is focused)."""
         return {"showOverview": self._show_overview, "showProperties": self._show_properties,
                 "activeTabs": list(self._saved_tabs if self._saved_tabs is not None else self._active_tabs),
                 "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split}
@@ -566,10 +595,10 @@ class Backend(QObject):
     # ------------------------------------------------------------------ project state
 
     def save_project(self):
-        """What the project file keeps: the layers' tree places that are not their real parents
-        (Reset Parent / New Parent; ap_parent.PLACES, shared with the Outliner, which saves the
-        same, so that it is kept whichever of the two panels is open)."""
-        return ap_parent.save()             # "organised", "resetParent"
+        """What the project file keeps: ap_parent's per-composition state (tree places, Reset
+        Parent, Inherit Dimension, unlinked layers). The Outliner saves the same, so it is kept
+        whichever of the two panels is open."""
+        return ap_parent.save()
 
     def load_project(self, data):
         ap_parent.load(data)
@@ -589,6 +618,10 @@ class Backend(QObject):
         self._remap = None
         self._sel_targets = []
         self._clip = None
+        self._shape_add = None
+        self._tag_base = None
+        self._sel_rows = []
+        self._key_paint, self._key_paint_own = None, False     # its undo step was closed above
         self._native_host, self._native_docks = None, []
         self._native_scans = 0
         self._tl_item = None
@@ -624,6 +657,7 @@ class Backend(QObject):
     # ------------------------------------------------------------------ polling
 
     def _guard(self, what, fn, *args):
+        """Call fn(*args); on an exception, log the traceback under ``what`` and return None."""
         try:
             return fn(*args)
         except Exception:
@@ -790,7 +824,7 @@ class Backend(QObject):
     def _describe_target(self):
         """Kind label and icon for the name row."""
         primary = self._targets[0] if self._targets else None
-        icons = "image://plugin-res/com.leftangle.AppLib/Icons/"
+        icons = APP_ICONS
         if primary is None:
             return "", ""
         if self._focus:
@@ -814,7 +848,6 @@ class Backend(QObject):
             return "Light", icons + "Medias_Types/Light_3D"
         if isinstance(primary, Autograph.LayerBase):
             return "3D layer", icons + "Layer/Layer_3D"
-        name = primary.getDisplayName()
         return "Effect", (_eff_icon("mod", primary) or _eff_icon("gen", primary))
 
     def _structural_edit(self):
@@ -934,7 +967,7 @@ class Backend(QObject):
                             if c.getUniqueName() not in seen and _cls(c) not in ("FormParam", "FormGroupParam")]
                     out[0] = (out[0][0], out[0][1], [content] + list(out[0][2]) + rest, out[0][3])
             except Exception:
-                pass
+                log("shape list of %s not read:%s%s" % (_cls(eff), NL, traceback.format_exc()))
         return out
 
     def _new_row(self, rows, kind, depth, parent, key, static):
@@ -987,12 +1020,12 @@ class Backend(QObject):
             row.collapsed = self._collapse.get(row.key, row.static.get("defaultCollapsed", False))
             row.static["collapsed"] = row.collapsed
         self._model.reset(rows)
-        self._apply_visibility(refresh_all=True, reset_done=True)
+        self._apply_visibility(refresh_all=True)
         self._guard("build tree", self._build_tree)
 
     def _add_parenting(self, rows, layer, section):
         """The Parenting group of the Position tab: Inherit Dimension, the 2D / 3D switch, Reset
-        Parent and New Parent (design: Attributes Panel_Details.png). Inherit Dimension, Reset
+        Parent and New Parent. Inherit Dimension, Reset
         Parent and New Parent have no Param: they go through ap_parent. The 2D / 3D switch
         does too (ap_parent.switch_dimension), because some orders of switches crash Autograph."""
         p3 = _child(layer, "enable3D")
@@ -1097,8 +1130,9 @@ class Backend(QObject):
     @Slot(int, result="QVariantList")
     def parentCandidates(self, rid):
         """The layers that a New Parent can be, for the layer list popup: [{id, name: "003 |
-        Grid", color}], top first, without the targets; the first entry is "None"."""
-        out = [{"id": "", "name": "None (follow no layer)", "color": "", "icon": "image://plugin-res/com.leftangle.AppLib/Icons/Params/Link_OFF"}]
+        Grid", color, order}], top first, without the targets; the first entry is "None" (with
+        an icon)."""
+        out = [{"id": "", "name": "None (follow no layer)", "color": "", "icon": APP_ICONS + "Params/Link_OFF"}]
 
         def run():
             comp = self._layers_comp()
@@ -1246,7 +1280,7 @@ class Backend(QObject):
                 added(first)
 
     def _add_channels(self, rows, run, depth, parent, path, key_prefix, parent_class, eff_depth):
-        """One row with a button per channel (as in the design), to save height. The
+        """One row with a button per channel, to save height. The
         checkboxes themselves hang below it, folded away by default: unfolded they are the
         usual rows with keyframe, generator and modifier buttons. Their keys and paths are
         what they would be without the Channels row."""
@@ -1342,7 +1376,8 @@ class Backend(QObject):
         out = []
         if not _alive(param):
             return out
-        # Keep the owner referenced while the menu is read: a stale menu read crashes Autograph.
+        # Hold the menu in a local while its entries are read: reading a menu whose wrapper is
+        # gone crashes Autograph.
         menu = param.getMenu()
         self._collect_entries(menu, out, 0)
         return out
@@ -1505,7 +1540,7 @@ class Backend(QObject):
 
     # ------------------------------------------------------------------ visibility
 
-    def _apply_visibility(self, refresh_all=False, reset_done=False):
+    def _apply_visibility(self, refresh_all=False):
         """Decide which rows are shown: a row is hidden when something above it is folded, or
         when a filter is on and neither it nor anything below it matches. Only rows whose
         visibility changed are reported to QML."""
@@ -1549,9 +1584,8 @@ class Backend(QObject):
             if hidden != row.hidden:
                 row.hidden = hidden
                 changed.append(i)
-        if not reset_done or changed:
-            for i in changed:
-                self._model.touch(i, RowModel.HiddenRole)
+        for i in changed:
+            self._model.touch(i, RowModel.HiddenRole)
 
     def _tab_hidden(self, row):
         return row.tabkey is not None and row.tabkey[1] not in self._nested.get(row.tabkey[0], ())
@@ -1635,6 +1669,7 @@ class Backend(QObject):
                     mixed = True
             elif ov != vals:
                 mixed = True
+        # "key": 0 no keyframes, 1 animated but not on a key now, 2 on a key in every dimension
         state = {"vals": vals, "stored": stored, "key": 2 if (keys and onkey == keys) else (1 if keys else 0),
                  "driven": driven, "mixed": mixed, "mode": mode}
         self._slot_state(row, p, nd, state)
@@ -1794,6 +1829,7 @@ class Backend(QObject):
                 self._project().beginUndoMacro(text)
                 self._macro = True
             except Exception:
+                log("could not open the undo step %r:%s%s" % (text, NL, traceback.format_exc()))
                 self._macro = False
             return self._macro
         return False
@@ -1805,7 +1841,7 @@ class Backend(QObject):
             try:
                 self._project().endUndoMacro()
             except Exception:
-                pass
+                log("could not close the undo step:%s%s" % (NL, traceback.format_exc()))
 
     @Slot(int)
     def beginEdit(self, rid):
@@ -1951,7 +1987,8 @@ class Backend(QObject):
 
     @Slot(int, int, int)
     def focusTag(self, rid, dim, index):
-        """A tag in the layer tree was clicked: show that modifier in the Properties."""
+        """A tag in the layer tree was clicked: show that modifier in the Properties. Used by
+        the tests; QML calls focusSlot or selectTag."""
         self.focusSlot(rid, "mod", dim, index)
 
     @Slot(int, str, int, int)
@@ -2027,6 +2064,8 @@ class Backend(QObject):
         return m is self._focus_mod()
 
     def _touch_tags(self):
+        """Refresh the tag state of the visible tree rows and tell QML that the selection
+        changed."""
         for i, row in enumerate(self._tree.rows):
             if not row.hidden and row.kind in ("tslot", "tparam", "effect") and self._refresh_tree_row(row):
                 self._tree.touch(i, RowModel.StateRole)
@@ -2186,7 +2225,7 @@ class Backend(QObject):
                 lst = p.getModifiersList(d)
                 out.extend(("mod", m) for m in (lst.getModifiers() if lst is not None else []))
         except Exception:
-            pass
+            log("reading what is applied to a Param failed:%s%s" % (NL, traceback.format_exc()))
         return out
 
     def _walk(self, container, depth=0):
@@ -2293,6 +2332,16 @@ class Backend(QObject):
         """Set a value the way the Inspector does: on a keyed dimension it sets a key at the
         current time, otherwise it sets the constant."""
         t = self._ptime(param) if param.hasKeyFrames(dim) else INV
+        if value is True and param.getUniqueName() == "isAdjustmentLayer":
+            # with the flag alone the composition renders black: see refresh_stack
+            own = self._begin_macro("Adjustment layer")
+            try:
+                param.setValue(value, t, dim, True)
+                refresh_stack(self._stack_comp or self._layers_comp())
+            finally:
+                if own:
+                    self._end_macro()
+            return
         param.setValue(value, t, dim, True)
 
     @Slot(int, int, "QVariant")
@@ -2316,7 +2365,7 @@ class Backend(QObject):
 
         def run():
             v = self._coerce(row, value)
-            params = [p for p in row.params if p is not None and _alive(p)]
+            params = self._each_slot_param(row)
             own = len(params) > 1 and self._begin_macro("Edit %s" % row.static["label"])
             try:
                 for p in params:
@@ -2337,6 +2386,7 @@ class Backend(QObject):
         self._refresh_one(row)
 
     def _refresh_one(self, row):
+        """Read one Properties row's state again and tell QML when it changed."""
         if self._refresh_row(row):
             try:
                 self._model.touch(self._model.rows.index(row), RowModel.StateRole)
@@ -2352,32 +2402,23 @@ class Backend(QObject):
     @Slot(int, result=bool)
     def keyPaintBegin(self, rid):
         """The keyframe button is pressed: toggle it, and remember what it became for the rows
-        the mouse is dragged over next (keyPaintOver). Everything until keyPaintEnd is one undo
-        step. Returns whether the row now has a keyframe at the current time."""
+        the drag passes next (keyPaintRange). Everything until keyPaintEnd is one undo step.
+        Returns whether the row now has a keyframe at the current time."""
         self._key_paint = None
         row = self._rows_by_id.get(rid)
         if row is None or row.kind != "value" or not row.static.get("canKey"):
             return False
-        self._begin_macro("Keyframes")
+        # only the undo step opened here is closed by keyPaintEnd, not one opened by someone else
+        self._key_paint_own = self._begin_macro("Keyframes") or self._key_paint_own
         self._key_paint = self._set_key(rid, None)
         return bool(self._key_paint)
-
-    @Slot(int)
-    def keyPaintOver(self, rid):
-        """The drag started on a keyframe button reached this row: give it the same state."""
-        if getattr(self, "_key_paint", None) is None:
-            return
-        row = self._rows_by_id.get(rid)
-        if row is None or row.kind != "value" or not row.static.get("canKey"):
-            return
-        self._set_key(rid, self._key_paint)
 
     @Slot(int, int)
     def keyPaintRange(self, first, last):
         """The drag started on a keyframe button passed the rows first..last of the list (by
         index, so rows scrolled out of sight count too): every value there that shows a
         keyframe button gets the same state."""
-        if getattr(self, "_key_paint", None) is None:
+        if self._key_paint is None:
             return
         rows = self._model.rows
         lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
@@ -2387,9 +2428,12 @@ class Backend(QObject):
 
     @Slot()
     def keyPaintEnd(self):
-        """The drag over the keyframe buttons is over."""
+        """The drag over the keyframe buttons is over: close the undo step keyPaintBegin
+        opened."""
         self._key_paint = None
-        self._end_macro()
+        if self._key_paint_own:
+            self._key_paint_own = False
+            self._end_macro()
 
     def _set_key(self, rid, on):
         """Add (on = True) or remove (False) the keyframe at the current time, or toggle it
@@ -2401,7 +2445,7 @@ class Backend(QObject):
         result = [None]
 
         def run():
-            params = [p for p in row.params if p is not None and _alive(p)]
+            params = self._each_slot_param(row)
             if not params:
                 return
             first = params[0]
@@ -2527,7 +2571,7 @@ class Backend(QObject):
 
     def _write_values(self, row, values, title):
         """values: {dimension: value}, written to every target's Param as one undo step."""
-        params = [p for p in row.params if p is not None and _alive(p)]
+        params = self._each_slot_param(row)
         own = self._begin_macro(title)
         try:
             for p in params:
@@ -3042,22 +3086,6 @@ class Backend(QObject):
         self._guard("removeModifier", run)
         self._structural_edit()
 
-    @Slot(int, int, int, bool)
-    def setModifierEnabled(self, rid, dim, index, enabled):
-        """Switch one modifier of the value's list on or off."""
-        row = self._rows_by_id.get(rid)
-        if self._slot_param(row) is None:
-            return
-        dim = self._dim(row, dim)
-
-        def run():
-            for p in self._each_slot_param(row):
-                lst = p.getModifiersList(dim)
-                m = lst.getModifierAtIndex(index) if lst is not None else None
-                if m is not None:
-                    self._set_effect_enabled(m, enabled)
-        self._guard("setModifierEnabled", run)
-
     @Slot(int, bool)
     def setAllModifiersEnabled(self, rid, enabled):
         """The FX toggle: enable or disable every modifier on the row's Param."""
@@ -3088,6 +3116,8 @@ class Backend(QObject):
         self._guard("setAllModifiersEnabled", run)
 
     def _set_effect_enabled(self, eff, enabled):
+        """Switch an effect or a modifier list on or off: through its "enabled" Param (one
+        undo step) when it has one, else through the attribute."""
         p = eff.param("enabled")
         if p is not None:
             p.setValue(bool(enabled), INV, 0, True)
@@ -3150,7 +3180,7 @@ class Backend(QObject):
         def run():
             """List every project item that can be a source, except the selected objects
             themselves."""
-            icons = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
+            icons = MEDIA_ICONS
             for item in self._project().getAllProjectItems():
                 eff = item.getMainEffectInstance()
                 if eff is None or not item.getUniqueName():
@@ -3167,7 +3197,7 @@ class Backend(QObject):
     def _dropped_layer(self):
         """The layer a drop on a slot button brings: what the Outliner said it drags, else
         the first layer selected in the Timeline (a drag from the Timeline drags those)."""
-        if DRAGGED["layers"] and time.monotonic() - DRAGGED["time"] < 120:
+        if DRAGGED["layers"] and time.monotonic() - DRAGGED["time"] < DRAG_MAX_AGE:
             layers, DRAGGED["layers"] = DRAGGED["layers"], []
             for layer in layers:
                 if _alive(layer):
@@ -3206,7 +3236,7 @@ class Backend(QObject):
     @Slot(int, result="QVariantList")
     def layerSources(self, rid):
         """Layers of the same composition, for the generator popup's layer list (the button
-        on its "Layer Image" entry): [{id, name: "003 | Grid", color}], top layer first."""
+        on its "Layer Image" entry): [{id, name: "003 | Grid", color, order}], top layer first."""
         row = self._rows_by_id.get(rid)
         p = self._slot_param(row)
         out = []
@@ -3280,9 +3310,9 @@ class Backend(QObject):
             if p.getUniqueName() not in ("transform", "transform3D"):
                 return False
             # With Reset Parent ticked, the dropped layer becomes the New Parent (the tick
-            # and the tree place stay); otherwise it is the parent, in the tree as well (the
-            # user's rule, 2026-12-04). The link goes onto the transform the layer uses, 2D
-            # or 3D, whichever of the two rows took the drop.
+            # and the tree place stay); otherwise it becomes the parent in the tree as well.
+            # The link goes onto the transform the layer uses (2D or 3D), whichever of the
+            # two rows took the drop.
             ap_parent.use_comp(comp)
             if not ap_parent.set_parent(owner, layer):
                 return False
@@ -3317,7 +3347,7 @@ class Backend(QObject):
             done = 0
             try:
                 for p in self._each_slot_param(row):
-                    if _cls(p) in ("Transform2DParam", "Transform3DParam"):
+                    if _cls(p) in TRANSFORM_CLASSES:
                         done += 1 if as_parent(p) else 0
                     else:
                         done += 1 if as_image(p) else 0
@@ -3433,6 +3463,7 @@ class Backend(QObject):
                     mods[str(d)] = {"enabled": bool(lst.enabled),
                                     "list": [self._snap_effect(m, depth + 1) for m in lst.getModifiers() if m.param("parent") is None]}
             except Exception:
+                log("preset: modifiers of %s not read:%s%s" % ("/".join(path), NL, traceback.format_exc()))
                 mods = {}
             if mods:
                 e["mods"] = mods
@@ -3520,7 +3551,7 @@ class Backend(QObject):
             if bool(lst.enabled) != bool(want.get("enabled", True)):
                 self._set_effect_enabled(lst, bool(want.get("enabled", True)))
         except Exception:
-            pass
+            log("preset: switching a modifier list failed:%s%s" % (NL, traceback.format_exc()))
 
     def _apply_snap(self, eff, snap, depth, miss):
         """Make eff's settings those of the snapshot. Names of what could not be made or
@@ -3567,7 +3598,8 @@ class Backend(QObject):
     # ---- presets of a generator / modifier shown in place (the star on its row)
 
     def _row_effects(self, rid):
-        """The generator or modifier of an effect row, in every target; [] for another row."""
+        """(row, [its generator / modifier in every target]) for an effect row; (None, []) for
+        any other row."""
         row = self._rows_by_id.get(rid)
         if row is None or row.kind != "effect":
             return None, []
@@ -3669,31 +3701,11 @@ class Backend(QObject):
             p = self._slot_param(row)
             if p is None or not (row.static.get("canGen") or row.static.get("canMod")):
                 continue
-            try:
-                nd = p.numDimensions
-                mode = p.getDimensionMode().value if nd > 1 else MODE_SINGLE
-                if row.static.get("subDim") is not None:
-                    mode = MODE_SEPARATED
-                stype = self._slot_type(p, mode)
-            except Exception:
-                continue
+            stype = self._row_slot_type(row)
             if stype:
                 out.append({"rid": rid, "slotType": stype, "canGen": bool(row.static.get("canGen")),
                             "canMod": bool(row.static.get("canMod"))})
         return out
-
-    def _preset_info(self, refs_text):
-        """What the Presets panel knows of the first preset in a drag's data: its info dict
-        (cat, dtype, pid...), or None."""
-        import ap_live
-        pp = ap_live.get("presets")
-        if pp is None:
-            return None
-        for r in str(refs_text or "").splitlines():
-            info = pp._by_ref.get(r.strip())
-            if info is not None:
-                return info
-        return None
 
     def _preset_infos(self, refs_text, row, kind):
         """Every preset of a drag's data that fits this input, in the drag's order. A generator
@@ -3707,7 +3719,9 @@ class Backend(QObject):
                 out.append(info)
         return out[:1] if kind == "gen" else out
 
-    def _row_slot_type(self, row, dim=0):
+    def _row_slot_type(self, row):
+        """The EffectType name the row's input takes in its current dimension mode ("" when
+        none)."""
         p = self._slot_param(row)
         if p is None:
             return ""
@@ -3742,6 +3756,8 @@ class Backend(QObject):
         QTimer.singleShot(0, lambda: self._guard("dropPreset", self._drop_preset, int(rid), int(dim), kind, refs_text, int(index)))
 
     def _drop_preset(self, rid, dim, kind, refs_text, index):
+        """Apply the dropped presets that fit the row (one generator, or modifiers stacked from
+        ``index`` on) as one undo step, and report what was missing."""
         row = self._rows_by_id.get(rid)
         presets = [self._presets.get(i["pid"]) for i in self._preset_infos(refs_text, row, kind)]
         presets = [p for p in presets if p is not None]
@@ -3761,6 +3777,8 @@ class Backend(QObject):
         self._poll()
 
     def _report_preset(self, preset, done, miss):
+        """Tell the user that a preset could not be applied, or which parts of it were
+        missing."""
         if not done:
             self.message.emit("\"%s\" could not be applied here." % preset["name"])
         elif miss:
@@ -4003,7 +4021,7 @@ class Backend(QObject):
     def revealEffect(self, rid, kind, dim, index):
         """Go to the settings of an applied generator / modifier. Returns the list index of its
         row when the panel shows it; otherwise selects the effect in the timeline, which makes
-        it the panel's target, and returns -1."""
+        it the panel's target, and returns -1. Used by the tests."""
         owner = self._rows_by_id.get(rid)
         if owner is None:
             return -1
@@ -4053,6 +4071,7 @@ class Backend(QObject):
         return "%s:%s" % (_cls(t), t.getUniqueName())
 
     def _tree_row(self, rows, kind, depth, parent, key, static, default_collapsed=False):
+        """A row of the layer tree whose fold state is remembered by key across rebuilds."""
         row = self._new_row(rows, kind, depth, parent, key, dict(static, defaultCollapsed=default_collapsed))
         row.collapsed = self._collapse.get(key, default_collapsed)
         row.static["collapsed"] = row.collapsed
@@ -4138,7 +4157,7 @@ class Backend(QObject):
                         sub_key = "%s/mod%d/%s" % (key, i, c.getUniqueName())
                         sub = self._tree_slot(rows, row, depth + 1, sub_key,
                                               c.getDisplayName() or c.getUniqueName(),
-                                              "image://plugin-res/com.leftangle.AppLib/Icons/Params/Image_Raster", c, True)
+                                              APP_ICONS + "Params/Image_Raster", c, True)
                         before = len(rows)
                         if depth < 40:
                             self._tree_modifiers(rows, sub, c, depth + 2, sub_key)
@@ -4154,7 +4173,7 @@ class Backend(QObject):
         icon = "Params/Numeric" if cls in NUMERIC_CLASSES else ("Params/String" if cls == "StringParamBase" else "Params/Types/Param_Type_Checkbox")
         row = self._tree_row(rows, "tparam", depth, parent, key, {
             "label": p.getDisplayName() or p.getUniqueName(),
-            "icon": "image://plugin-res/com.leftangle.AppLib/Icons/" + icon,
+            "icon": APP_ICONS + icon,
             "canGen": True, "canMod": True, "nd": nd, "leaf": nd > 1,
             "dimLabels": hints.dim_labels(p.getUniqueName(), p.getDisplayName(), nd, "")}, True)
         row.params = [p]
@@ -4255,7 +4274,7 @@ class Backend(QObject):
             enable3d = is2d and bool(target.param("enable3D").getValues(INV)[0])
         except Exception:
             pass
-        # The slots: on a 2D layer the three of the design; on anything else every image input
+        # The slots: Source, Mask and Transform on a 2D layer; on anything else every image input
         # and transform found at its top level.
         slots = []
         if is2d:
@@ -4313,16 +4332,8 @@ class Backend(QObject):
     def _build_tree(self):
         """Build the layer tree of the Selection Overview: the selected objects, top layer first."""
         rows = []
-        self._tree_other_sig = {}
         order = list(enumerate(self._targets))
-
-        def sort_key(pair):
-            t = pair[1]
-            try:
-                return -t.getIndexInComposition() if isinstance(t, Autograph.LayerBase) else 0
-            except Exception:
-                return 0
-        order.sort(key=sort_key)
+        order.sort(key=lambda pair: self._overview_order(pair[1]))
         for index, t in order:
             if not _alive(t) or self._target_key(t) in self._tree_hidden:
                 continue
@@ -4336,7 +4347,6 @@ class Backend(QObject):
                 row.effects = [t]
                 row.params = [None, None]
             else:
-                self._tree_other_sig[self._target_key(t)] = sig
                 self._tree_driven_sig[self._target_key(t)] = sig
         self._tree.reset(rows)
         self._apply_tree_visibility(refresh_all=True)
@@ -4368,7 +4378,7 @@ class Backend(QObject):
                     out.append({"name": name, "icon": _eff_icon("mod", m), "enabled": bool(m.enabled),
                                 "dim": d, "index": i, "selected": self._tag_selected(m)})
         except Exception:
-            pass
+            log("tags of %s not read:%s%s" % (p.getUniqueName() if _alive(p) else "?", NL, traceback.format_exc()))
         return out
 
     def _lists_enabled(self, p, nd):
@@ -4876,7 +4886,7 @@ class Backend(QObject):
 
     @Slot(result="QVariantList")
     def debugRows(self):
-        """Plain snapshot of the rows, for the smoke test."""
+        """Plain snapshot of the rows, for the end-to-end tests."""
         return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
                  "hidden": r.hidden, "state": r.state, "editor": r.static.get("editor", ""),
                  "subDim": r.static.get("subDim", -1), "hasKids": bool(r.static.get("hasKids")),
@@ -4889,7 +4899,7 @@ class Backend(QObject):
 
     @Slot(result="QVariantList")
     def debugTree(self):
-        """Plain snapshot of the layer tree, for the smoke test."""
+        """Plain snapshot of the layer tree, for the end-to-end tests."""
         return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
                  "hidden": r.hidden, "state": r.state, "shape": r.static.get("shapeKind", ""),
                  "canAdd": bool(r.static.get("canAddShape")), "shapeKey": r.static.get("shapeKey", "")}

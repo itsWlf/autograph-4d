@@ -44,7 +44,8 @@ Rectangle {
 
     readonly property real rowHeight: 28 * u
     readonly property real treeWidth: Math.max(370 * u, Math.min(contentWidth - 120 * u, contentWidth * backend.split))
-    // The sections of a row's tree side (keys, tree, source, settings, switches), in the user's order:
+    // The sections of a row's tree side (keys, tree, source, settings, switches), in the order set
+    // in the section bar (backend.sections):
     // [{id, title, x, width, icon}] in pixels. The one without a width of its own (the tree)
     // takes what the others leave. secX / secOn: a section's x, and whether it is shown.
     readonly property var secLayout: {
@@ -64,6 +65,7 @@ Rectangle {
         }
         return out
     }
+    // The laid-out section with this id, or null when it is hidden.
     function sec(id) {
         for (var i = 0; i < secLayout.length; ++i)
             if (secLayout[i].id === id)
@@ -211,10 +213,9 @@ Rectangle {
         marqueeMoved = false
     }
 
-    // The plus: the kinds of layer of the Timeline's own "new layer" menu
-    // (backend.nativeAddButton is that button), in an order of our own. An entry of that menu
-    // has entryID, text, icon and trigger(); it is addressed by its place in the menu
-    // ("7/2" = third entry of the eighth), and found by its entryID.
+    // The Timeline's own "new layer" button; its model is the source of the add-layer list. An
+    // entry of that menu has entryID, text, icon and trigger(); it is addressed by its place in
+    // the menu ("7/2" = third entry of the eighth), and found by its entryID.
     readonly property Item addButton: backend.nativeAddButton
 
     // The add-layer list, in the panel's own order. A string is the entryID of one entry of
@@ -247,9 +248,7 @@ Rectangle {
         return out
     }
 
-    // The add-layer list. The entries are the Timeline's own (read from its "new layer" button),
-    // put into the order and groups that addPlan describes; an entry the plan does not know goes to
-    // the end, so that nothing Autograph adds later is lost.
+    // The add-layer list built from addPlan (see there).
     function addMenuEntries() {
         var all = addButton && addButton.model ? addNative(addButton.model, "", []) : []
         // The entry of the Timeline's menu with this entryID (the nth, where several share one),
@@ -333,7 +332,7 @@ Rectangle {
         backend.refreshNow()
     }
 
-    function addMenuJson() {    // for the test
+    function addMenuJson() {    // Test hook: probes/test_outliner.py calls it by name
         return JSON.stringify(addMenuEntries())
     }
 
@@ -430,7 +429,7 @@ Rectangle {
                  })
     }
 
-    // for the test
+    // Test hooks: probes/test_outliner.py calls these by name.
     function layerMenuJson(uid) { return JSON.stringify(layerMenuEntries(uid)) }
     function emptyMenuJson() { return JSON.stringify(emptyMenuEntries()) }
     function nativeMenuState() { return (nativeMenu.ready ? "ready" : "no timeline") + (nativeMenu.busy ? " busy" : " idle") + " " + nativeMenu.error }
@@ -499,7 +498,7 @@ Rectangle {
         }
     }
 
-    // for the test: is the source input of this layer found at its own centre?
+    // Test hook (probes/test_outliner.py): is the source input of this layer found at its own centre?
     function sourceSlotProbe(uid) {
         var item = null
         for (var i = 0; i < list.count && !item; ++i) {
@@ -542,6 +541,7 @@ Rectangle {
     }
 
     // ---------------------------------------------------------------- popups
+    // A dropdown list below `item`; `done(id)` gets the chosen entry's id.
     function openList(item, entries, current, done) {
         listPopup.show(item, entries, current, done, false)
     }
@@ -576,7 +576,7 @@ Rectangle {
         backend: root.backend
     }
 
-    // Tree arrow as in the design: a filled triangle, pointing right when closed.
+    // Tree arrow: a filled triangle, pointing right when closed.
     component Tri: Item {
         id: tri
         property bool collapsed: false
@@ -584,7 +584,6 @@ Rectangle {
         implicitWidth: 18 * root.u
         implicitHeight: 22 * root.u
         Canvas {
-            id: triCanvas
             anchors.centerIn: parent
             width: 10
             height: 10
@@ -612,7 +611,7 @@ Rectangle {
         property var done: null
         x: 0
         y: parent ? parent.height + 2 : 0
-        padding: 6
+        padding: 6 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: UICore.TextLineInput {
@@ -1048,8 +1047,8 @@ Rectangle {
             MouseArea {
                 id: splitArea
                 anchors.fill: parent
-                anchors.leftMargin: -3
-                anchors.rightMargin: -3
+                anchors.leftMargin: -3 * root.u
+                anchors.rightMargin: -3 * root.u
                 hoverEnabled: true
                 cursorShape: Qt.SplitHCursor
                 preventStealing: true
@@ -1129,6 +1128,8 @@ Rectangle {
                     preventStealing: true
                     property string mode: ""
                     property real px: 0
+                    // Which part of the thumb was hit: its ends zoom, its middle pans; outside it
+                    // the view jumps there and then pans.
                     onPressed: function(mouse) {
                         zoomBar.lo0 = zoomBar.lo; zoomBar.k0 = zoomBar.k
                         zoomBar.v0 = root.backend.viewStart; zoomBar.v1 = root.backend.viewEnd
@@ -1207,7 +1208,6 @@ Rectangle {
             objectName: "olRow"
             required property var row
             required property var st
-            required property bool rowHidden
             required property int index
 
             readonly property bool isLayer: row.kind === "layer"
@@ -1232,7 +1232,6 @@ Rectangle {
 
             // ------------------------------------------------ tree side
             Item {
-                id: left
                 width: root.treeWidth
                 height: parent.height
                 clip: true
@@ -1443,8 +1442,7 @@ Rectangle {
                               + (r.st.differs ? (r.st.follows ? "\nParented to " + r.st.follows + ", not to the layer it is listed under"
                                                               : "\nReset Parent: follows no layer, it is only listed here")
                                               : "")
-                              + (r.st.unlinked ? "
-Not linked: it is listed below this layer but does not follow it. Drag it there again, or switch its 2D / 3D here, to link it."
+                              + (r.st.unlinked ? "\nNot linked: it is listed below this layer but does not follow it. Drag it there again, or switch its 2D / 3D here, to link it."
                                                : "")
                     }
                     HoverHandler { id: numHover }
@@ -1552,19 +1550,15 @@ Not linked: it is listed below this layer but does not follow it. Drag it there 
                     IconBtn {
                         objectName: "olVisible_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
-                        // a guide layer: yellow, and the eye without its dot (the user's design;
-                        // Autograph's own guide icon is a small eye in a blue frame)
+                        // a guide layer: a yellow eye without its pupil (our own icon, not
+                        // Autograph's guide icon, which is a small eye in a blue frame)
                         iconPath: r.st.visible === false ? "Layer/Visibility_OFF"
                                                          : (r.st.guide ? Qt.resolvedUrl("icons/ol_guide.svg") : "Layer/Visibility")
                         tint: !!r.st.guide
                         lit: !!r.st.guide
-                        tip: (r.st.guide ? "Guide layer
-Click: hide or show   Alt + click: a normal layer again"
-                                         : "Visible
-Alt + click: guide layer")
-                             + "
-Ctrl + click: the layer's children too
-Drag up or down: the same for the layers there"
+                        tip: (r.st.guide ? "Guide layer\nClick: hide or show   Alt + click: a normal layer again"
+                                         : "Visible\nAlt + click: guide layer")
+                             + "\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
                         paint: true
                         onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "visible", modifiers) }
                         onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
@@ -1616,7 +1610,6 @@ Drag up or down: the same for the layers there"
 
             // ------------------------------------------------ strip side
             Item {
-                id: lane
                 x: root.stripX
                 width: root.stripWidth
                 height: parent.height
@@ -1810,13 +1803,13 @@ Drag up or down: the same for the layers there"
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 28 * root.u
         width: root.contentWidth
-        height: toastText.implicitHeight + 8
+        height: toastText.implicitHeight + 8 * root.u
         color: "#4a3a1a"
         UICore.Text {
             id: toastText
             objectName: "olToast"
             anchors.fill: parent
-            anchors.margins: 4
+            anchors.margins: 4 * root.u
             wrapMode: Text.Wrap
         }
         Timer { id: toastTimer; interval: 6000; onTriggered: toastText.text = "" }

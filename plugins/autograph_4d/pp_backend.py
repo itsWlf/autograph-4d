@@ -14,7 +14,7 @@ panel's own (pp_library), and refer to presets by "ref" ("a:<id>" / "r:<name>").
 What a preset does when it is used depends on its category and is done by the panel that
 owns what it acts on, reached through ap_live:
 - an output preset goes to the Render Queue's selected entries (a new output) or replaces the
-  settings of its selected outputs (rq_backend.preset_to_selection);
+  settings of its selected outputs (rq_backend.presets_to_selection);
 - a layer preset makes a new layer in the open composition or in the compositions selected in
   the Sources panel (layer_from_preset, here);
 - a generator / modifier preset goes onto the value selected in the Attributes panel
@@ -42,7 +42,13 @@ from ap_backend import Row, RowModel
 from ap_log import log
 
 POLL_MS = 250
-ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/"
+MENU_READ_TRIES = 20        # polls (~5 s) that try to read the effect menus; the menu bar may not exist yet
+HISTORY_MAX = 50            # folders remembered for Back
+OPEN_ALL_DEPTH = 6          # levels of never-shown sub-folders that Expand All opens
+DOUBLE_CLICK_S = 1.0        # a double click this soon after a click keeps the multi-selection
+OTHER_ORDER = 999           # menu order of the fallback "Other" folder: after every real one
+SPLIT_MIN, SPLIT_MAX, SPLIT_DEFAULT = 0.15, 0.85, 0.45     # share of the width taken by the folders
+ICONS ="image://plugin-res/com.leftangle.AppLib/Icons/"
 PRESET_MIME = "application/x-ag4d-preset"
 CATS = ("render", "layer", "gen", "mod")
 CAT_LABEL = {"render": "Render settings", "layer": "Layer Presets", "gen": "Generators", "mod": "Modifiers"}
@@ -68,7 +74,7 @@ def _norm(text):
 # ("Image", "Numeric 2D"...), image modifiers also by category ("Blur And Sharpen"...), and a
 # leaf's entryID is the effect's class ID with Autograph's own prefix
 # ("com.leftangle.AppLib.BlurModifier" for the API's "Autograph.BlurModifier"). Read once, when
-# the panel first needs it (probes/probe_effect_menus.py dumped the whole tree).
+# the panel first needs it.
 
 _MENU_QML = b"""
 import QtQuick
@@ -113,7 +119,7 @@ class EffectMenus:
 
     def load(self):
         """Read the menus; tried on a few polls (the menu bar may not exist yet)."""
-        if self.menus or self._tries > 20:
+        if self.menus or self._tries > MENU_READ_TRIES:
             return bool(self.menus)
         self._tries += 1
         try:
@@ -143,6 +149,8 @@ class EffectMenus:
         return bool(self.menus)
 
     def _build_index(self):
+        """Index every leaf of the two menus by (kind, class name) -> its path from the data type
+        down."""
         self._index = {}
 
         def walk(kind, entries, path):
@@ -180,7 +188,7 @@ class EffectMenus:
                 best = best or path
         if best:
             return best
-        return [(dtype or "Other", "", 999), (name or "?", ap_catalog.effect_icon(kind, name, dtype), 0)]
+        return [(dtype or "Other", "", OTHER_ORDER), (name or "?", ap_catalog.effect_icon(kind, name, dtype), 0)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -192,6 +200,8 @@ _engine = []
 
 
 def _apply_engine():
+    """The Attributes backend (its timer stopped) that makes and snapshots layers for layer
+    presets; made once."""
     if not _engine:
         eng = ap_backend.Backend()
         eng._timer.stop()
@@ -233,10 +243,14 @@ def layer_from_preset(project, comp, preset, where="top", tl=None, keep=None):
         eng._tl = tl
         eng._secs = tl.timecodeToSeconds(tl.currentTime) if tl is not None else 0.0
         eng._targets = [layer]
+        eng._stack_comp = comp
+        eng._macro = True           # the caller's undo step is open: the engine opens none
         eng._apply_snap(layer, data, 0, miss)
     finally:
         eng._tl = None
         eng._targets = []
+        eng._stack_comp = None
+        eng._macro = False
     return layer, miss
 
 
@@ -252,16 +266,19 @@ def snap_layer(layer, tl=None):
 
 
 def release_engine():
+    """Let that engine drop its Autograph objects (Autograph is quitting)."""
     if _engine:
         try:
             _engine[0].release_handles()
         except Exception:
-            pass
+            log("presets: releasing the layer engine failed:\n" + traceback.format_exc())
 
 
 # ---------------------------------------------------------------------------------------------
 
 class Backend(QObject):
+    """Everything Presets.qml talks to: the folder tree, the preset list, the selection, and
+    using presets through the other panels."""
     changed = Signal()
     message = Signal(str)
     renameRequested = Signal(int, bool)      # uid, is a folder (left list)
@@ -289,11 +306,12 @@ class Backend(QObject):
         self._back, self._fwd = [], []
         self._filter = ""
         self._ftype = ""
-        self._split = 0.45
+        self._split = SPLIT_DEFAULT
         self._ver = None
         self._compat = None         # what the Attributes panel has selected
         self._keep = []
-        self._drag_refs = []
+        self._marquee_base = []     # the selection a rectangle selection adds to
+        self._was_sel = None        # (time, selection) of a click that may start a double click
         self._active = True
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
@@ -313,7 +331,7 @@ class Backend(QObject):
     active = Property(bool, lambda self: self._active, _set_active, notify=changed)
 
     def _set_split(self, v):
-        v = max(0.15, min(0.85, float(v)))
+        v = max(SPLIT_MIN, min(SPLIT_MAX, float(v)))
         if abs(v - self._split) > 1e-4:
             self._split = v
             self.changed.emit()
@@ -347,14 +365,15 @@ class Backend(QObject):
         return {"split": self._split, "open": sorted(self._open), "folder": self._folder}
 
     def load_state(self, data):
+        """Take back the workspace state: divider, open folders, the folder shown."""
         data = data or {}
         try:
-            self._split = max(0.15, min(0.85, float(data.get("split", self._split))))
+            self._split = max(SPLIT_MIN, min(SPLIT_MAX, float(data.get("split", self._split))))
         except (TypeError, ValueError):
             pass
         if isinstance(data.get("open"), list):
             self._open = {str(k) for k in data["open"] if isinstance(k, str)}
-        if isinstance(data.get("folder"), str):
+        if isinstance(data.get("folder"), str) and self._valid_key(data["folder"]):
             self._folder = data["folder"]
         self._ver = None
         self.changed.emit()
@@ -560,6 +579,8 @@ class Backend(QObject):
         return flat
 
     def _refresh_tree(self):
+        """Rebuild the folder list when its rows changed, else refresh only the row states that
+        changed."""
         flat = self._tree_flat()
         sig = tuple((k, kind, d, lab, icon, kids) for k, kind, _c, d, lab, icon, kids, _n in flat)
         if sig != self._tsig:
@@ -609,6 +630,8 @@ class Backend(QObject):
         return [i for i in self._folder_infos(self._folder) if self._matches(i)]
 
     def _refresh_items(self):
+        """Rebuild the preset list when its rows changed, else refresh only the row states that
+        changed."""
         infos = self._shown_infos()
         refs = [i["ref"] for i in infos]
         self._isel = [r for r in self._isel if r in self._by_ref]
@@ -649,7 +672,7 @@ class Backend(QObject):
 
     def _fits(self, info, slot):
         stype, can_gen, can_mod = slot
-        if info["cat"] == "gen" and not can_gen or info["cat"] == "mod" and not can_mod:
+        if (info["cat"] == "gen" and not can_gen) or (info["cat"] == "mod" and not can_mod):
             return False
         return bool(stype) and info["dtype"] == stype
 
@@ -664,9 +687,9 @@ class Backend(QObject):
         cat = info["cat"] if info else self._cat_of_key(self._folder)
         if cat == "render":
             rq = ap_live.get("render queue")
-            n_c, n_o = rq.preset_targets() if rq is not None else (0, 0)
-            if not rq:
+            if rq is None:
                 return "Open the Render Queue to use output presets."
+            n_c, n_o = rq.preset_targets()
             return ("Double click: a new output on the %d selected entr%s." % (n_c, "y" if n_c == 1 else "ies")) if n_c else \
                    ("Double click: replaces the settings of the %d selected output%s." % (n_o, "" if n_o == 1 else "s")) if n_o else \
                    "Select entries or outputs in the Render Queue to use an output preset."
@@ -686,6 +709,8 @@ class Backend(QObject):
         self._guard("poll", self._poll_impl)
 
     def _poll_impl(self):
+        """One tick: re-read the preset stores and menus when they changed, keep the shown folder
+        valid, read the Attributes selection, refresh both lists."""
         project = self._project()
         if project is not None and (project.loadingSerialization or project.isClosingProject()):
             return
@@ -695,7 +720,7 @@ class Backend(QObject):
         if info_ver != self._info_ver:
             self._build_infos()
             self._info_ver = info_ver
-        if not self._folder or (self._folder.startswith("folder:") and self._lib.folder(int(self._folder[7:])) is None):
+        if not self._folder or not self._valid_key(self._folder):
             self._folder = "all:" + next((c for c in CATS if any(i["cat"] == c for i in self._infos)), "render")
         self._compat = self._poll_compat()
         ver = (info_ver, self._lib.version, self._folder, self._filter, self._ftype, tuple(sorted(self._open)),
@@ -723,11 +748,13 @@ class Backend(QObject):
             self._go(key)
 
     def _go(self, key, record=True):
+        """Show a folder on the right (recorded for Back unless record is False) and open the
+        folders around it."""
         if key == self._folder:
             return
         if record and self._folder:
             self._back.append(self._folder)
-            del self._back[:-50]
+            del self._back[:-HISTORY_MAX]
             self._fwd = []
         self._folder = key
         self._isel = []
@@ -780,7 +807,7 @@ class Backend(QObject):
         if on:
             self._open = cats | {k for k in self._key_uid if k.startswith(("all:", "node:", "folder:"))}
             # nodes and folders that were never shown: open them through their tree
-            for _ in range(6):
+            for _ in range(OPEN_ALL_DEPTH):
                 flat = self._tree_flat()
                 more = {k for k, kind, _c, _d, _l, _i, kids, _n in flat if kids and kind != "cat"}
                 if more <= self._open:
@@ -800,8 +827,8 @@ class Backend(QObject):
         def add(i, label, icon="", off=False):
             out.append({"id": i, "label": label, "icon": icon, "sep": False, "off": off})
         if kind == "folder":
-            add("new", "New Folder", ICONS + "General/NewFolder.svg")
-            add("newInside", "New Folder Inside", ICONS + "General/NewFolder.svg")
+            add("new", "New Folder", ICONS + "General/NewFolder")
+            add("newInside", "New Folder Inside", ICONS + "General/NewFolder")
             out.append({"id": "", "label": "", "sep": True})
             add("rename", "Rename…")
             f = self._lib.folder(int(key[7:]))
@@ -809,8 +836,8 @@ class Backend(QObject):
                 add("toTop", "Move Out of Its Folder")
             add("delete", "Delete Folder…")
         elif kind in ("cat", "line", "space", "fav", "all", "node"):
-            add("new", "New Folder", ICONS + "General/NewFolder.svg")
-        if kind in ("all", "node", "folder") or kind == "cat":
+            add("new", "New Folder", ICONS + "General/NewFolder")
+        if kind in ("all", "node", "folder", "cat"):
             if out:
                 out.append({"id": "", "label": "", "sep": True})
             add("expand", "Expand All")
@@ -819,6 +846,7 @@ class Backend(QObject):
 
     @Slot(int, str)
     def folderAction(self, uid, arg):
+        """Run an entry of the folder menu (folderMenu)."""
         key = self._uid_key(uid)
         cat = self._cat_of_key(key) if key else ""
         if arg in ("new", "newInside") and cat in CATS:
@@ -836,7 +864,9 @@ class Backend(QObject):
             self.openAll(arg == "expand")
 
     def newFolder(self, cat, parent=0):
-        fid = self._lib.add_folder(cat, self._lib.free_name(cat, parent), parent)
+        """Make a folder with a free name, open its parents and ask QML to start renaming it.
+        Returns its id."""
+        fid =self._lib.add_folder(cat, self._lib.free_name(cat, parent), parent)
         key = "folder:%d" % fid
         self._open.add("cat:" + cat)
         if parent:
@@ -847,7 +877,7 @@ class Backend(QObject):
 
     @Slot(str, result=int)
     def newFolderIn(self, cat):
-        """A new folder at the top of a category (the test, and the line's menu)."""
+        """A new folder at the top of a category (used by the tests)."""
         return self.newFolder(cat) if cat in CATS else 0
 
     @Slot(int, str)
@@ -870,7 +900,14 @@ class Backend(QObject):
         self._poll()
 
     def _valid_key(self, key):
-        return not key.startswith("folder:") or self._lib.folder(int(key[7:])) is not None
+        """False for a key of the user's folders whose folder is gone, or that does not parse
+        (a damaged saved state)."""
+        if not key.startswith("folder:"):
+            return True
+        try:
+            return self._lib.folder(int(key[7:])) is not None
+        except ValueError:
+            return False
 
     @Slot(int, int, str, result=bool)
     def moveFolder(self, drag_uid, target_uid, where):
@@ -949,7 +986,7 @@ class Backend(QObject):
     @Slot("QVariantList")
     def marqueeSelect(self, uids):
         """The presets the rectangle covers right now (row ids, top to bottom)."""
-        base = list(getattr(self, "_marquee_base", []) or [])
+        base = list(self._marquee_base or [])
         refs = [self._uid_ref(int(u)) for u in uids or []]
         sel = base + [r for r in refs if r and r not in base]
         if sel != self._isel:
@@ -964,6 +1001,7 @@ class Backend(QObject):
 
     @Slot(int, bool, bool)
     def selectItem(self, uid, ctrl, shift):
+        """A click on a preset: alone, Ctrl toggles, Shift selects the range from the anchor."""
         ref = self._uid_ref(uid)
         if not ref:
             return
@@ -1024,6 +1062,8 @@ class Backend(QObject):
 
     @Slot(int, str)
     def renameItem(self, uid, name):
+        """Rename a preset (layer / effect presets by id, the user's output presets by name;
+        built-in ones are refused)."""
         ref = self._uid_ref(uid)
         info = self._by_ref.get(ref)
         if info is None or not str(name or "").strip():
@@ -1040,13 +1080,15 @@ class Backend(QObject):
             else:
                 self._lib.rename_ref(ref, "r:" + new)
                 self._isel = ["r:" + new if r == ref else r for r in self._isel]
-                self._ref_uid["r:" + new] = self._ref_uid.pop(ref, self._next_uid())
+                self._ref_uid["r:" + new] = self._ref_uid.pop(ref, None) or self._next_uid()
                 self._isig = None
         self._poll()
 
     @Slot(result="QVariantMap")
     def deleteQuestion(self):
-        """What Delete would do to the selection: {"count", "text", "builtin"}."""
+        """What Delete would do to the selection: {"count", "remove": True when the presets are
+        only taken out of the user's folder shown, "text": the question to ask, "builtin": how
+        many built-in presets are left alone (when remove is False)}."""
         infos = self._sel_infos()
         own = [i for i in infos if not i["builtin"]]
         if self._folder.startswith("folder:"):
@@ -1087,6 +1129,8 @@ class Backend(QObject):
 
     @Slot(result=int)
     def duplicateSelected(self):
+        """Copy the selected presets (into the user's folder shown, too) and select the copies.
+        Returns how many."""
         new = []
         for info in self._sel_infos():
             if info["ref"].startswith("a:"):
@@ -1112,13 +1156,11 @@ class Backend(QObject):
         if not ref:
             return ""
         refs = self._listed(self._isel) if ref in self._isel else [ref]
-        self._drag_refs = refs
-        ap_backend.DRAGGED["presets"] = refs
         return "\n".join(refs)
 
     @Slot()
     def endDrag(self):
-        self._drag_refs = []
+        """A drag out of the list is over (QML says so; nothing is kept for it here)."""
 
     @Slot(str, int, str, result=bool)
     def moveInFolder(self, refs_text, target_uid, where):
@@ -1214,6 +1256,8 @@ class Backend(QObject):
 
     @Slot(int, str)
     def itemAction(self, uid, arg):
+        """Run an entry of the preset menu (itemMenu); Rename, Delete and "Add as Layer #" are
+        handled in QML."""
         ref = self._uid_ref(uid)
         info = self._by_ref.get(ref)
         if info is None:
@@ -1256,8 +1300,8 @@ class Backend(QObject):
         info = self._by_ref.get(self._uid_ref(uid))
         if info is None:
             return
-        was = getattr(self, "_was_sel", None)
-        if was and time.monotonic() - was[0] < 1.0 and info["ref"] in was[1]:
+        was = self._was_sel
+        if was and time.monotonic() - was[0] < DOUBLE_CLICK_S and info["ref"] in was[1]:
             self._isel = [r for r in was[1] if r in self._by_ref]
             self._poll()
         self._was_sel = None
@@ -1280,7 +1324,7 @@ class Backend(QObject):
         if rq is None:
             self.message.emit("Open the Render Queue panel first: output presets go to its selection.")
             return
-        done, text = rq.presets_to_selection([i["name"] for i in infos], mode)
+        _done, text = rq.presets_to_selection([i["name"] for i in infos], mode)
         self.message.emit(text)
 
     def _open_comp(self):
@@ -1308,6 +1352,7 @@ class Backend(QObject):
                     out.append(eff)
             return out
         except Exception:
+            log("presets: reading the Project panel's selection failed:\n" + traceback.format_exc())
             return []
 
     def _use_layer(self, infos, comps, where):
@@ -1370,7 +1415,7 @@ class Backend(QObject):
         if b is None:
             self.message.emit("Open the Attributes panel and select a value there first.")
             return
-        done, text = b.apply_presets_to_selection([i["pid"] for i in infos])
+        _done, text = b.apply_presets_to_selection([i["pid"] for i in infos])
         self.message.emit(text)
 
     # ------------------------------------------------------------------ filters

@@ -63,7 +63,7 @@ Rectangle {
         onPositionChanged: function(mouse) {
             if (!pressed)
                 return
-            if (!dragging && Math.abs(mouse.x - px) > 3) {
+            if (!dragging && Math.abs(mouse.x - px) > 3 * box.u) {
                 dragging = true
                 box.dragBegin()
             }

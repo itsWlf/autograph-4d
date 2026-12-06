@@ -41,6 +41,8 @@ def effect_icon(kind, name, dtype=""):
 
 
 class Catalog(QObject):
+    """Generator / modifier class IDs per data type and their UI names, resolved a few per
+    event-loop turn; ``changed(key)`` says that a list gained names."""
     changed = Signal(str)  # key "<kind>:<EffectType name>"
 
     def __init__(self, parent=None):

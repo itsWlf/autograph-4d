@@ -26,6 +26,8 @@ CATEGORIES = ("render", "layer", "gen", "mod")
 
 
 class Library:
+    """The favourites and user folders of the Presets panel, kept in one JSON file."""
+
     def __init__(self, path=None):
         self._file = path or _FILE
         self._favs = []
@@ -40,7 +42,8 @@ class Library:
         self.version += 1
 
     def _load(self):
-        """Read the file. Folders of an unknown category, or whose parent is gone, are dropped."""
+        """Read the file. Folders of an unknown category, or whose parent is gone (at any depth),
+        are dropped."""
         try:
             with open(self._file, encoding="utf-8") as f:
                 data = json.load(f)
@@ -53,10 +56,16 @@ class Library:
                 folders.append({"id": int(f["id"]), "cat": f["cat"], "name": str(f["name"]),
                                 "parent": int(f.get("parent") or 0),
                                 "items": [str(r) for r in f.get("items", []) if isinstance(r, str)]})
-        ids = {f["id"] for f in folders}
-        self._folders = [f for f in folders if f["parent"] == 0 or f["parent"] in ids]
+        while True:     # dropping a folder orphans its sub-folders: repeat until nothing changes
+            ids = {f["id"] for f in folders}
+            kept = [f for f in folders if f["parent"] == 0 or f["parent"] in ids]
+            if len(kept) == len(folders):
+                break
+            folders = kept
+        self._folders = folders
 
     def _save(self):
+        """Write the file; a failure is logged."""
         self.version += 1
         try:
             with open(self._file, "w", encoding="utf-8") as f:
@@ -68,9 +77,6 @@ class Library:
 
     def is_fav(self, ref):
         return ref in self._favs
-
-    def favorites(self):
-        return list(self._favs)
 
     def set_fav(self, refs, on):
         """Mark presets as favourites, or not."""
@@ -114,6 +120,7 @@ class Library:
         return fid
 
     def free_name(self, cat, parent=0, base="New Folder"):
+        """``base``, or "base 2", "base 3"... whichever is not taken among the folders beside it."""
         names = {f["name"].lower() for f in self.folders(cat, parent)}
         if base.lower() not in names:
             return base
@@ -123,6 +130,7 @@ class Library:
         return "%s %d" % (base, n)
 
     def rename_folder(self, fid, name):
+        """Rename a folder; False for an unknown id or an empty name."""
         f = self.folder(fid)
         name = (name or "").strip()
         if f is None or not name:
@@ -185,6 +193,7 @@ class Library:
         return len(new)
 
     def remove_items(self, fid, refs):
+        """Take refs out of a folder (the presets stay)."""
         f = self.folder(fid)
         if f is None:
             return

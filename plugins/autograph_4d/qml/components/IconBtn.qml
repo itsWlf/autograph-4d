@@ -9,7 +9,7 @@ UICore.ToolButton {
 
     property string iconPath: ""
     property string tip: ""
-    property bool lit: false        // drawn in Autograph's yellow: "something is applied here"
+    property bool lit: false        // drawn in litColor (Autograph's yellow unless set): "this is on"
     property color litColor: UICore.Theme.mainYellowColor
     property bool tint: true        // false keeps the icon's own colours
     property bool shown: true       // false keeps the space but hides and disables the button

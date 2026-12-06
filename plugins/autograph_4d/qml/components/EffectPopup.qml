@@ -5,7 +5,8 @@
 //                   The "Layer Image" entry has a button that opens a third list, the layers
 //                   of the composition: choosing one makes a Layer Image linked to it.
 //   mode "applied"  middle click: the list of what is applied. Click a name to open it on its
-//                   own in the Properties (breadcrumb), the round button to remove it.
+//                   own in the Properties (breadcrumb), the remove button on its left to
+//                   remove it.
 //   mode "parent"   the New Parent field of the Parenting group: only the layer list, and
 //                   choosing a layer makes it the layer the selection follows.
 import QtQuick
@@ -20,7 +21,7 @@ UICore.Popup {
     property QtObject backend: null
     property int rowId: -1
     property string kind: "mod"          // "gen" | "mod"
-    property string mode: "add"          // "add" | "applied"
+    property string mode: "add"          // "add" | "applied" | "parent"
     property var info: ({})
     property var entries: []
     property var sources: []
@@ -48,6 +49,15 @@ UICore.Popup {
         if (f === "")
             return list
         return list.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
+    }
+
+    // The label of dimension `dim` in info.dims (looked up by .dim; by position when not found).
+    function dimLabelOf(dim) {
+        var list = info && info.dims ? info.dims : []
+        for (var i = 0; i < list.length; ++i)
+            if (list[i].dim === dim)
+                return list[i].label
+        return list[dim] ? list[dim].label : ""
     }
 
     // Open the popup on a row's generator or modifier slot. mode "add" lists what can be added,
@@ -318,7 +328,7 @@ UICore.Popup {
                     }
                     UICore.Text {
                         text: appliedRow.modelData.name
-                              + (pop.info.dims && pop.info.dims.length > 1 ? "  (" + pop.info.dims[appliedRow.modelData.dim].label + ")" : "")
+                              + (pop.info.dims && pop.info.dims.length > 1 ? "  (" + pop.dimLabelOf(appliedRow.modelData.dim) + ")" : "")
                         opacity: appliedRow.modelData.enabled === false ? 0.5 : 1
                         elide: Text.ElideRight
                         Layout.fillWidth: true

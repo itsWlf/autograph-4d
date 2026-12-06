@@ -2,8 +2,9 @@
 
 Two things are kept apart:
 
-- The **real parent**: a "Parent Transform" modifier on the child's transform whose
-  ``parent`` Param is linked (setDriverParam) to the other layer's transform. That is what
+- The **real parent**: a parent modifier (class by the pair, ``PARENT_MODS``) on the
+  transform the child uses, whose ``parent`` Param is linked (setDriverParam) to the
+  transform the other layer uses. That is what
   Autograph renders and what its own Timeline shows.
 - The **place in the tree** (the Outliner's rows): normally the real parent. A layer keeps a
   place of its own in ``PLACES`` when it has **Reset Parent** ticked in Attributes (it then
@@ -23,7 +24,7 @@ and scale take up the difference (``set_parent``). That works for layers without
 generators on those values, and for 3D layers that are only turned around z; the others jump,
 as with a plain link.
 
-**2D and 3D (2026-12-04, probes/probe_xdim.py).** A 2D layer switched to 3D uses its
+**2D and 3D.** A 2D layer switched to 3D uses its
 ``transform3D`` instead of its ``transform``. The link always sits on the transform the child
 uses, with the modifier class for the pair (``PARENT_MODS``), and points at the transform the
 parent uses. What Autograph does, and what crashes it:
@@ -76,13 +77,17 @@ INHERIT = {}
 # composition unique name -> set of layer unique names placed in the tree (PLACES) below a
 # layer they could not be linked to: the Outliner's red number
 UNLINKED = {}
-_SEEN = {}          # (composition, layer) -> (parent name, parent 3D) at the last sync_dimensions
+_SEEN = {}          # (composition, layer) -> ((parent name, parent 3D), since, changed) at the last
+#                     sync_dimensions; a key (composition, layer, "now") means "apply once, without
+#                     waiting for a change" (set_inherit)
 PENDING = {}        # layer unique name -> time until which a staged switch of it is running
 _GEN = [0]          # grows when the project closes: a staged switch still waiting then does nothing
 _ASK = object()     # "read the real parent yourself"
 _STALE = {}         # (composition, layer) -> name of the parent of a link left on the unused transform
 _DIM = {}           # (composition, layer) -> 3D? at the last sync_dimensions
-_OWN = {}           # (composition, layer) -> [parent name, parent 3D, own 3D, own values, flip seen at]
+_OWN = {}           # (composition, layer) -> [parent name, parent 3D, own 3D, own values, rebuild seen
+#                     at (or None)], plus a 6th entry, the time the link vanished, while Autograph
+#                     is rebuilding the link (_watch, _unsettled)
 _TOUCHED = {}       # layer unique name -> time of its last 2D / 3D switch (ours, or one seen)
 _LINKED_AT = {}     # layer unique name -> time of the last link made here
 _HEALED = {}        # layer unique name -> time of the last repair after a Timeline switch
@@ -95,6 +100,10 @@ SETTLE = 0.4        # s: how long a parent's new dimension must stand before a c
 STAGE_MS = 450      # ms between the steps of a staged switch
 HOLD = 1.0          # s after Autograph rebuilt a child's link: its own values are held that long
 RETRIES = 12        # how often a switch waits (STAGE_MS each) for Autograph's rebuild of its link
+OWN_SWITCH_GRACE = 1.0  # s: a 2D / 3D change this soon after a switch of ours is not a foreign one
+REBUILD_GRACE = 1.0     # s: remembered own values survive a vanished parent link this long
+LATER_MARGIN = 0.15     # s: a staged step keeps its layers busy this much past its timer
+HEAL_BUSY_STAGES = 2.5  # a repair of stale children keeps the layer busy this many STAGE_MS
 LONG_AGO = -1e9
 
 
@@ -114,6 +123,16 @@ def _key(comp):
     return comp if isinstance(comp, str) else _name(comp)
 
 
+_LOGGED = set()     # what _log_once has logged already
+
+
+def _log_once(what):
+    """Log the exception being handled, once per `what` (some callers run on every poll)."""
+    if what not in _LOGGED:
+        _LOGGED.add(what)
+        log("parenting: %s failed:%s%s" % (what, chr(10), traceback.format_exc()))
+
+
 # ------------------------------------------------------------------ the store
 
 def use_comp(comp):
@@ -125,7 +144,8 @@ def use_comp(comp):
             if wd > 0:
                 _U[0] = wd / 2.0
     except Exception:
-        pass
+        # the 3D keep-in-place math then uses the previous composition's width
+        _log_once("reading the composition's width")
 
 
 def places(comp):
@@ -292,7 +312,8 @@ def unlinked(comp, layer, real=_ASK):
     """True when the layer hangs below a layer in the tree that it should follow but does not
     (the Outliner's red number): it could not be linked, or its link was left on the transform
     it no longer uses. Not meant: Reset Parent (yellow) and layers without a transform, such
-    as materials."""
+    as materials. Not a pure query: it also forgets the red mark (and the tree place) of a
+    layer that is linked after all, or that moved to the top level."""
     if layer.param("transform") is None or is_reset(comp, layer):
         return False
     key, n = _key(comp), _name(layer)
@@ -322,8 +343,8 @@ def _in_real_chain(layer, anc, depth=0):
 # ------------------------------------------------------------------ transform math
 # 2D affine matrices as [a, b, c, d, tx, ty]: x' = a x + c y + tx, y' = b x + d y + ty.
 # A layer's transform is  pos + R(rotation) * S(scale) * (x - anchor), rotation in degrees,
-# counter-clockwise; a parented layer is  parent * own  (checked against the layers' bounding
-# boxes in a test script, and for 3D layers in viewer captures). Autograph gives scripts no
+# counter-clockwise; a parented layer is  parent * own  (verified against the layers' bounding
+# boxes and, for 3D layers, against the rendered result). Autograph gives scripts no
 # matrix: getMatrix needs numpy. A 3D layer is taken as flat here: its x and y in pixels (its
 # values are in units of half the composition's width), its turn around z, and its z apart.
 IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -342,6 +363,7 @@ def mat(v):
 
 
 def mul(m, n):
+    """The product m * n of two such matrices (n is applied first)."""
     return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
             m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]
 
@@ -450,7 +472,7 @@ def keep_place(layer, wm, parent, wz=None):
     else:
         tr.position.setValues([px, py], INV, True)
         tr.rotation.setValue(deg, INV, 0, True)
-        tr.scale.setValues([sx, sy][:len(old)] if len(old) > 1 else [sx], INV, True)
+        tr.scale.setValues([sx, sy] if len(old) > 1 else [sx], INV, True)
     return True
 
 
@@ -477,7 +499,7 @@ def _take_off(layer, pname, remove=True):
             try:
                 mod.param("parent").setDriverParam(None, -1, -1, True)
             except Exception:
-                pass
+                log("parenting: cutting the link of %s failed:%s%s" % (_name(layer), chr(10), traceback.format_exc()))
         if remove:
             ml.removeModifier(mod, True)
         elif driver is not None:
@@ -554,7 +576,7 @@ def set_parent(layer, parent, keep=True):
         try:
             keep_place(layer, wm, parent, wz)
         except Exception:
-            pass
+            log("parenting: keeping %s in place failed:%s%s" % (_name(layer), chr(10), traceback.format_exc()))
     return done
 
 
@@ -663,8 +685,8 @@ def unparent(comp, layer):
 
 
 # ------------------------------------------------------------------ 2D / 3D switches
-# The rules are in the module's docstring. A layer with Inherit Dimension on (off by default;
-# the user's choice, 2026-12-04) takes the 2D / 3D of the layer it really follows.
+# The rules are in the module's docstring. A layer with Inherit Dimension on (off by default)
+# takes the 2D / 3D of the layer it really follows.
 
 def inherits(comp, layer):
     """True when the layer has Inherit Dimension on."""
@@ -743,17 +765,27 @@ def _later(comp, names, ms, fn):
     """Run fn(layers) after ms as one undo step, unless the project closed meanwhile. The
     layers are busy until then: the panels do not poll (busy)."""
     from PySide6.QtCore import QTimer
-    until = time.monotonic() + ms / 1000.0 + 0.15
+    until = time.monotonic() + ms / 1000.0 + LATER_MARGIN
     for n in names:
         PENDING[n] = max(PENDING.get(n, 0.0), until)
     gen = _GEN[0]
 
+    def drop_wants():
+        """The step did not run to its end: forget the switches it was to make, or every later
+        switch of these layers would only update a wish that nothing carries out."""
+        key = _key(comp)
+        for n in names:
+            _WANT.pop((key, n), None)
+
     def run():
+        """The delayed step: skipped when the project closed or changed, else fn(layers) as
+        one undo step."""
         if gen != _GEN[0]:
             return
         try:
             proj = Autograph.app.getActiveProject()
             if proj is None or proj.isClosingProject():
+                drop_wants()
                 return
             layers = [x for x in (comp.getLayerByUniqueName(n) for n in names) if x is not None]
             proj.beginUndoMacro("2D / 3D")
@@ -763,6 +795,7 @@ def _later(comp, names, ms, fn):
                 proj.endUndoMacro()
         except Exception:
             log("staged switch failed:%s%s" % (chr(10), traceback.format_exc()))
+            drop_wants()
     QTimer.singleShot(ms, run)
 
 
@@ -794,8 +827,8 @@ def switch_dimension(comp, layer, on):
     sync_dimensions). The switch runs a little later when the layer was switched a moment ago,
     when Autograph is still rebuilding its link after its parent's switch, or when children
     carry their link on the wrong transform (they are repaired first); a second call meanwhile
-    only changes what that waiting switch will set. Always returns "" (nothing is refused any
-    more; the callers still read it)."""
+    only changes what that waiting switch will set. Returns "" (nothing is refused; no caller
+    reads it)."""
     if layer.param("enable3D") is None:
         return ""
     key, n = _key(comp), _name(layer)
@@ -813,6 +846,8 @@ def switch_dimension(comp, layer, on):
     stale = [x for x in comp.getLayers() if _STALE.get((key, _name(x))) == n and parent_layer(x) is None]
 
     def do(_layers=None):
+        """The switch itself, to the latest wanted dimension; the children's own values are
+        remembered first."""
         want = _WANT.pop(k, bool(on))
         x = comp.getLayerByUniqueName(n)
         if x is not None and x.param("enable3D") is not None and is3d(x) != want:
@@ -826,7 +861,7 @@ def switch_dimension(comp, layer, on):
             left[0] -= 1
             if left[0] == 0:
                 _later(comp, [n], STAGE_MS, do)
-        PENDING[n] = time.monotonic() + 2.5 * STAGE_MS / 1000.0
+        PENDING[n] = time.monotonic() + HEAL_BUSY_STAGES * STAGE_MS / 1000.0
         for x in stale:
             _heal(comp, x, one_done)
         return ""
@@ -882,7 +917,7 @@ def _watch(comp):
             d = is3d(layer)
             prev = _DIM.get(k)
             _DIM[k] = d
-            if prev is not None and prev != d and now - _TOUCHED.get(n, LONG_AGO) > 1.0:
+            if prev is not None and prev != d and now - _TOUCHED.get(n, LONG_AGO) > OWN_SWITCH_GRACE:
                 # switched by someone else (the Timeline, an undo)
                 _TOUCHED[n] = now
                 _OWN.pop(k, None)
@@ -903,7 +938,7 @@ def _watch(comp):
             if c is not None:
                 if len(c) < 6:
                     c.append(now)
-                elif now - c[5] > 1.0:
+                elif now - c[5] > REBUILD_GRACE:
                     _OWN.pop(k, None)
             continue
         if c is not None and len(c) > 5:
@@ -925,7 +960,7 @@ def _watch(comp):
                             if not q.hasKeyFrames() and [float(x) for x in q.getValues(INV)] != vals:
                                 q.setValues(vals, INV, False)
                     except Exception:
-                        pass
+                        _log_once("putting back the own values of " + n)
                     continue
                 c[4] = None
         v = _own_values(layer)
@@ -976,8 +1011,8 @@ def sync_dimensions(comp):
 
 def busy():
     """True while a staged switch (_later) is waiting. The panels skip their polls meanwhile:
-    with the Attributes panel polling, a staged switch crashed Autograph in five test runs out
-    of five; with it paused, in none (2026-12-04; the read that does it was not found)."""
+    while a panel polls during a staged switch, Autograph crashes; which read causes it is not
+    known."""
     if not PENDING:
         return False
     now = time.monotonic()

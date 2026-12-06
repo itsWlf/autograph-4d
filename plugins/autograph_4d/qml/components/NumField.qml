@@ -41,11 +41,11 @@ UICore.SpinBox {
     enabled: !hasGenerator
     implicitWidth: 40 * u
 
-    // Dark field as in the design; Autograph's own tints mark a generator, a keyframe at the
-    // current time and an animated value.
+    // Dark field; Autograph's own tints mark a generator, a keyframe at the current time and an
+    // animated value.
     property color fieldColor: "#1b1b1b"
     background: Rectangle {
-        implicitWidth: 40
+        implicitWidth: 40 * spin.u
         radius: 2
         color: {
             if (spin.hasGenerator)
@@ -120,7 +120,6 @@ UICore.SpinBox {
     }
 
     Column {
-        id: steppers
         visible: !spin.showRange && !spin.hasGenerator && spin.width >= 56 * spin.u && !spin.editing
         anchors.right: parent.right
         anchors.rightMargin: 1

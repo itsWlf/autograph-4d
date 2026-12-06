@@ -27,6 +27,9 @@ BUILTIN = [
 
 
 class Presets:
+    """The store: the built-in presets plus the user's, in memory and in their file; every panel
+    uses shared()."""
+
     def __init__(self, path=None):
         self._file = path or _FILE
         self._user = []

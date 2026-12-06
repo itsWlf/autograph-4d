@@ -1,10 +1,11 @@
 // One row of the Properties list. The row's kind picks the layout:
 //   section  tab heading           group   collapsible group (may carry generator/modifier slots)
 //   value    an editable Param     effect  a generator or modifier applied to the row above
-//   info     a Param this panel cannot edit yet
+//   info     a Param without an editor of ours: a note, or Autograph's own editors embedded
+//            (NativeParam)
 //   tabs     a tab bar inside the list: the tabs of a generator / modifier shown in place
-// Column order follows the design: keyframe button, name, value fields, then the
-// unified/separated button, the generator button and the modifier button.
+// Column order: keyframe button, name, value fields, then the unified/separated button, the
+// generator button and the modifier button.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.impl
@@ -38,7 +39,7 @@ Item {
     height: rowHidden ? 0 : (kind === "section" ? 32 : (kind === "tabs" ? 24 : 26)) * u + extraHeight
     visible: !rowHidden
 
-    // Nested content sits on a slightly darker band, as the sub-groups in the design do.
+    // Nested content sits on a slightly darker band.
     Rectangle {
         anchors.fill: parent
         anchors.leftMargin: 4
@@ -47,7 +48,8 @@ Item {
         color: Qt.rgba(0, 0, 0, d.kind === "effect" ? 0.28 : 0.16)
     }
 
-    // A selected custom parameter (click its name; Delete removes it).
+    // A selected row (click its name, Ctrl adds). Delete removes the selected custom parameters;
+    // presets apply to the selected values.
     Rectangle {
         anchors.fill: parent
         anchors.leftMargin: 4
@@ -123,7 +125,7 @@ Item {
                 x: 8 * d.u
                 text: d.row.label
                 font: UICore.Theme.panelTitleFont
-                Component.onCompleted: font.bold = true
+                Component.onCompleted: font.bold = true     // bold on top of the theme's title font (font is bound as a whole)
             }
             // Custom tabs (compositions) take new parameters, as in the Inspector.
             Rectangle {
@@ -170,6 +172,8 @@ Item {
             property bool paintAdd: true
             property bool paintPlain: true
             function tabIds() { var a = []; for (var i = 0; i < d.row.tabs.length; i++) a.push(d.row.tabs[i].id); return a }
+            // Show the tabs from the pressed one to id. A plain drag shows just that range; with
+            // Ctrl / Shift the range is added to (or taken from) the tabs shown at the press.
             function paintTo(id) {
                 var ids = tabIds(), a = ids.indexOf(paintStart), b = ids.indexOf(id)
                 if (a < 0 || b < 0)
@@ -379,7 +383,7 @@ Item {
                 UICore.Text {
                     text: d.row.label ? d.row.label : ""
                     elide: Text.ElideRight
-                    Layout.preferredWidth: Math.max(40, d.labelWidth - d.indent)
+                    Layout.preferredWidth: Math.max(40 * d.u, d.labelWidth - d.indent)
                 }
                 UICore.Text {
                     visible: !(nativeLoader.item && nativeLoader.item.ok)
@@ -428,12 +432,10 @@ Item {
               onClicked: function(mouse) { d.panel.openValueMenu(menuArea, d.row, mouse.x, mouse.y) }
           }
           RowLayout {
-            id: vrow
             anchors.fill: parent
             spacing: 3
 
             KeyButton {
-                id: keyBtn
                 objectName: "keyBtn_" + d.row.id
                 Layout.leftMargin: 4
                 shown: !!d.row.canKey && !d.hasGen
@@ -449,8 +451,8 @@ Item {
             RowLayout {
                 spacing: 0
                 Layout.leftMargin: d.indent
-                Layout.preferredWidth: Math.max(40, d.labelWidth - d.indent)
-                Layout.maximumWidth: Math.max(40, d.labelWidth - d.indent)
+                Layout.preferredWidth: Math.max(40 * d.u, d.labelWidth - d.indent)
+                Layout.maximumWidth: Math.max(40 * d.u, d.labelWidth - d.indent)
                 Chevron {
                     Layout.preferredWidth: 14 * d.u
                     opacity: d.row.hasKids ? 1 : 0
@@ -653,7 +655,7 @@ Item {
         }
     }
 
-    // Red / Green / Blue / Alpha as buttons side by side (design: Presets_Popup.png). A button
+    // Red / Green / Blue / Alpha as buttons side by side. A button
     // is the channel's checkbox; one that is keyed or driven by a generator / modifier has a
     // coloured edge, and its own row is below (unfold the row).
     Component {

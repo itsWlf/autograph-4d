@@ -10,7 +10,7 @@ import time
 
 from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQuick import QQuickItem  # noqa: F401
+from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
 from ap_log import log
 
@@ -18,15 +18,19 @@ try:
     from shiboken6 import isValid as _is_valid
 except Exception:  # pragma: no cover
     def _is_valid(obj):
-        return True
+        return obj is not None
 
 _RETRY_SECONDS = 3.0
+MAX_DEPTH = 32              # folder levels read per path
 
 
 class ProjectSelection:
+    """Reads the Project panel's selection as display-name paths; finds the panel's selection
+    models on first use, and again after they are gone."""
+
     def __init__(self):
         self._models = []       # [(QItemSelectionModel, name role)]
-        self._keep = []         # wrappers that must outlive the walk
+        self._keep = []         # the selection models, kept referenced
         self._next_search = 0.0
         self._warned = False
 
@@ -110,7 +114,7 @@ class ProjectSelection:
                     path = []
                     cur = idx
                     guard = 0
-                    while cur.isValid() and guard < 32:
+                    while cur.isValid() and guard < MAX_DEPTH:
                         path.append(str(model.data(cur, role) or ""))
                         cur = cur.parent()
                         guard += 1

@@ -22,8 +22,7 @@ Rectangle {
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
     readonly property real contentWidth: debugWidth > 0 ? Math.min(debugWidth, width) : width
     readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
-    // Colours measured from the design (designs/Render Queue/Render Queue Panel.png). Autograph
-    // has one (dark) theme and its Theme colours do not offer these steps, so they are fixed.
+    // Fixed colours: Autograph has one (dark) theme, and its Theme colours do not offer these steps.
     readonly property color barColor: "#181818"         // the band with the buttons
     readonly property color buttonColor: "#444444"      // toolbar buttons, tabs, empty markers
     readonly property color listColor: "#0f0f0f"        // the queue
@@ -141,7 +140,10 @@ Rectangle {
         dropIndent = indent
     }
 
-    // x, y: the mouse in the list's coordinates.
+    // Where a dragged row would land (x, y: the mouse in the list's coordinates). Outputs: before /
+    // after an output of the same composition only. Folders: top 30 % before, bottom quarter after
+    // (closed folders only), else into. Entries: upper half before, else after the entry's last
+    // visible output; below the last entry of a folder, the left edge means "out of the folder".
     function dragMoved(x, y) {
         var cy = y + list.contentY
         var i = list.indexAt(10, cy)
@@ -211,6 +213,7 @@ Rectangle {
     }
 
     // ---------------------------------------------------------------- popups
+    // The dropdown list below `item`; `done(id)` gets the chosen entry's id.
     function openList(item, entries, current, done) {
         listPopup.parent = item
         listPopup.entries = entries ? entries : []
@@ -263,8 +266,6 @@ Rectangle {
         }, px, py)
     }
 
-    function localPath(p) { return p ? "file:///" + String(p).replace(/\\/g, "/") : "" }
-
     // The save dialog for one output, opened at the output's current file.
     function pickOutputFile(uid, currentPath) {
         saveDialog.uid = uid
@@ -280,6 +281,8 @@ Rectangle {
     function pickFolder(currentPath) {
         if (currentPath) {
             var s = String(currentPath).replace(/\\/g, "/")
+            // a dot in the last name is taken for a file name: the dialog opens at its folder
+            // (so a folder named like "v1.2" opens one level up)
             folderDialog.folder = "file:///" + (s.lastIndexOf(".") > s.lastIndexOf("/") ? s.substring(0, s.lastIndexOf("/")) : s)
         }
         folderDialog.open()
@@ -299,6 +302,8 @@ Rectangle {
         onAccepted: root.backend.setPath(String(folder))
     }
 
+    // Dropdown list (entries {id, label, sep, depth}); done(id). Older than
+    // components/MenuPopup.qml, which the other panels use.
     UICore.Popup {
         id: listPopup
         property var entries: []
@@ -307,7 +312,7 @@ Rectangle {
         x: 0
         y: parent ? parent.height + 2 : 0
         width: parent ? Math.max(170 * root.u, parent.width) : 170 * root.u
-        padding: 4
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: ListView {
@@ -350,6 +355,8 @@ Rectangle {
         }
     }
 
+    // Right-click and small command menus (entries {label, arg}); done(entry). Older than
+    // components/MenuPopup.qml, which the other panels use.
     UICore.Popup {
         id: menuPopup
         property var entries: []
@@ -359,7 +366,7 @@ Rectangle {
         property real py: 0
         x: atMouse ? px : 0
         y: atMouse ? py : (parent ? parent.height + 2 : 0)
-        padding: 4
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: ListView {
@@ -402,7 +409,7 @@ Rectangle {
         property var done: null
         x: 0
         y: parent ? parent.height + 2 : 0
-        padding: 6
+        padding: 6 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: UICore.TextLineInput {
@@ -432,7 +439,6 @@ Rectangle {
         border.color: root.fieldBorderColor
         HoverHandler { id: cbHover }
         IconImage {
-            id: cbIcon
             visible: cb.iconUrl !== ""
             x: 6 * root.u
             anchors.verticalCenter: parent.verticalCenter
@@ -487,7 +493,6 @@ Rectangle {
             height: 34 * root.u
             color: root.barColor
             RowLayout {
-                id: toolbar
                 x: 6 * root.u
                 width: content.listWidth - 12 * root.u
                 height: parent.height
@@ -555,7 +560,6 @@ Rectangle {
 
         // ------------------------------------------------------------ the queue
         Rectangle {
-            id: listPane
             y: bar.height
             width: content.listWidth
             height: parent.height - y
@@ -568,7 +572,7 @@ Rectangle {
                 y: visible ? 4 * root.u : 0
                 width: parent.width - 8 * root.u
                 height: visible ? bannerText.implicitHeight + 10 * root.u : 0
-                radius: 3
+                radius: 3 * root.u
                 color: "#4a3a1a"
                 UICore.Text {
                     id: bannerText
@@ -594,6 +598,15 @@ Rectangle {
                     backend: root.backend
                     panel: root
                 }
+                // The keys the list handles itself. Claimed before Autograph's shortcuts see them
+                // (Keys.onShortcutOverride), or a shortcut on the same key would win.
+                function ownKey(event) {
+                    return event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
+                        || (event.key === Qt.Key_A && (event.modifiers & Qt.ControlModifier))
+                        || ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2)
+                            && root.detail && root.detail.kind === "folder")
+                }
+                Keys.onShortcutOverride: function(event) { event.accepted = ownKey(event) }
                 Keys.onPressed: function(event) {
                     if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) {
                         root.backend.removeSelected()
@@ -604,11 +617,12 @@ Rectangle {
                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2) {
                         var d = root.detail
                         if (d && d.kind === "folder") {
-                            var rows = root.backend.debugRows()
+                            var rows = root.backend.debugRows()     // the rows with their state; also a test hook
                             for (var i = 0; i < rows.length; ++i)
                                 if (rows[i].primary && rows[i].kind === "folder") {
                                     var uid = rows[i].id
                                     root.openRename(list, rows[i].name, function(text) { root.backend.renameFolder(uid, text) })
+                                    break
                                 }
                             event.accepted = true
                         }
@@ -703,13 +717,13 @@ Rectangle {
             y: bar.height
             width: Math.max(1, Math.round(3 * root.u))
             height: parent.height - y
-            // as in the design the two sides just meet; the handle shows when the mouse is on it
+            // the two sides just meet; the handle shows when the mouse is on it
             color: splitArea.containsMouse || splitArea.pressed ? root.tabOnColor : root.paneColor
             MouseArea {
                 id: splitArea
                 anchors.fill: parent
-                anchors.leftMargin: -3
-                anchors.rightMargin: -3
+                anchors.leftMargin: -3 * root.u
+                anchors.rightMargin: -3 * root.u
                 hoverEnabled: true
                 cursorShape: Qt.SplitHCursor
                 preventStealing: true
@@ -928,7 +942,7 @@ Rectangle {
                             function(e) {
                                 if (e.arg === "rel") { root.backend.makePathRelative(); return }
                                 if (e.arg === "abs") { root.backend.makePathAbsolute(); return }
-                                var rows = root.backend.debugRows()
+                                var rows = root.backend.debugRows()     // the rows with their state; also a test hook
                                 for (var i = 0; i < rows.length; ++i)
                                     if (rows[i].primary) {
                                         if (e.arg === "copy") root.backend.copyPath(rows[i].id)
@@ -1054,18 +1068,17 @@ Rectangle {
 
     // Messages from the backend (a refused setting, "render finished").
     Rectangle {
-        id: toast
         visible: toastText.text !== ""
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         width: root.contentWidth
-        height: toastText.implicitHeight + 8
+        height: toastText.implicitHeight + 8 * root.u
         color: "#4a3a1a"
         UICore.Text {
             id: toastText
             objectName: "rqToast"
             anchors.fill: parent
-            anchors.margins: 4
+            anchors.margins: 4 * root.u
             wrapMode: Text.Wrap
         }
         Timer { id: toastTimer; interval: 6000; onTriggered: toastText.text = "" }

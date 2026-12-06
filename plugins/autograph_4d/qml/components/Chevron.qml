@@ -1,5 +1,5 @@
-// Expand / collapse arrow for group rows. Drawn here because Autograph's own angle icons are
-// too faint at this size.
+// Down / right arrow: expand / collapse on tree and group rows, and the arrow of dropdowns.
+// Drawn here because Autograph's own angle icons are too faint at this size.
 import QtQuick
 import com.leftangle.UICore 1.0 as UICore
 
@@ -13,7 +13,6 @@ Item {
     implicitHeight: 22 * u
 
     Canvas {
-        id: canvas
         anchors.centerIn: parent
         width: 10
         height: 10

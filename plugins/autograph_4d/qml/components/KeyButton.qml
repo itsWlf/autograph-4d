@@ -1,9 +1,8 @@
 // Keyframe button shown in front of a property name, as in Cinema 4D.
-//   state 0  no animation        hollow grey diamond
-//   state 1  animated, no key at the current time   hollow yellow diamond
-//   state 2  key at the current time                filled yellow diamond
-// A left press toggles a key at the playhead (and a drag from there is reported). Right click goes to the previous key, middle click
-// to the next one.
+//   state 0  no animation                           hollow grey diamond
+//   state 1  animated, no key at the current time   hollow red diamond
+//   state 2  key at the current time                filled red diamond
+// Right click goes to the previous key, middle click to the next one.
 import QtQuick
 import com.leftangle.UICore 1.0 as UICore
 

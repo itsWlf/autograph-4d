@@ -1,4 +1,4 @@
-// Sources panel: an alternative to Autograph's Project panel (design: designs/Sources Panel).
+// Sources panel: an alternative to Autograph's Project panel.
 // The project's folders, footage and compositions as a tree that behaves like the Outliner's:
 // the icon and the name select an item and start a drag (before / after a row, or into a
 // folder), every other spot starts a rectangle selection, Ctrl + drag duplicates compositions.
@@ -8,7 +8,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.impl
 import QtQuick.Layouts
-import QtQuick.Window
 import com.leftangle.UICore 1.0 as UICore
 import "components"
 
@@ -48,8 +47,7 @@ Rectangle {
             var w = i === cols.length - 1 ? Math.max(0, width - x) : Math.round(cols[i].width * colScale)
             out.push({ id: cols[i].id, title: cols[i].title, x: x, width: w, sortMark: cols[i].id === "Name",
                        fixedWidth: i === cols.length - 1,
-                       tip: cols[i].id === "Name" ? "Click to sort everything by name once.
-The order stays yours: drag items to rearrange." : "" })
+                       tip: cols[i].id === "Name" ? "Click to sort everything by name once.\nThe order stays yours: drag items to rearrange." : "" })
             x += w
         }
         return out
@@ -234,8 +232,9 @@ The order stays yours: drag items to rearrange." : "" })
         })
     }
 
-    // above: the list opens over its item instead of below it (for the footer's button)
+    // Test hook: probes/test_sources.py calls it by name.
     function closeLists() { listPopup.close() }
+    // above: the list opens over its item instead of below it (for the footer's button)
     function openList(item, entries, current, done, above) {
         listPopup.show(item, entries, current, done, above)
     }
@@ -259,7 +258,7 @@ The order stays yours: drag items to rearrange." : "" })
         property var done: null
         x: 0
         y: parent ? parent.height + 2 : 0
-        padding: 6
+        padding: 6 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: UICore.TextLineInput {
@@ -297,7 +296,6 @@ The order stays yours: drag items to rearrange." : "" })
         implicitWidth: 18 * root.u
         implicitHeight: 22 * root.u
         Canvas {
-            id: triCanvas
             anchors.centerIn: parent
             width: 10
             height: 10
@@ -324,7 +322,6 @@ The order stays yours: drag items to rearrange." : "" })
         id: bb
         property alias iconPath: bbBtn.iconPath
         property alias tip: bbBtn.tip
-        property alias tint: bbBtn.tint
         property bool flat: false
         signal clicked()
         implicitWidth: 26 * root.u
@@ -333,7 +330,6 @@ The order stays yours: drag items to rearrange." : "" })
         color: flat ? "transparent" : root.buttonColor
         IconBtn { id: bbBtn; anchors.fill: parent; onClicked: bb.clicked() }
     }
-
 
     // ---------------------------------------------------------------- header
     Rectangle {
@@ -631,7 +627,6 @@ The order stays yours: drag items to rearrange." : "" })
             }
 
             Item {
-                id: nameCell
                 x: root.nameX
                 width: root.nameWidth
                 height: parent.height
@@ -858,7 +853,6 @@ The order stays yours: drag items to rearrange." : "" })
                     id: typeRow
                     anchors.centerIn: parent
                     spacing: 5 * root.u
-                    IconImage { source: root.appIcons + "Timeline/Filter_Keyframe"; visible: false }
                     UICore.Text { text: root.backend.filterType !== "" ? root.backend.filterType : "Filter Type" }
                 }
                 MouseArea {

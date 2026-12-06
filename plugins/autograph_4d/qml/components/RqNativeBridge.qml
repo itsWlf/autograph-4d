@@ -92,7 +92,7 @@ Item {
                         objectName: "rqNode"
                         required property var model
                         required property int index
-                        property int row: index
+                        property int row: index         // `row` and `node` are read by rq_backend._collect_nodes
                         property QtObject node: model.node
                         Repeater {
                             model: DelegateModel {

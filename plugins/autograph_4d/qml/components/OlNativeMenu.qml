@@ -17,8 +17,9 @@
 // the parent and anchors.fill), which gives the tree a size and rows, and is put back before
 // the call returns. The holder is invisible (opacity 0, clipped) and below everything.
 //
-// Nothing here keeps an object that a native function returned (see sources-panel.md, "Who
-// owns an item that a function hands to QML"): itemAtCell gives a delegate, which has a parent.
+// Nothing here keeps an object that a native function returned: such an object becomes the QML
+// engine's to delete (see OWNERSHIP in SpNativeBridge.qml). itemAtCell gives a delegate, which
+// has a parent.
 import QtQuick
 import QtQuick.Window
 
@@ -244,8 +245,8 @@ Item {
                         x.trigger()
                     ok = true
                 } else {
-                    // which of the two it was is in the text: this failed once in a test run
-                    // (Mode > Normal right after Mode > Add) and passed in the runs around it
+                    // say which check failed (missing, another entry at that place, or greyed):
+                    // the menu can change between read() and trigger()
                     error = "Autograph's menu does not offer this any more ("
                             + (!x ? "nothing at " + path : ("" + x.entryID) !== String(eid) ? "found " + x.entryID + " at " + path : "greyed") + ")."
                 }

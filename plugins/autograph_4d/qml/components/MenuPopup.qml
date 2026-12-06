@@ -1,5 +1,5 @@
-// A list in a popup: the dropdown lists and right-click menus of the Outliner and the Sources
-// panel. One per panel; show() hangs it on an item.
+// A list in a popup: the dropdown lists and right-click menus of the Outliner, the Sources and
+// the Presets panel. One per panel; show() hangs it on an item.
 //
 // An entry is {id, label, sep, icon, sub, depth, off, checked}:
 //   sep    a line (no label) or a heading (label) instead of something to choose
@@ -189,7 +189,7 @@ Item {
         x: above && parent ? Math.min(0, parent.width - width) : 0
         y: !parent ? 0 : (above ? -height - 2 : parent.height + 2)
         width: Math.max(menu.minWidth, menu.matchParentWidth && parent ? parent.width : 0, menu.fitWidth(entries, padding))
-        padding: 4
+        padding: 4 * menu.u
         modal: false
         font: fontProbe.font        // not the font of whatever it hangs on (a toolbar's is larger)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -280,7 +280,7 @@ Item {
         readonly property real wantedHeight: Math.min(420 * menu.u, sideView.contentHeight) + 2 * padding
         parent: Overlay.overlay
         width: Math.max(150 * menu.u, menu.fitWidth(entries, padding))
-        padding: 4
+        padding: 4 * menu.u
         modal: false
         font: fontProbe.font        // not the font of whatever it hangs on (a toolbar's is larger)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside

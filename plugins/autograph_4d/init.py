@@ -1,7 +1,9 @@
 """Panels for Maxon Autograph: Attributes (a replacement for the Inspector), Render Queue
-(an alternative to the Render Manager), Outliner (an alternative to the Timeline), Tool
-Settings (the viewer's tool options in a panel of their own) and Sources (an alternative to
-the Project panel). In the Panels menu they sit together in an "Autograph 4D" sub-menu.
+(an alternative to the Render Manager), Outliner (an alternative to the Timeline), Sources (an
+alternative to the Project panel) and Presets (every saved preset, in folders). A sixth, Tool
+Settings (the viewer's tool options in a panel of their own), is registered only when the
+environment variable AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an
+"Autograph 4D" sub-menu.
 
 Autograph runs this file at start-up because it is ``<scripts dir>/autograph_4d/init.py``.
 This file follows three rules, and breaking one crashes Autograph:
@@ -44,7 +46,7 @@ if SUPPORTED:
     import ap_parent  # noqa: E402
     import ap_store  # noqa: E402
 
-    try:    # a fault in the second panel must not take the first one down
+    try:    # a fault in one panel's module must not take the others down
         import rq_backend  # noqa: E402
     except Exception:
         rq_backend = None
@@ -286,7 +288,7 @@ _live_panels = []
 def _make_panel():
     """The factory Autograph calls for a new Attributes panel. The new panel goes into
     _live_panels: Autograph keeps no reference to the Python object, and a collected panel
-    crashes it. The four below do the same for the other panels."""
+    crashes it. The factories below do the same for the other panels."""
     panel = AttributesPanel()
     _live_panels.append(panel)
     return panel

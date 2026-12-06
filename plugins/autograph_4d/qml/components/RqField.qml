@@ -14,7 +14,6 @@ Item {
 
     required property var row
     required property var st
-    required property bool rowHidden
     required property int index
 
     property QtObject backend: null
@@ -26,7 +25,7 @@ Item {
     readonly property real cardEnd: type === "group" && index > 0 ? 6 * u : 0
     readonly property real gap: type === "group" && index > 0 ? 8 * u : 0
     readonly property bool on: !!(st && st.enabled)
-    readonly property real labelWidth: panel ? panel.fieldLabelWidth : 130
+    readonly property real labelWidth: panel ? panel.fieldLabelWidth : 130 * u
 
     width: ListView.view ? ListView.view.width - ListView.view.rightMargin : 200
     height: (type === "group" ? 34 : 28) * u + cardEnd + gap
@@ -66,6 +65,7 @@ Item {
                 UICore.Text {
                     text: f.row.label
                     font: UICore.Theme.panelTitleFont
+                    // font.bold cannot be bound next to the whole `font`
                     Component.onCompleted: font.bold = true
                     Layout.fillWidth: true
                 }

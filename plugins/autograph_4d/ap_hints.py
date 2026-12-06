@@ -49,8 +49,8 @@ EFFECT_TABS = [
 ]
 
 # A media file (footage, an image sequence): its reader has one long tab (two, "Video" and
-# "Audio", when the file has sound). Marker Param -> the label of what is left over, where that
-# rest goes among the tabs, and the tabs split off.
+# "Audio", when the file has sound). Marker Param -> the tabs split off; what is left over is
+# named and placed by EFFECT_REST.
 EFFECT_TABS.append(("inputFile", [
     ("source", "Source", ["inputFile", "beforeFirst", "afterLast", "missingFrameMode", "proxyFile", "proxyMode",
                           "enableCaching", "fpsOverride"]),
@@ -63,8 +63,8 @@ EFFECT_REST = {"inputFile": ("Video", 1)}
 
 # Tabs for layers that are not 2D layers (camera, light, mesh, material, 3D asset, audio):
 # Autograph gives them one "General" tab. Every such layer gets its base settings on a tab
-# named after what it is, then "Transform" (always a tab of its own, the user's rule,
-# 2026-12-04), then the tabs listed here, then "Time".
+# named after what it is, then "Transform" (always a tab of its own), then the tabs listed
+# here, then "Time".
 # (marker Param of the layer's main tab, label of the base tab, [(tab id, label, names)])
 LAYER_KINDS = [
     ("camera", "Camera", []),
@@ -191,8 +191,6 @@ def numeric_hint(name, parent_class, nd):
         h.update(NUMERIC[name])
     elif parent_class == "Transform2DParam" and name in PX_IN_TRANSFORM2D:
         h.update(_PX)
-    if parent_class == "Transform3DParam" and name == "rotation":
-        h.update(_DEG)
     return h
 
 

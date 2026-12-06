@@ -18,7 +18,7 @@ import Autograph
 from PySide6.QtCore import QAbstractItemModel, QByteArray, QModelIndex, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlComponent
-from PySide6.QtQuick import QQuickItem  # noqa: F401
+from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
 from ap_log import log
 
@@ -37,11 +37,6 @@ _icons = {}         # UI name -> [icon url], in the order Autograph lists the pl
 _loaded = False
 _tries = 0
 _next_try = 0.0
-
-
-def loaded():
-    """True once the icons have been read (load() has succeeded)."""
-    return _loaded
 
 
 def load():

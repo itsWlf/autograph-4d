@@ -32,7 +32,7 @@ Item {
         id: area
         anchors.fill: parent
         readonly property string projectKey: "ProjectPanelDragMimeTypeKey"
-        readonly property string presetKey: "application/x-ag4d-preset"
+        readonly property string presetKey: "application/x-ag4d-preset"     // must match Presets.qml presetMime
 
         function slotUnder(drag) { return root.slotAt ? root.slotAt(drag.x, drag.y) : -1 }
 

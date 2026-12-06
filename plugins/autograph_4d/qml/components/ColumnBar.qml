@@ -1,9 +1,9 @@
 // The bar of column titles above a list (Sources: Name, Type, File Size...; Outliner: Keys,
-// Tree, Source, Switches). A title is dragged sideways to reorder the columns, its right edge
+// Tree, Source, Settings, Switches). A title is dragged sideways to reorder the columns, its right edge
 // to resize one (when `resizable`), and a right click asks the panel for its list of columns.
 // The bar only draws and reports: the panel owns the columns and lays its rows out by them.
 //
-// `columns` is a list of {id, title, x, width, icon, tip, sortMark, fixedWidth}: x and width
+// `columns` is a list of {id, title, x, width, icon, tip, sortMark, fixedWidth, resizeLeft}: x and width
 // in pixels, as the rows use them. `icon` (an image url) is shown in place of a title that does
 // not fit. `fixedWidth` gives that column no edge to drag; `resizeLeft` puts it on the left.
 // For tests: a title is named <namePrefix>Header_<id>, the mark of a drag <namePrefix>HeaderMark.

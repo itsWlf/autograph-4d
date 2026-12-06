@@ -7,13 +7,13 @@ Two very different halves:
    ACTIVE (objectName "<Tool>ToolUI_<what>"). This backend only finds those items and hands
    them to QML (``toolButtons``, ``controls``); qml/ToolPanel.qml reads their properties and
    calls ``click()`` on them. Buttons and checkable buttons obey ``click()``; the tools'
-   dropdowns cannot be set from a plugin (five ways were tried), so those
-   are shown read-only.
+   dropdowns cannot be set from a plugin, so those are shown read-only.
 2. The Align tab is our own arithmetic on the layers' bounding boxes, because the Layout
    tool's two dropdowns (frame, edge) could not be driven. It reproduces what the tool's 22
    buttons do with frame "composition" and edge "centered" (measured against the tool itself)
    and adds the other frames and edges.
 """
+import math
 import time
 import traceback
 
@@ -33,6 +33,7 @@ EDGES = ["interior", "exterior", "centered"]
 TOOL_MARKS = (("Transform2DToolUI_snapToPixels", "select"), ("ShapeToolUI_fillColor", "pen"), ("TextToolUI_newTextOption", "text"),
               ("LayoutToolUI_alignLeft", "layout"), ("MotionPathToolUI_easeInSB", "motion"), ("Transform3DToolUI_space", "select3d"))
 PARENT_CLASSES = ("Transform2DParam",)
+MAX_PARENT_DEPTH = 30       # parent levels followed at most: guards against a parent loop
 
 
 def _alive(obj):
@@ -45,8 +46,8 @@ def _alive(obj):
 
 
 def _mat(pos, rot, scale, anchor):
-    """2D affine [a, b, c, d, tx, ty] of a layer transform (see ol_backend / outliner.md)."""
-    import math
+    """2D affine [a, b, c, d, tx, ty] of a layer transform: a point x goes to
+    pos + R * S * (x - anchor)."""
     th = math.radians(rot)
     cs, sn = math.cos(th), math.sin(th)
     a, b, c, d = cs * scale[0], sn * scale[0], -sn * scale[1], cs * scale[1]
@@ -68,7 +69,6 @@ class Backend(QObject):
         self._edge = "centered"
         self._buttons = []          # the viewer's tool buttons (QML items of Autograph)
         self._bar = None            # the viewer's tool options bar
-        self._layout = None         # its current options layout
         self._controls = {}         # objectName -> native control of the active tool
         self._ctl_sig = None
         self._active_tool = ""
@@ -144,7 +144,7 @@ class Backend(QObject):
 
     def release_handles(self):
         """Drop everything that belongs to Autograph (called when the project closes)."""
-        self._buttons, self._bar, self._layout, self._controls = [], None, None, {}
+        self._buttons, self._bar, self._controls = [], None, {}
         self._ctl_sig = None
         self._active_tool = ""
         self._host, self._docks = None, []
@@ -238,7 +238,6 @@ class Backend(QObject):
         if sig == self._ctl_sig:
             return
         self._ctl_sig = sig
-        self._layout = layout
         self._controls = named
         self._active_tool = next((tool for mark, tool in TOOL_MARKS if mark in named), "")
         self._serial += 1
@@ -251,7 +250,7 @@ class Backend(QObject):
         return project.getLastFocusedTimelinePanel() if project is not None else None
 
     def _selected_layers(self, project=None):
-        """Selected 2D layers that can be moved: a 2D transform and a bounding box."""
+        """The Layer2D objects selected in the last focused Timeline, without duplicates."""
         tl = self._timeline(project)
         out = []
         if tl is None:
@@ -285,7 +284,7 @@ class Backend(QObject):
 
     @Slot()
     def rescan(self):
-        """Look for the viewer's tool items now (the panel's refresh button)."""
+        """Look for the viewer's tool items now (used by the test)."""
         self._scan_at = 0.0
         self._poll()
 
@@ -327,15 +326,15 @@ class Backend(QObject):
                 drv = link.getDriverParam(0)
                 if drv and drv[0] is not None:
                     return drv[0]
-        except Exception:
-            pass
+        except Exception as e:
+            log("tool panel: reading a layer's parent failed (taken as none): %s" % e)
         return None
 
     def _parent_linear(self, layer, depth=0):
         """[a, b, c, d] of the parents above the layer (identity without a parent): a move
         wanted in the composition has to be divided by it."""
         ident = [1.0, 0.0, 0.0, 1.0]
-        if depth > 30:
+        if depth > MAX_PARENT_DEPTH:
             return ident
         tr = layer.param("transform")
         if tr is None:
@@ -352,8 +351,8 @@ class Backend(QObject):
                 m = _mat([0.0, 0.0], float(ptr.rotation.getValues(INV)[0]), ([float(x) for x in ptr.scale.getValues(INV)] * 2)[:2], [0.0, 0.0])
                 up = self._parent_linear(ptr.getParentEffect(), depth + 1)
                 return [up[0] * m[0] + up[2] * m[1], up[1] * m[0] + up[3] * m[1], up[0] * m[2] + up[2] * m[3], up[1] * m[2] + up[3] * m[3]]
-        except Exception:
-            pass
+        except Exception as e:
+            log("tool panel: reading a parent's rotation and scale failed (taken as none): %s" % e)
         return ident
 
     def _move(self, tl, layer, dx, dy):
@@ -405,7 +404,7 @@ class Backend(QObject):
             if not layers:
                 return
             comp = tl.activeComposition
-            fmt = comp.getFormat() if comp is not None else (1920, 1080, 1.0)
+            fmt = comp.getFormat() if comp is not None else (1920, 1080, 1.0)     # fallback: the Timeline shows no composition
             if self._frame == "composition":
                 frame = [-fmt[0] / 2.0, -fmt[1] / 2.0, fmt[0] / 2.0, fmt[1] / 2.0]
                 moving = layers
@@ -472,8 +471,8 @@ class Backend(QObject):
             try:
                 project.beginUndoMacro("Align layers")
                 began = True
-            except Exception:
-                pass
+            except Exception as e:
+                log("tool panel: no undo step for the alignment: %s" % e)
             # A layer whose parent (or grandparent...) is moved too is carried along by it:
             # take that off its own move.
             wanted = {layer.getUniqueName(): delta for layer, delta in moves}
@@ -481,7 +480,7 @@ class Backend(QObject):
             def carried(layer):
                 """How far a layer is carried along by a parent that is moved in the same go."""
                 up, guard = self._parent_transform(layer), 0
-                while up is not None and guard < 30:
+                while up is not None and guard < MAX_PARENT_DEPTH:
                     owner = up.getParentEffect()
                     if owner is None:
                         break

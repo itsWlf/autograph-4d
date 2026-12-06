@@ -86,13 +86,16 @@ def items_for_drag(project, text, selection=None):
 
 def drag_bytes(pointers):
     """The data of a Project panel drag: base64 of a big-endian int32 count followed by one
-    64-bit address per dragged item (read from a real drag in a test script). The Timeline, the
+    64-bit address per dragged item (the format Autograph's Project panel uses). The Timeline, the
     viewer and the Project panel's own drop code read it."""
     raw = struct.pack(">i", len(pointers)) + b"".join(struct.pack(">Q", p) for p in pointers)
     return QByteArray(base64.b64encode(raw))
 
 
 class _Item:
+    """One project item as the panel sees it. ``uid`` is the row id (kept for the session),
+    ``u`` the unique name, ``parent`` the unique name of its folder, ``up`` the item of the
+    row it hangs below (set while the rows are built)."""
     __slots__ = ("uid", "u", "name", "parent", "plugin", "icon", "cols", "ptr", "kids", "depth", "last", "up")
 
     def __init__(self, uid, u):
@@ -127,10 +130,14 @@ class _Item:
 ALL_COLUMNS = ["Name", "Type", "File Size", "Start TC", "End TC", "Duration", "Resolution", "Framerate", "Sample-Rate",
                "Format", "Video Codec", "Image Bit-Depth", "Audio Channels", "Audio Bit-Depth", "Audio Codec", "File Path"]
 # [title, width]. The widths are shares of the panel's width (the columns always fill it); a
-# new column comes with the share below.
+# new column gets COLUMN_WIDTHS[title], else COLUMN_DEFAULT.
 DEFAULT_COLUMNS = [["Name", 280], ["Type", 110], ["File Size", 110]]
 COLUMN_WIDTHS = {"Name": 280, "File Path": 220}
+COLUMN_DEFAULT = 110
 COLUMN_MIN, COLUMN_MAX = 30, 4000
+PENDING_POLLS = 25          # polls (POLL_MS each, ~5 s) to wait for the items Autograph makes
+CONTENT_RETRY_SECONDS = 2.0  # how often the Project panel's item is looked for while it is missing
+NEEDS_PROJECT_PANEL = "%s needs Autograph's Project panel in the workspace (a hidden tab is enough)."
 
 
 class Backend(QObject):
@@ -159,7 +166,6 @@ class Backend(QObject):
         self._filter = ""
         self._type = ""             # "" = every type
         self._types = []
-        self._name_width = 0.56     # share of the row given to the name column
         self._bridge = None
         self._bridge_comp = None
         self._bridge_failed = False
@@ -173,8 +179,8 @@ class Backend(QObject):
         self._pending = None        # a duplicate whose new items still have to be placed
         self._pending_passes = None  # "Create Composition from EXR passes" whose composition is awaited
         self._imports = None        # the Project panel's kinds of import, read once
-        self._import_hook = None    # the test sets this, so that no dialog opens
-        self._native_passes = True  # False: build the passes composition here (the test checks both)
+        self._import_hook = None    # used by the tests: set, it is called instead of opening a dialog
+        self._native_passes = True  # used by the tests: False builds the passes composition here
         # Render entries made here stay referenced until the project closes: a collected wrapper
         # of an object that Autograph goes on using crashes it (seen as a crash on quit).
         self._keep = []
@@ -211,16 +217,6 @@ class Backend(QObject):
     selCount = Property(int, lambda self: len(self._sel), notify=changed)
     itemCount = Property(int, lambda self: len(self._items), notify=changed)
 
-    def _set_name_width(self, v):
-        """The share of a row the name column gets (the divider in the column titles), kept
-        within sensible limits."""
-        v = max(0.25, min(0.85, float(v)))
-        if abs(v - self._name_width) > 1e-4:
-            self._name_width = v
-            self.changed.emit()
-
-    nameWidth = Property(float, lambda self: self._name_width, _set_name_width, notify=changed)
-
     # ------------------------------------------------------------------ lifetime and persistence
 
     def release_handles(self):
@@ -255,15 +251,11 @@ class Backend(QObject):
 
     def save_state(self):
         """What the workspace keeps: the columns shown, in their order, with their widths."""
-        return {"nameWidth": self._name_width, "columns": [list(c) for c in self._cols]}
+        return {"columns": [list(c) for c in self._cols]}
 
     def load_state(self, data):
         """Take back what the workspace kept (the columns)."""
         data = data or {}
-        try:
-            self._name_width = max(0.25, min(0.85, float(data.get("nameWidth", 0.56))))
-        except (TypeError, ValueError):
-            pass
         cols = []
         for c in data.get("columns") or []:
             try:
@@ -305,7 +297,7 @@ class Backend(QObject):
             if title != "Name":
                 self._cols = [c for c in self._cols if c[0] != title]
         elif title in self._all_columns():
-            self._cols.append([title, COLUMN_WIDTHS.get(title, 110)])
+            self._cols.append([title, COLUMN_WIDTHS.get(title, COLUMN_DEFAULT)])
         self.changed.emit()
         self._refresh_all()
         return self.columnMenu()
@@ -349,6 +341,7 @@ class Backend(QObject):
         return {"order": {(k if k else ROOT_KEY): list(v) for k, v in self._order.items()}, "expanded": sorted(x for x in self._expanded if x)}
 
     def load_project(self, data):
+        """Keep the order and the open folders until the items exist (applied in _poll_impl)."""
         self._pending_project = data if isinstance(data, dict) else None
 
     # ------------------------------------------------------------------ the native Project panel
@@ -397,7 +390,7 @@ class Backend(QObject):
         now = time.monotonic()
         if now < self._content_at:
             return
-        self._content_at = now + 2.0
+        self._content_at = now + CONTENT_RETRY_SECONDS
         content = next((it for it in ap_native.window_items() if ap_native.class_name(it).startswith("ProjectPanelContent")), None)
         self._content = content
         self._bridge.setProperty("content", content)
@@ -500,7 +493,7 @@ class Backend(QObject):
                     elif "err" in e:
                         log("sources: scan: %s" % e["err"])
             except ValueError:
-                pass
+                log("sources: the Project panel's scan returned data that is not JSON")
             self._guard("pin", self._pin, native)
         return native
 
@@ -577,6 +570,7 @@ class Backend(QObject):
         return list(self._kids.get(pu) or [])
 
     def _matches(self, it):
+        """True when the item passes the name and type filters, or something inside it does."""
         text = self._filter.strip().lower()
         ok = (not text or text in it.name.lower()) and (not self._type or (it.cols and it.cols[0] == self._type))
         return ok or any(self._matches(k) for k in self._children(it.u))
@@ -627,7 +621,8 @@ class Backend(QObject):
                 self._rows.touch(i, RowModel.StateRole)
 
     def _col(self, it, title):
-        i = self._header.get(title)
+        """The text of a native column for an item ("" when unknown or "-")."""
+        i =self._header.get(title)
         v = it.cols[i] if i is not None and i < len(it.cols) else ""
         return "" if v == "-" else v
 
@@ -891,6 +886,8 @@ class Backend(QObject):
         return out
 
     def _moving(self, drag_uid):
+        """The items a drag of this row moves: the selection when the row is in it, else the
+        row; top-most only."""
         return self._top_most(self._sel if drag_uid in self._sel else [drag_uid])
 
     def _inside(self, folder_u, names):
@@ -918,7 +915,7 @@ class Backend(QObject):
         to_move = [it for it in items if it.parent != dest]
         if to_move:
             if not self._native() or any(not it.ptr for it in to_move):
-                self.message.emit("Moving items between folders needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+                self.message.emit(NEEDS_PROJECT_PANEL % "Moving items between folders")
                 return False
             self._scan()       # the bridge's item map must be current
             if self._call("moveTo", drag_bytes([it.ptr for it in to_move]), dest) != "true":
@@ -967,7 +964,7 @@ class Backend(QObject):
         only exist a turn later, so the rest (finding them, placing them) is left to the poll
         through self._pending."""
         if not self._native():
-            self.message.emit("Duplicating needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+            self.message.emit(NEEDS_PROJECT_PANEL % "Duplicating")
             return
         before_names = set(self._items)
         self._scan()
@@ -977,7 +974,7 @@ class Backend(QObject):
             self.message.emit("Autograph could not duplicate the selection.")
             return
         # dest None: a plain "Duplicate", the copies stay in their folder
-        self._pending = {"before": before_names, "dest": dest, "beside": beside_u, "first": before, "tries": 25}
+        self._pending = {"before": before_names, "dest": dest, "beside": beside_u, "first": before, "tries": PENDING_POLLS}
 
     def _place_copies(self, project):
         """The copies of a duplicate exist now: move them to where they were dropped."""
@@ -1078,7 +1075,7 @@ class Backend(QObject):
         if project is None or not items:
             return 0
         if not self._native() or any(not it.ptr for it in items):
-            self.message.emit("Moving items into a folder needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+            self.message.emit(NEEDS_PROJECT_PANEL % "Moving items into a folder")
             return 0
         first = items[0]
         made = []
@@ -1183,7 +1180,7 @@ class Backend(QObject):
     def importFiles(self):
         """Autograph's own import dialog; the files land in the Project panel's selected folder."""
         if not self._native():
-            self.message.emit("Importing needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+            self.message.emit(NEEDS_PROJECT_PANEL % "Importing")
             return
         self._call("importMedia")
         self._py_sig = None
@@ -1209,7 +1206,7 @@ class Backend(QObject):
         """Autograph's import dialog for one kind of file (an id of _import_kinds). An image
         sequence can only be imported this way: the plain dialog takes single files."""
         if not self._native():
-            self.message.emit("Importing needs Autograph's Project panel in the workspace (a hidden tab is enough).")
+            self.message.emit(NEEDS_PROJECT_PANEL % "Importing")
             return
         if self._import_hook is not None:
             self._import_hook(kind)
@@ -1332,6 +1329,18 @@ class Backend(QObject):
             self._order[it.parent] = order
             self._kids = None
 
+    def _leaves(self, folder_u):
+        """Every item inside a folder that is not a folder itself, depth first in the panel's
+        order."""
+        out, stack = [], list(self._children(folder_u))
+        while stack:
+            k = stack.pop(0)
+            if k.folder:
+                stack[0:0] = self._children(k.u)
+            else:
+                out.append(k)
+        return out
+
     def _selection_in_order(self, sources=True, comps=True):
         """The selected sources and compositions in the order they were selected. A selected
         folder stands for what is in it, in row order."""
@@ -1341,15 +1350,7 @@ class Backend(QObject):
             it = self._by_uid.get(uid)
             if it is None or uid not in top:
                 continue
-            group = [it]
-            if it.folder:
-                group, stack = [], list(self._children(it.u))
-                while stack:
-                    k = stack.pop(0)
-                    if k.folder:
-                        stack[0:0] = self._children(k.u)
-                    else:
-                        group.append(k)
+            group = self._leaves(it.u) if it.folder else [it]
             for k in group:
                 if k not in out and ((comps and k.comp) or (sources and not k.comp and not k.folder)):
                     out.append(k)
@@ -1367,7 +1368,8 @@ class Backend(QObject):
         return out
 
     def _macro(self, project, title, fn):
-        """Run fn as one undo step."""
+        """Run fn as one undo step. Exceptions are not caught here (unlike the Outliner's
+        _macro): the callers wrap it in _guard."""
         began = False
         try:
             project.beginUndoMacro(title)
@@ -1388,12 +1390,8 @@ class Backend(QObject):
         sources = [it for it in self._top_most(self._sel) if not it.folder]
         # a selected folder stands for the sources in it (not for its compositions)
         for folder in [it for it in self._top_most(self._sel) if it.folder]:
-            stack = list(self._children(folder.u))
-            while stack:
-                k = stack.pop(0)
-                if k.folder:
-                    stack[0:0] = self._children(k.u)
-                elif not k.comp and k not in sources:
+            for k in self._leaves(folder.u):
+                if not k.comp and k not in sources:
                     sources.append(k)
         if project is None or not sources:
             self.message.emit("Select one or more sources or compositions first.")
@@ -1524,7 +1522,7 @@ class Backend(QObject):
             self._pushed = {it.u}
             if self._call("contextAction", it.u, EXR_PASSES_ENTRY) == "ok":
                 # the composition may only be there a moment later: _passes_arrived
-                self._pending_passes = {"before": before, "src": it.u, "tries": 25}
+                self._pending_passes = {"before": before, "src": it.u, "tries": PENDING_POLLS}
                 self._py_sig = None
                 self._refresh(project, force=True)
                 self._passes_arrived(project)
@@ -1651,7 +1649,6 @@ class Backend(QObject):
         would become the Project panel's, the Attributes panel would switch to the dragged
         item, and the layer whose source input the drag is meant for would be gone from it.
         Whoever takes the drop reads the drag's data (items_for_drag)."""
-        return
 
     @Slot()
     def endDrag(self):
@@ -1762,7 +1759,7 @@ class Backend(QObject):
 
     @Slot(result="QVariantList")
     def debugRows(self):
-        """A plain snapshot of the rows, for the test."""
+        """A plain snapshot of the rows (used by the tests)."""
         return [dict(r.static, state=r.state, unique=r.params[0].u, parentUnique=r.params[0].parent) for r in self._rows.rows]
 
     @Slot()
@@ -1773,7 +1770,7 @@ class Backend(QObject):
 
     @Slot(result="QVariantMap")
     def debugState(self):
-        """A plain snapshot of the panel's state, for the test."""
+        """A plain snapshot of the panel's state (used by the tests)."""
         return {"native": self._native(), "items": len(self._items), "sel": [self._by_uid[u].u for u in self._sel if u in self._by_uid],
                 "root": self._root, "pending": self._pending is not None, "header": dict(self._header), "types": list(self._types), "columns": [list(c) for c in self._cols],
                 "order": {k: list(v) for k, v in self._order.items()}}

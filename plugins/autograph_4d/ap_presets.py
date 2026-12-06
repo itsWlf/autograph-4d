@@ -21,6 +21,8 @@ _FILE = os.path.join(DATA_DIR, "Autograph-autograph_4d-presets.json")
 
 
 class Presets:
+    """The store: the presets in memory and in their file; every panel uses shared()."""
+
     def __init__(self, path=None):
         self._file = path or _FILE
         self._items = []

@@ -25,8 +25,11 @@ Rectangle {
     readonly property bool hasTarget: backend.targetCount > 0
     // Layer tree: x of the divider between the name column and the tag column.
     readonly property real treeButtonsWidth: (6 + 24 + 3 + 22 + 6) * u
-    readonly property real treeSplitX: Math.max(70 * u, Math.min(treeArea.width - treeButtonsWidth - 30 * u,
-                                                                 backend.treeSplit * u))
+    readonly property real treeSplitX: clampSplit(backend.treeSplit * u)
+    // The divider stays at least 70 px from the left and leaves the tag column 30 px.
+    function clampSplit(x) {
+        return Math.max(70 * u, Math.min(treeArea.width - treeButtonsWidth - 30 * u, x))
+    }
 
     // Colours of the design, derived from Autograph's theme so they follow it.
     readonly property color bodyColor: UICore.Theme.lightBackgroundColor
@@ -144,6 +147,8 @@ Rectangle {
             }
             reload()
         }
+        // Header star (a Rectangle, implicitWidth 0): right edges aligned, over the button. A row's
+        // star (IconBtn): to the left of the button.
         x: parent ? parent.width - width - (parent.implicitWidth ? parent.width + 4 : 0) : 0
         y: 0
         padding: 0
@@ -255,7 +260,7 @@ Rectangle {
         property int mode: 0
         x: parent ? parent.width - width : 0
         y: parent ? parent.height + 2 : 0
-        padding: 4
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: Column {
@@ -268,16 +273,16 @@ Rectangle {
                 Rectangle {
                     id: dimEntry
                     required property var modelData
-                    width: 150
-                    height: 24
+                    width: 150 * root.u
+                    height: 24 * root.u
                     color: dimHover.hovered ? UICore.Theme.hoverColor
                                             : (dimPopup.mode === modelData.mode ? UICore.Theme.lightBackgroundColor : "transparent")
                     HoverHandler { id: dimHover }
                     Row {
                         anchors.verticalCenter: parent.verticalCenter
-                        x: 6
-                        spacing: 8
-                        Image { source: root.appIcons + dimEntry.modelData.icon; sourceSize: Qt.size(16, 16) }
+                        x: 6 * root.u
+                        spacing: 8 * root.u
+                        Image { source: root.appIcons + dimEntry.modelData.icon; sourceSize: Qt.size(16 * root.u, 16 * root.u) }
                         UICore.Text { text: dimEntry.modelData.label }
                     }
                     UICore.ToolTip { visible: dimHover.hovered; text: dimEntry.modelData.hint; delay: 700 }
@@ -300,14 +305,14 @@ Rectangle {
         property string current: ""
         x: 0
         y: parent ? parent.height + 2 : 0
-        width: parent ? Math.max(150, parent.width) : 150
-        padding: 4
+        width: parent ? Math.max(150 * root.u, parent.width) : 150 * root.u
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: ListView {
             id: choiceList
             clip: true
-            implicitHeight: Math.min(320, contentHeight)
+            implicitHeight: Math.min(320 * root.u, contentHeight)
             model: choicePopup.choices
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { policy: choiceList.contentHeight > choiceList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
@@ -315,14 +320,14 @@ Rectangle {
                 id: choiceEntry
                 required property var modelData
                 width: choiceList.width
-                height: 22
+                height: 22 * root.u
                 color: !modelData.sep && choiceHover.hovered ? UICore.Theme.hoverColor
                        : (modelData.id === choicePopup.current && !modelData.sep ? UICore.Theme.lightBackgroundColor : "transparent")
                 HoverHandler { id: choiceHover }
                 UICore.Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    x: choiceEntry.modelData.sep ? 4 : 12
-                    width: parent.width - x - 10
+                    x: (choiceEntry.modelData.sep ? 4 : 12) * root.u
+                    width: parent.width - x - 10 * root.u
                     text: choiceEntry.modelData.label
                     elide: Text.ElideRight
                     font.bold: !!choiceEntry.modelData.sep
@@ -344,7 +349,7 @@ Rectangle {
         id: filterTypePopup
         x: parent ? Math.min(0, parent.width - width) : 0
         y: parent ? -height - 2 : 0
-        padding: 4
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: Column {
@@ -355,12 +360,12 @@ Rectangle {
                 Rectangle {
                     id: ftEntry
                     required property var modelData
-                    width: 210
-                    height: 24
+                    width: 210 * root.u
+                    height: 24 * root.u
                     color: ftHover.hovered ? UICore.Theme.hoverColor
                                            : (root.backend.filterType === modelData.id ? UICore.Theme.lightBackgroundColor : "transparent")
                     HoverHandler { id: ftHover }
-                    UICore.Text { anchors.verticalCenter: parent.verticalCenter; x: 8; text: ftEntry.modelData.label }
+                    UICore.Text { anchors.verticalCenter: parent.verticalCenter; x: 8 * root.u; text: ftEntry.modelData.label }
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
@@ -388,6 +393,7 @@ Rectangle {
     property int keyPaintIndex: -1
     property real keyPaintWx: 0
     property real keyPaintWy: 0
+    // Index in rowList of the delegate that shows row rid (created delegates only), -1 if none.
     function keyRowIndex(rid) {
         for (var i = 0; i < rowList.count; i++) {
             var it = rowList.itemAtIndex(i)
@@ -397,7 +403,7 @@ Rectangle {
         return -1
     }
     function keyPaintBegin(rid) {
-        keyScroller.y = rowList.height / 2
+        keyScroller.y = rowList.height / 2      // mid-list: no scrolling until the mouse moves
         keyPaintIndex = keyRowIndex(rid)
         root.backend.keyPaintBegin(rid)
     }
@@ -466,7 +472,8 @@ Rectangle {
         return was
     }
 
-    // A small list-of-actions popup: tab and parameter context menus, the parameter type list.
+    // The shared list popup: value, tab and shape menus, and the parameter type list.
+    // entries: [{label, arg, sep?, enabled?}]; menuPopup.action(entry) runs the choice.
     function openMenu(item, entries, px, py) {
         menuPopup.parent = item
         menuPopup.entries = entries
@@ -532,6 +539,8 @@ Rectangle {
             list = root.backend.shapeAddChoices(row.id)
         return list
     }
+    // Run an add-menu entry. A native one runs between beginShapeAdd / endShapeAdd so the backend
+    // can move the new entry into row's folder; any other is made by the backend.
     function shapeMenuRun(row, entry) {
         if (entry.native) {
             root.backend.beginShapeAdd(row.id)
@@ -548,7 +557,7 @@ Rectangle {
         menuPopup.action = function(entry) { root.shapeMenuRun(row, entry) }
         openMenu(item, list)
     }
-    // For the test: the add menu of a folder as JSON, and running one of its entries by name.
+    // Test hooks: the add menu of a folder as JSON, and running one of its entries by label.
     function shapeMenuJson(rowId) {
         return JSON.stringify({ entries: shapeMenuEntries(root.backend.shapeInfo(rowId)), problem: shapeMenu.problem })
     }
@@ -722,6 +731,8 @@ Rectangle {
         }
     }
 
+    // Header of a block: icon, title, optional arrows that step through the selection, optional
+    // section switches.
     component BlockHeader: Rectangle {
         id: bh
         property string title: ""
@@ -775,7 +786,6 @@ Rectangle {
 
         // ------------------------------------------------------------ Selection Overview
         Rectangle {
-            id: overviewBlock
             objectName: "overviewBlock"
             visible: root.backend.showOverview
             width: parent.width
@@ -935,8 +945,7 @@ Rectangle {
                                 if (!pressed)
                                     return
                                 var p = mapToItem(treeArea, mouse.x, mouse.y)
-                                var x = Math.max(70 * root.u, Math.min(treeArea.width - root.treeButtonsWidth - 30 * root.u, p.x))
-                                root.backend.treeSplit = x / root.u
+                                root.backend.treeSplit = root.clampSplit(p.x) / root.u
                             }
                             onDoubleClicked: root.backend.treeSplit = 170
                         }
@@ -991,7 +1000,6 @@ Rectangle {
 
         // ------------------------------------------------------------ Properties
         Rectangle {
-            id: propertiesBlock
             objectName: "propertiesBlock"
             visible: root.backend.showProperties
             y: content.overviewHeight + divider.height
@@ -1192,6 +1200,9 @@ Rectangle {
                                 a.push(t[i].id)
                         return a
                     }
+                    // Show the tabs from the pressed one to id. A plain drag shows just that
+                    // range; with Ctrl / Shift the range is added to (or taken from) the tabs
+                    // shown at the press.
                     function paintTo(id) {
                         var t = root.backend.tabs, ids = []
                         for (var i = 0; i < t.length; i++)
@@ -1287,7 +1298,6 @@ Rectangle {
 
                 // Messages from the backend (a refused modifier, a failed edit)
                 Rectangle {
-                    id: toast
                     visible: toastText.text !== ""
                     Layout.fillWidth: true
                     Layout.preferredHeight: toastText.implicitHeight + 8

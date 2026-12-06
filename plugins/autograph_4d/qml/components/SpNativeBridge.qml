@@ -7,7 +7,7 @@
 // QQmlComponent, is the only place that touches it. Python calls a function with
 // QMetaObject.invokeMethod and reads the answer from `out`.
 //
-// What the content item offers (listed from its meta object in a test script):
+// What the content item offers (from its meta object):
 //   content.projectPanel                  LA_1_0::ProjectPanel: the invokables used below
 //   content.projectItemTreeModel          every project item; itemFromIndex(index)
 //   content.projectItemTreeProxyModel     the same, filtered and sorted, as the tree shows it
@@ -52,8 +52,8 @@ QtObject {
     // hands to JavaScript becomes the JavaScript engine's to delete once nothing here refers to
     // it any more (the items have no QObject parent). Autograph still uses them: an item that
     // was removed stays alive for undo. A garbage collection then deleted it under Autograph,
-    // which crashed on quit, at random (seen 2026-12-02: QQmlEngine.objectOwnership said
-    // JavaScriptOwnership for every item). So:
+    // which crashed on quit, at random (QQmlEngine.objectOwnership reports JavaScriptOwnership
+    // for every item). So:
     //   - scan() is the only place that calls itemFromIndex, and it keeps every item in `found`;
     //   - right after a scan Python sets each new item to CppOwnership (sp_backend._pin, which
     //     reads the object through pick());

@@ -267,7 +267,6 @@ UICore.Popup {
                 border.color: UICore.Theme.outlineColor
             }
             UICore.TextLineInput {
-                id: hexInput
                 objectName: "colorHex"
                 Layout.fillWidth: true
                 text: pop.hexText

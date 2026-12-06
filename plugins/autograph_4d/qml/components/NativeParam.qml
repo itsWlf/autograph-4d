@@ -99,7 +99,9 @@ Item {
     AppLib_D.FrontendObjectTreeViewWithoutHeader {
         id: tree
         objectName: "nativeParamTree"
-        // what the Inspector's own tree carries (PropertiesPanel/PropertiesDockTreeView.qml)
+        // What the Inspector's own tree carries (PropertiesPanel/PropertiesDockTreeView.qml):
+        // rowBackgroundOpacity and propertiesPanel are read by Autograph's delegates;
+        // itemOnPressEnabled only mirrors the Inspector's tree.
         property double rowBackgroundOpacity: 1
         property QtObject propertiesPanel: root.dock && root.dock.propertiesPanel !== undefined ? root.dock.propertiesPanel : null
         property bool itemOnPressEnabled: true

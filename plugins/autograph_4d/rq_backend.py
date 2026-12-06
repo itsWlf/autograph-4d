@@ -24,6 +24,7 @@ Rules learnt the hard way:
 import json
 import os
 import re
+import string
 import time
 import traceback
 
@@ -31,7 +32,7 @@ import Autograph
 from PySide6.QtCore import (QAbstractItemModel, QMetaObject, QModelIndex, QObject, Property, QTimer, QUrl, Signal,
                             Slot, Q_ARG, Q_RETURN_ARG)
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQuick import QQuickItem  # noqa: F401
+from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
 from ap_backend import Row, RowModel, _children
 from ap_log import log
@@ -50,7 +51,17 @@ except Exception:  # pragma: no cover
     _cpp_pointer = None
 
 POLL_MS = 200
+HOLD_TICKS = 15             # polls that keep 100 % shown after a render (~3 s)
+START_GRACE_TICKS = 6       # polls a requested render gets to begin (~1.2 s)
+NATIVE_SEARCH_S = 3.0       # how often the Render Manager's item is looked for while missing
+MIRROR_REBUILD_S = 0.8      # the bridge's mirror of the native tree is rebuilt at most this often
+MAX_ENCODER_ROWS = 60       # encoder parameters read per model, at most
+MAX_NAME_SUFFIX = 100       # "_v2" ... "_v99" tried for a new output whose file collides
+MAX_PASTED_PATH = 400       # longer clipboard text is not taken for a path
+SPLIT_MIN, SPLIT_MAX, SPLIT_DEFAULT = 0.2, 0.8, 0.42    # share of the width taken by the list
 SEQ_SUFFIX = "_####"
+_FRAME_COUNTER = re.compile(r"[_.\- ]?#+")     # a "#" run and the separator before it
+_WORD_CHARS = string.ascii_letters + string.digits + "_"
 # File extension of a container where it differs from the container's id.
 EXTENSIONS = {"matroska": "mkv", "mpeg": "mpg", "jp2000": "jp2", "mxf_opatom": "mxf"}
 RANGE_MODES = [{"id": "source", "label": "Composition Range"}, {"id": "custom", "label": "Custom Range"},
@@ -98,7 +109,19 @@ def _strip_tags(text):
     return re.sub(r"<[^>]+>", "", text or "").strip()
 
 
+def _fraction(percent):
+    """A progress value of the Render Manager as 0..1 for a bar. Autograph counts in percent
+    (0..100) while a render runs and gives -1 when none does; -1 stays -1."""
+    try:
+        v = float(percent)
+    except (TypeError, ValueError):
+        return -1.0
+    return -1.0 if v < 0.0 else min(1.0, v / 100.0)
+
+
 class _Out:
+    """One output file of an entry (a CompRenderFile), with its native nodes and what the panel
+    adds to it (preset, relative folder)."""
     __slots__ = ("uid", "file", "inst", "node", "inst_node", "path", "preset", "modified", "rel", "rel_abs")
 
     def __init__(self, uid, f):
@@ -115,6 +138,7 @@ class _Out:
 
 
 class _Comp:
+    """One entry of the render list (a CompRender): its instances, outputs and native nodes."""
     __slots__ = ("uid", "render", "insts", "outs", "node", "inst_node", "inst_nodes", "expanded", "index", "rel", "rel_abs")
 
     def __init__(self, uid, render):
@@ -132,6 +156,7 @@ class _Comp:
 
 
 class _Folder:
+    """A folder of the panel's own (not in Autograph's render list), saved in the project."""
     __slots__ = ("uid", "name", "collapsed", "items")
 
     def __init__(self, uid, name):
@@ -142,6 +167,8 @@ class _Folder:
 
 
 class Backend(QObject):
+    """Everything RenderQueue.qml talks to: the entries, outputs and folders as rows, the
+    settings of the selection, and rendering."""
     changed = Signal()          # toolbar state, bridge, rendering
     detailChanged = Signal()
     message = Signal(str)
@@ -183,7 +210,9 @@ class Backend(QObject):
         self._fresh = set()         # ids of outputs added here that still need a unique name
         self._path_clip = ""
         self._pending_layout = None
-        self._split = 0.42
+        self._rel_base = None       # the project's folder the relative export folders were last worked out for
+        self._marquee_base = []     # the selection a rectangle selection adds to
+        self._split = SPLIT_DEFAULT
         self._active = True
         self._projsel = ProjectSelection()
         self._timer = QTimer(self)
@@ -216,7 +245,7 @@ class Backend(QObject):
     tab = Property(str, lambda self: self._tab, _set_tab, notify=detailChanged)
 
     def _set_split(self, v):
-        v = max(0.2, min(0.8, float(v)))
+        v = max(SPLIT_MIN, min(SPLIT_MAX, float(v)))
         if abs(v - self._split) > 1e-4:
             self._split = v
             self.changed.emit()
@@ -276,9 +305,9 @@ class Backend(QObject):
         """Take back what the workspace kept: where the divider sits and which tab is open."""
         data = data or {}
         try:
-            self._split = max(0.2, min(0.8, float(data.get("split", 0.42))))
+            self._split = max(SPLIT_MIN, min(SPLIT_MAX, float(data.get("split", SPLIT_DEFAULT))))
         except (TypeError, ValueError):
-            self._split = 0.42
+            self._split = SPLIT_DEFAULT
         if data.get("tab") in TABS:
             self._tab = data["tab"]
         self.changed.emit()
@@ -409,7 +438,7 @@ class Backend(QObject):
             return
         if time.monotonic() < self._next_native_search:
             return
-        self._next_native_search = time.monotonic() + 3.0
+        self._next_native_search = time.monotonic() + NATIVE_SEARCH_S
         found = None
         try:
             for win in QGuiApplication.topLevelWindows():
@@ -474,10 +503,7 @@ class Backend(QObject):
             retry = True        # nothing to rebuild yet
         if len(tops) != len(comps) and not retry:
             # the mirror lost rows (after a removal or a move through the API): build it again
-            now = time.monotonic()
-            if now - self._mirror_rebuilt > 0.8:
-                self._mirror_rebuilt = now
-                self._js("rebuild")
+            if self._rebuild_mirror():
                 return self._attach_nodes(comps, True)
 
         # Files are compared as a set: after moveFile the mirror may still have the old order.
@@ -526,10 +552,7 @@ class Backend(QObject):
                     break
         if len(match) < len(comps) and not retry:
             # an entry found no node: the mirror may be stale, build it again (not every poll)
-            now = time.monotonic()
-            if now - self._mirror_rebuilt > 0.8:
-                self._mirror_rebuilt = now
-                self._js("rebuild")
+            if self._rebuild_mirror():
                 return self._attach_nodes(comps, True)
         for c in comps:
             top = tops[match[c.uid]] if c.uid in match else None
@@ -558,6 +581,16 @@ class Backend(QObject):
                 self._attach_files(mine, insts[assign[j]][1] if j in assign else [])
                 for o in mine:
                     o.inst_node = c.inst_nodes[j]
+
+    def _rebuild_mirror(self):
+        """Ask the bridge to rebuild its mirror of the native tree, at most once per
+        MIRROR_REBUILD_S. True when it did."""
+        now = time.monotonic()
+        if now - self._mirror_rebuilt <= MIRROR_REBUILD_S:
+            return False
+        self._mirror_rebuilt = now
+        self._js("rebuild")
+        return True
 
     def _attach_files(self, outs, nodes):
         """The same for the outputs of one render instance: keep, then content, then order."""
@@ -721,17 +754,17 @@ class Backend(QObject):
             for c in self._comps:
                 if c.uid not in self._plan:
                     continue
-                p = float(c.render.getProgress())
+                p = _fraction(c.render.getProgress())
                 if p >= 0.0:
                     self._plan[c.uid] = 1
-                    total += min(1.0, p)
+                    total += p
                 elif self._plan[c.uid]:
                     self._plan[c.uid] = 2
                     total += 1.0
             progress = total / len(self._plan)
         elif rendering:
             # started from the native panel: show what the manager reports
-            vals = [float(c.render.getProgress()) for c in self._comps]
+            vals = [_fraction(c.render.getProgress()) for c in self._comps]
             vals = [v for v in vals if v >= 0.0]
             progress = sum(vals) / len(vals) if vals else 0.0
         finished = self._rendering and not rendering
@@ -742,7 +775,7 @@ class Backend(QObject):
             self._restore_flags()
             if finished:
                 progress = 1.0
-                self._hold = 15
+                self._hold = HOLD_TICKS
                 self.message.emit("Render finished.")
         if rendering != self._rendering or abs(progress - self._progress) > 1e-4:
             self._rendering = rendering
@@ -811,7 +844,7 @@ class Backend(QObject):
         n = o.node
         override = str(self._np(n, "output_file_override", "") or "")
         if override:
-            base, ext = os.path.splitext(override)
+            ext = os.path.splitext(override)[1]
             name = text.replace("$comp", self._comp_name_of(o))
             self._ns(n, "output_file_override", os.path.dirname(override).replace("\\", "/") + "/" + name + ext)
         elif text.startswith("$comp") and "$comp" not in text[5:]:
@@ -845,8 +878,8 @@ class Backend(QObject):
             fps = float(comp.framerate)
             values["$width"], values["$height"] = str(int(fmt[0])), str(int(fmt[1]))
             values["$fps"] = ("%g" % round(fps, 3)).replace(".", "-")
-        except Exception:
-            pass
+        except Exception as e:
+            log("render queue: the composition's size and frame rate could not be read for the file name: %s" % e)
         # longest first, so that no token is cut by a shorter one
         for token in sorted(values, key=len, reverse=True):
             text = text.replace(token, values[token])
@@ -865,7 +898,7 @@ class Backend(QObject):
         override = str(self._np(n, "output_file_override", "") or "")
         if override:
             base, ext = os.path.splitext(override)
-            base = base + SEQ_SUFFIX if image else re.sub(r"[_.\- ]?#+", "", base)
+            base = base + SEQ_SUFFIX if image else _FRAME_COUNTER.sub("", base)
             self._ns(n, "output_file_override", base + ext)
         elif self._np(n, "inherit_basename", True):
             fix = str(self._np(n, "presufix", "") or "")
@@ -877,10 +910,10 @@ class Backend(QObject):
                 else:
                     self._ns(n, "presufix", fix + SEQ_SUFFIX)
             else:
-                self._ns(n, "presufix", re.sub(r"[_.\- ]?#+", "", fix))
+                self._ns(n, "presufix", _FRAME_COUNTER.sub("", fix))
         else:
             name = str(self._np(n, "name", "") or "")
-            self._ns(n, "name", name + SEQ_SUFFIX if image else re.sub(r"[_.\- ]?#+", "", name))
+            self._ns(n, "name", name + SEQ_SUFFIX if image else _FRAME_COUNTER.sub("", name))
         return True
 
     def _name_fresh_outputs(self):
@@ -895,7 +928,7 @@ class Backend(QObject):
                 mine = _norm(self._abs_path(o))
                 others = {_norm(self._abs_path(x)) for x in c.outs if x is not o}
                 k = 2
-                while mine and mine in others and k < 100:
+                while mine and mine in others and k < MAX_NAME_SUFFIX:
                     self._ns(o.node, "presufix", "_v%d" % k)
                     mine = _norm(self._abs_path(o))
                     k += 1
@@ -909,9 +942,7 @@ class Backend(QObject):
         if n is None or not _is_valid(n):
             self._guard("fileFormat", setattr, o.file, "fileFormat", container)
             return
-        # updateFormat (what the Render Manager calls) also picks the container's default
-        # codecs; setting the "container" property alone leaves the old codec in place.
-        naming = [(k, self._np(n, k)) for k in ("inherit_basename", "is_prefix", "presufix", "name")]
+        naming = [(k, self._np(n, k)) for k in NAME_PROPS]
         try:
             QMetaObject.invokeMethod(n, "updateFormat", Q_ARG("QString", container))
         except Exception:
@@ -954,10 +985,15 @@ class Backend(QObject):
             return ""
         return os.path.normpath(os.path.join(base, rel)).replace("\\", "/")
 
+    def _comp_dir(self, c):
+        """An entry's export folder: its node's, else the API's."""
+        return str(self._np(c.node, "directory", "") or c.render.exportDirectory or "")
+
     def _current_dir(self, x):
+        """The folder an entry or an output exports to now, with forward slashes."""
         if isinstance(x, _Out):
             return self._dir_of(x)
-        return str(self._np(x.node, "directory", "") or x.render.exportDirectory or "").replace("\\", "/")
+        return self._comp_dir(x).replace("\\", "/")
 
     def _apply_dir(self, x, directory):
         """Give an entry or an output a (full) folder."""
@@ -987,7 +1023,7 @@ class Backend(QObject):
         moved (saved, saved under another name), and forget one whose folder was changed
         somewhere else since."""
         base = self._project_dir()
-        moved = base != getattr(self, "_rel_base", None)
+        moved = base != self._rel_base
         self._rel_base = base
         for c in self._comps:
             for x in [c] + list(c.outs):
@@ -1021,7 +1057,7 @@ class Backend(QObject):
         c = self._comp_of(o)
         if not directory or n is None or c is None:
             return
-        comp_dir = str(self._np(c.node, "directory", "") or c.render.exportDirectory or "")
+        comp_dir = self._comp_dir(c)
         current = self._abs_path(o)
         if _norm(directory) == _norm(comp_dir):
             self._ns(n, "output_file_override", "")
@@ -1080,13 +1116,15 @@ class Backend(QObject):
                         compId=comp.getUniqueName() if comp is not None else "",
                         expanded=item.expanded, count=len(item.outs),
                         childSelected=not sel and any(o.uid in self._sel for o in item.outs),
-                        progress=float(item.render.getProgress()))
+                        progress=_fraction(item.render.getProgress()))
         else:
             base.update(name=self._display_name(item), path=self._abs_path(item), preset=self._preset_label(item),
-                        progress=float(self._np(item.node, "progress", -1.0)))
+                        progress=_fraction(self._np(item.node, "progress", -1.0)))
         return base
 
     def _refresh_rows(self):
+        """Rebuild the list's rows when its shape changed (folders, entries, outputs, folding);
+        otherwise refresh only the state of the rows that changed."""
         # (item, depth, owner uid, folder uid, last entry of its folder, stripe)
         flat = []
         stripe = 0
@@ -1209,7 +1247,7 @@ class Backend(QObject):
             return out
         roles = {bytes(v).decode(): int(k) for k, v in model.roleNames().items()}
         root = QModelIndex()
-        for r in range(min(model.rowCount(root), 60)):
+        for r in range(min(model.rowCount(root), MAX_ENCODER_ROWS)):
             idx = model.index(r, 0, root)
 
             def get(name, default=None):
@@ -1251,11 +1289,13 @@ class Backend(QObject):
         return out
 
     def _field(self, rows, key, label, ftype, value, depth=1, enabled=True, **extra):
+        """Append one settings row (static part, state part) to rows."""
         static = {"key": key, "label": label, "type": ftype, "depth": depth}
         static.update(extra)
         rows.append((static, {"value": value, "enabled": bool(enabled)}))
 
     def _group(self, rows, key, label):
+        """Append a group header row; True when the group is unfolded (its rows should follow)."""
         collapsed = key in self._collapsed_groups
         rows.append(({"key": key, "label": label, "type": "group", "depth": 0}, {"value": collapsed, "enabled": True}))
         return not collapsed
@@ -1475,12 +1515,20 @@ class Backend(QObject):
 
     @Slot(int)
     def toggleExpanded(self, uid):
-        """Open or close a folder or an entry in the list."""
+        """Open or close a folder or an entry in the list. When the row is one of several
+        selected rows, every selected folder and entry gets the state this one gets."""
         item = self._by_uid.get(uid)
         if isinstance(item, _Folder):
-            item.collapsed = not item.collapsed
+            opened = item.collapsed
         elif isinstance(item, _Comp):
-            item.expanded = not item.expanded
+            opened = not item.expanded
+        else:
+            return
+        for x in (self._selected() if uid in self._sel else [item]):
+            if isinstance(x, _Folder):
+                x.collapsed = not opened
+            elif isinstance(x, _Comp):
+                x.expanded = opened
         self._poll()
 
     @Slot(str)
@@ -1780,7 +1828,7 @@ class Backend(QObject):
 
     def _move_entries(self, dragged, target, where):
         """A drop of entries or folders: before or after a row, into a folder, or to the end.
-        Only the panel's own order changes; the render manager's list stays as it is."""
+        The render manager's order is then made to follow the list (_apply_native_order)."""
         moving = [x for x in self._selected() if isinstance(x, (_Comp, _Folder))]
         if isinstance(dragged, (_Comp, _Folder)) and dragged not in moving:
             moving.append(dragged)
@@ -1937,7 +1985,7 @@ class Backend(QObject):
         the items' unique names were expected in it as text, so each composition's unique name
         is searched as a whole word in UTF-8 and UTF-16."""
         found = []
-        word = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+        word = _WORD_CHARS
         for item in self._project.getAllProjectItems():
             eff = item.getMainEffectInstance()
             if not isinstance(eff, Autograph.Composition):
@@ -2095,8 +2143,11 @@ class Backend(QObject):
             return
         for x in (self._scope_outs() or self._scope_comps()):
             cur = self._current_dir(x)
+            if not cur:
+                self.message.emit("This has no export folder yet.")
+                continue
             try:
-                rel = os.path.relpath(cur, base).replace("\\", "/") if cur else ""
+                rel = os.path.relpath(cur, base).replace("\\", "/")
             except ValueError:          # another drive: there is no relative path
                 rel = ""
             if not rel:
@@ -2146,7 +2197,7 @@ class Backend(QObject):
         o = self._by_uid.get(uid)
         directory = self._dir_of(o) if isinstance(o, _Out) else ""
         if isinstance(o, _Comp):
-            directory = str(self._np(o.node, "directory", "") or o.render.exportDirectory or "")
+            directory = self._comp_dir(o)
         if directory:
             self._path_clip = directory
             try:
@@ -2163,7 +2214,7 @@ class Backend(QObject):
                 directory = QGuiApplication.clipboard().text().strip().strip('"')
             except Exception:
                 directory = ""
-        if not directory or len(directory) > 400 or "\n" in directory:
+        if not directory or len(directory) > MAX_PASTED_PATH or "\n" in directory:
             self.message.emit("There is no export path to paste.")
             return
         o = self._by_uid.get(uid)
@@ -2177,6 +2228,7 @@ class Backend(QObject):
         self._poll()
 
     def _touch(self, o):
+        """An output changed through the panel: its preset label gets "(*)"."""
         if o.preset:
             o.modified = True
 
@@ -2200,8 +2252,8 @@ class Backend(QObject):
 
         def run():
             """Write one changed setting to everything it applies to. The key's prefix says
-            where it lives: inst. (a render instance), comp. (the entry), enc. (an encoder
-            parameter), or a property of the output itself."""
+            where it lives: inst. (a render instance), comp. (the entry), file. (the output's
+            node), py. (set through the Python API: interlace), enc. (an encoder parameter)."""
             if key == "preset":
                 for o in outs:
                     self._apply_preset(o, str(value))
@@ -2277,8 +2329,8 @@ class Backend(QObject):
         for pname, value in (preset.get("params") or {}).items():
             try:
                 o.file.setProperty(pname, value)
-            except Exception:
-                pass
+            except Exception as e:
+                log("render queue: preset parameter %s not applied: %s" % (pname, e))
 
     @Slot(int, str)
     def applyPreset(self, uid, name):
@@ -2327,7 +2379,8 @@ class Backend(QObject):
         return (sum(1 for x in sel if isinstance(x, _Comp)), sum(1 for x in sel if isinstance(x, _Out)))
 
     def preset_to_selection(self, name, mode):
-        """One output preset from the Presets panel (see presets_to_selection)."""
+        """One output preset from the Presets panel (see presets_to_selection); kept for the
+        tests."""
         return self.presets_to_selection([name], mode)
 
     def presets_to_selection(self, names, mode):
@@ -2348,7 +2401,6 @@ class Backend(QObject):
                 for name in names:
                     before = {id(o.file) for o in c.outs}
                     self.addOutput(c.uid)
-                    c = self._by_uid.get(c.uid, c)
                     for o in c.outs:
                         if id(o.file) not in before:
                             self._guard("applyPreset", self._apply_preset, o, name)
@@ -2383,7 +2435,7 @@ class Backend(QObject):
     @Slot("QVariantList")
     def marqueeSelect(self, uids):
         """The rows the rectangle covers right now (row ids, top to bottom)."""
-        base = list(getattr(self, "_marquee_base", []) or [])
+        base = list(self._marquee_base or [])
         uids = [int(u) for u in uids or [] if int(u) in self._by_uid]
         sel = base + [u for u in uids if u not in base]
         if sel != self._sel:
@@ -2394,6 +2446,7 @@ class Backend(QObject):
 
     @Slot()
     def marqueeEnd(self):
+        """The selection rectangle is done."""
         self._marquee_base = []
 
     # ------------------------------------------------------------------ rendering
@@ -2440,7 +2493,7 @@ class Backend(QObject):
             self.message.emit("Added a frame number (####) to %d image sequence name(s)." % fixed)
         self._restore = saved
         self._plan = plan
-        self._start_ticks = 6
+        self._start_ticks = START_GRACE_TICKS
         if self._js("start") != "ok":
             self._plan = {}
             self._restore_flags()
@@ -2477,7 +2530,8 @@ class Backend(QObject):
 
     @Slot(result="QVariantList")
     def debugRows(self):
-        """A plain snapshot of the list's rows, for the test."""
+        """A plain snapshot of the list's rows (the tests; RenderQueue.qml also looks the
+        primary row up in it)."""
         return [dict(r.state, id=r.id, kind=r.kind, depth=r.depth) for r in self._rows.rows]
 
     @Slot(result="QVariantList")

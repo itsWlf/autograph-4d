@@ -1,4 +1,4 @@
-// Presets panel (design: designs/Presets Panel). On the left the folders of four categories
+// Presets panel. On the left the folders of four categories
 // (Render settings, Layer Presets, Generators, Modifiers): Favorited, All ... Presets (for
 // generators and modifiers with sub-folders that follow Autograph's menus), a line, then the
 // user's own folders. On the right the presets of the chosen folder, each with a star.
@@ -23,7 +23,7 @@ Rectangle {
     readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
     readonly property string presetMime: "application/x-ag4d-preset"
 
-    // the colours every panel of the plugin uses (building-panels.md "One look")
+    // the colours every panel of the plugin uses (same values in Outliner.qml and Sources.qml)
     readonly property color barColor: "#181818"
     readonly property color buttonColor: "#444444"
     readonly property color listColor: "#151515"
@@ -152,6 +152,8 @@ Rectangle {
         menuAnchor.y = q.y
     }
 
+    // The right-click menu of a preset (uid) at the mouse; the backend lists the entries and runs
+    // most of them.
     function openItemMenu(item, x, y, uid) {
         placeAnchor(item, x, y)
         var entries = backend.itemMenu(uid)
@@ -174,6 +176,8 @@ Rectangle {
         })
     }
 
+    // The right-click menu of a folder (uid) at the mouse; the backend lists the entries and runs
+    // most of them.
     function openFolderMenu(item, x, y, uid) {
         placeAnchor(item, x, y)
         var entries = backend.folderMenu(uid)
@@ -193,6 +197,8 @@ Rectangle {
         })
     }
 
+    // Delete (key or menu): inside a user folder it only takes the selection out of the folder;
+    // built-in output presets cannot be deleted (notice); anything else is deleted after a question.
     function askDelete() {
         var q = backend.deleteQuestion()
         if (q.remove) {
@@ -228,7 +234,7 @@ Rectangle {
         property var done: null
         x: 0
         y: parent ? parent.height + 2 : 0
-        padding: 6
+        padding: 6 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: UICore.TextLineInput {
@@ -415,6 +421,7 @@ Rectangle {
                         var types = root.backend.types
                         for (var i = 0; i < types.length; ++i) {
                             entries.push({ id: types[i], label: types[i] })
+                            // after the four categories come the data types, under a heading
                             if (i === 3 && types.length > 4)
                                 entries.push({ id: "", label: "Data type", sep: true })
                         }
@@ -827,7 +834,6 @@ Rectangle {
             id: r
             required property var row
             required property var st
-            required property int index
             objectName: "ppItem_" + row.ref
 
             readonly property bool dropMark: root.itemDragging && root.dropItem === row.id && root.dropWhere !== ""
@@ -935,7 +941,10 @@ Rectangle {
                         root.dropItem = -1
                         root.pressItem = -1
                         moved = false
-                        dragProxy.Drag.mimeData = { "application/x-ag4d-preset": root.dragRefs, "text/plain": root.dragRefs }
+                        var data = {}
+                        data[root.presetMime] = root.dragRefs
+                        data["text/plain"] = root.dragRefs
+                        dragProxy.Drag.mimeData = data
                         dragProxy.Drag.active = true
                     } else {
                         root.itemDragMoved(q.x, q.y)
@@ -951,7 +960,7 @@ Rectangle {
                         root.backend.selectItem(r.row.id, (mouse.modifiers & Qt.ControlModifier) !== 0, (mouse.modifiers & Qt.ShiftModifier) !== 0)
                     moved = false
                 }
-                onCanceled: { moved = false; root.pressItem = -1; root.itemDragging = false; root.backend.endDrag() }
+                onCanceled: { if (moved) root.backend.endDrag(); moved = false; root.pressItem = -1; root.itemDragging = false }
                 onDoubleClicked: function(mouse) {
                     if (mouse.button === Qt.LeftButton)
                         root.backend.activate(r.row.id)

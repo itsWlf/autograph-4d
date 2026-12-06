@@ -16,11 +16,6 @@ def register(kind, backend):
     _panels.setdefault(kind, []).append(backend)
 
 
-def all_of(kind):
-    """Every backend of a kind, the one made first first."""
-    return list(_panels.get(kind, []))
-
-
 def get(kind):
     """The backend of a kind to talk to: one that is shown (its ``_active``), else the one made
     last, else None."""

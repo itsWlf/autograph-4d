@@ -7,8 +7,9 @@ below an opened "key folder" one row per keyframed parameter with its keyframes.
 Everything goes through the Python API:
 - the strip is the layer's ``animatedVisibility`` Param (keyframes on / off) shifted by
   ``time_offset``; ``TimelinePanel.mapParamToTimelineTime`` converts layer time to comp time;
-- a parent is a "Parent Transform" modifier on the layer's ``transform`` whose ``parent`` Param
-  is linked (setDriverParam) to the other layer's ``transform`` (``ap_parent.py``). A layer's
+- a parent is a parent modifier on the transform the layer uses (``transform``, or
+  ``transform3D`` for a layer switched to 3D) whose ``parent`` Param is linked (setDriverParam)
+  to the transform the other layer uses (``ap_parent.py``). A layer's
   place in the tree is its real parent, unless ``ap_parent.PLACES`` gives it another one (a
   material; a layer with Reset Parent or a New Parent set in Attributes);
 - current time, selection and the active composition are the native Timeline panel's
@@ -19,14 +20,13 @@ reorder in the Outliner rewrites the composition's stack so that it reads like t
 row first (``_apply_order``). The number on a row is the layer's place in the render order.
 """
 import json
-import math
 import time
 import traceback
 
 import Autograph
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQuick import QQuickItem  # noqa: F401
+from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
 try:
     from shiboken6 import isValid as _is_valid
@@ -35,7 +35,7 @@ except Exception:  # pragma: no cover
         return obj is not None
 
 import ap_backend
-from ap_backend import Row, RowModel, _children
+from ap_backend import Row, RowModel, _children, _cls
 from ap_log import log
 import ap_hints as hints
 import ap_parent
@@ -64,10 +64,16 @@ LM_SUBCOMP = "createSubCompositionFromSelection"
 LM_OWN = {"remove": "remove", "toggle3D": "threeD"}
 KEY_SCAN_PER_POLL = 4       # layers whose params are searched for keyframes per poll
 MAX_KEY_ROWS = 60
-
-
-def _cls(o):
-    return type(o).__name__
+# Row ids: a layer row is uid * ROW_ID_STRIDE, its key rows follow it (+ 1 + index), so
+# MAX_KEY_ROWS must stay below the stride.
+ROW_ID_STRIDE = 1000
+# Waits counted in polls (POLL_MS each).
+LISTS_EVERY = 6             # the composition and viewer lists are read again every 6th poll (~0.9 s)
+GHOST_WATCH_TICKS = 14      # after a 2D / 3D switch, ghost parent links are undone for ~2 s
+EXT_DROP_TICKS = 20         # a drop from the Project panel waits ~3 s for its new layer
+VIEWER_WAIT_TICKS = 4       # a linked viewer gets ~0.6 s to follow the Timeline by itself
+HISTORY_MAX = 30            # compositions the back button remembers
+NO_SNAP = -1e9              # snap time meaning "no edge snapped"
 
 
 def _val(p, default=None):
@@ -78,6 +84,8 @@ def _val(p, default=None):
 
 
 class _Layer:
+    """One layer of the shown composition as the Outliner sees it: its tree place, real
+    parent, strip and keyframed values (rebuilt by _refresh_layers)."""
     __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "unlinked", "kids", "depth", "index", "keyed", "keyed_params",
                  "a", "scale", "segs", "local_keys", "last")
 
@@ -180,16 +188,18 @@ class Backend(QObject):
         self._viewer_forced = 0
         self._add_button = None     # the Timeline's "new layer" button (its menu is reused)
         self._engine = None         # an Attributes backend, used for its generator popup slots
-        self._keep = []             # layers made from layer presets (kept referenced, see building-panels.md)
+        self._keep = []             # layers made from layer presets, kept referenced: a collected wrapper of an object Autograph still uses crashes it
         self._timeline_item = None  # the Timeline's QML item (drops from the Project panel)
         self._history = []          # composition ids to go back to (double click on a composition layer)
-        self._snap_time = -1e9      # comp time a Shift-drag of a strip is snapped to (-1e9: none)
+        self._snap_time = NO_SNAP   # comp time a Shift-drag of a strip is snapped to (NO_SNAP: none)
         self._ext_drop = None       # (layer names before, target uid, where, last poll tick) of a
         #                             drop from the Project panel whose new layers are still to be placed
         self._3d_prev = {}          # layer name -> enable3D at the last poll
         self._parents_prev = None   # layer name -> parent name (or None) at the last poll
         self._ghost_watch = None    # (switched layer names, parents before, last poll tick)
         self._next_add_search = 0.0
+        self._paint = None          # (flag, value, with children) of a switch drag (flagPaintBegin)
+        self._paint_macro = False   # that drag opened an undo macro
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -282,8 +292,9 @@ class Backend(QObject):
             self._engine = None
 
     def save_state(self):
-        """What the workspace keeps: the divider, and the viewer the panel follows when it
-        follows one. (init.py packs this before Autograph gets it: see ap_store.py.)"""
+        """What the workspace keeps: the divider, the sections of a row (order, shown, widths),
+        and the viewer the panel follows when it follows one. (init.py packs this before
+        Autograph gets it: see ap_store.py.)"""
         state = {"split": self._split, "sections": [[i, bool(on)] for i, on in self._sections],
                  "sectionWidths": dict(self._sec_widths)}
         if self._link:
@@ -291,8 +302,8 @@ class Backend(QObject):
         return state
 
     def load_state(self, data):
-        """Take back what the workspace kept: the divider and the viewer the panel follows. Only
-        printable text counts as a viewer's name."""
+        """Take back what the workspace kept: the divider, the sections of a row and the viewer
+        the panel follows. Only printable text counts as a viewer's name."""
         data = data or {}
         try:
             self._split = max(0.15, min(0.8, float(data.get("split", 0.36))))
@@ -387,12 +398,14 @@ class Backend(QObject):
         with the Attributes panel, ap_parent.PLACES), the folded layers, and the composition
         shown. (The layer order is the render order, which the project holds itself.)"""
         state = {"collapsed": sorted(self._collapsed)}
-        state.update(ap_parent.save())      # "organised", "resetParent"
+        state.update(ap_parent.save())      # "organised", "resetParent", "inheritDimension", "unlinked"
         if self._comp_id:
             state["composition"] = self._comp_id
         return state
 
     def load_project(self, data):
+        """Keep the project's data until the compositions are listed (applied in _poll_impl);
+        the tree places are loaded at once."""
         self._pending_project = data if isinstance(data, dict) else None
         ap_parent.load(self._pending_project)
 
@@ -467,7 +480,7 @@ class Backend(QObject):
             self.changed.emit()
         self._tl = tl
         self._find_add_button()
-        if self._tick % 6 == 1 or not self._compositions:
+        if self._tick % LISTS_EVERY == 1 or not self._compositions:
             self._refresh_lists()
         if self._pending_project is not None and self._comp_objs:
             data, self._pending_project = self._pending_project, None
@@ -630,7 +643,7 @@ class Backend(QObject):
     def _drop_ghost_parents(self, items):
         """Autograph remembers every layer that was ever parented to a layer. When that layer
         is switched between 2D and 3D it rebuilds the parent modifier of all of them a moment
-        later, also of layers that were un-parented since (seen in a test script). So after
+        later, also of layers that were un-parented since. So after
         a switch, a layer that had no parent before it and now hangs below the switched layer
         is un-parented again. Works on the real parents (L.real), before the tree is made."""
         names = {id(L): L.layer.getUniqueName() for L in items}
@@ -640,7 +653,7 @@ class Backend(QObject):
         if switched and self._parents_prev is not None:
             old = self._ghost_watch
             base = old[1] if old is not None else dict(self._parents_prev)
-            self._ghost_watch = (switched | (old[0] if old is not None else set()), base, self._tick + 14)
+            self._ghost_watch = (switched | (old[0] if old is not None else set()), base, self._tick + GHOST_WATCH_TICKS)
         watch = self._ghost_watch
         if watch is not None:
             who, base, until = watch
@@ -651,7 +664,8 @@ class Backend(QObject):
                     n = names[id(L)]
                     if (L.real is not None and names[id(L.real)] in who and n in base and base[n] is None
                             and not ap_parent.recently_linked(L.layer)):
-                        # keep=False: the layer jumped when the ghost link came; it jumps back
+                        # relink, not set_parent: the layer jumped when the ghost link came, so
+                        # it is not kept in place (it jumps back)
                         if self._guard("ghost parent", ap_parent.relink, L.layer, None):
                             L.real = None
         self._parents_prev = {names[id(L)]: (names[id(L.real)] if L.real is not None else None) for L in items}
@@ -766,8 +780,6 @@ class Backend(QObject):
                 segs.append([lo, hi])
         else:
             on_from = None
-            if keys[0][1] is False and len(keys) == 1:
-                on_from = None
             for t, v in keys:
                 ct = a + L.scale * t
                 if v and on_from is None:
@@ -852,7 +864,7 @@ class Backend(QObject):
                 for mod in src.getModifiersList(0).getModifiers():
                     self._walk_keyed(mod, mod.getDisplayName(), out, 1)
             except Exception:
-                pass
+                log("outliner: keyed params of the source failed:\n" + traceback.format_exc())
         # The layer's visibility. Its two default keyframes are just the strip's ends, so alone
         # they do not make the layer "keyframed"; with other rows, or more keys, it is listed.
         try:
@@ -1048,10 +1060,10 @@ class Backend(QObject):
             while p.parent is not None:
                 lines.append(not p.last)
                 p = p.parent
-            flat.append(("layer", L, None, L.uid * 1000, tuple(reversed(lines))))
+            flat.append(("layer", L, None, L.uid * ROW_ID_STRIDE, tuple(reversed(lines))))
             if L.layer.getUniqueName() in self._keys_open:
                 for k, (label, p) in enumerate(L.keyed_params[:MAX_KEY_ROWS]):
-                    flat.append(("key", L, (label, p), L.uid * 1000 + 1 + k, ()))
+                    flat.append(("key", L, (label, p), L.uid * ROW_ID_STRIDE + 1 + k, ()))
         sig = tuple((kind, rid, L.depth, L.last, lines, extra[0] if extra else "") for kind, L, extra, rid, lines in flat)
         if sig != self._row_sig:
             self._row_sig = sig
@@ -1067,8 +1079,8 @@ class Backend(QObject):
             self.changed.emit()
             return
         for i, row in enumerate(self._rows.rows):
-            for (kind, L, extra, rid, lines) in (flat[i],):
-                row.params = [L, extra[1] if extra else None]
+            _kind, L, extra, _rid, _lines = flat[i]
+            row.params = [L, extra[1] if extra else None]
             state = self._row_state(row)
             if state != row.state:
                 row.state = state
@@ -1103,7 +1115,7 @@ class Backend(QObject):
             return
         self._use_composition(comp)         # also switches the Timeline
         if self._viewer() is not None:
-            self._viewer_want = (comp, self._tick + 4)
+            self._viewer_want = (comp, self._tick + VIEWER_WAIT_TICKS)
         self._poll()
 
     @Slot(int)
@@ -1115,7 +1127,7 @@ class Backend(QObject):
             return
         if self._comp_id:
             self._history.append(self._comp_id)
-            del self._history[:-30]
+            del self._history[:-HISTORY_MAX]
         self._pending_comp = cid
         self._apply_composition()
         self.changed.emit()
@@ -1135,18 +1147,19 @@ class Backend(QObject):
     def externalDropBegin(self):
         """Something from the Project panel is about to be dropped (the Timeline makes the
         layer): remember which layers exist."""
-        self._ext_drop = ({L.layer.getUniqueName() for L in self._layers}, -1, "", self._tick + 20)
+        self._ext_drop = ({L.layer.getUniqueName() for L in self._layers}, -1, "", self._tick + EXT_DROP_TICKS)
 
     @Slot(int, str)
     def externalDropEnd(self, target_uid, where):
         """The drop was handed to the Timeline: the new layers go where the line was."""
         if self._ext_drop is not None:
-            self._ext_drop = (self._ext_drop[0], int(target_uid), where, self._tick + 20)
+            self._ext_drop = (self._ext_drop[0], int(target_uid), where, self._tick + EXT_DROP_TICKS)
             self._poll()
 
     def _place_external_drop(self):
         """After a drop from the Project panel, which the Timeline's own code turned into a new
-        layer: once that layer exists, select it and move it to where the drop was made."""
+        layer: once that layer exists, select it and move it to where the drop was made
+        (before / after a row, or "end": below the last row, which is the bottom of the stack)."""
         if self._ext_drop is None:
             return
         before, target, where, until = self._ext_drop
@@ -1159,7 +1172,7 @@ class Backend(QObject):
         self._ext_drop = None
         self._sel = [L.uid for L in new]
         self._push_selection()
-        if where in ("before", "after") and target in self._by_uid:
+        if where == "end" or (where in ("before", "after") and target in self._by_uid):
             self.dropLayer(new[0].uid, target, where)
         self.changed.emit()
 
@@ -1478,7 +1491,7 @@ class Backend(QObject):
     def flagPaintRange(self, first, last):
         """The drag started on a switch passed the rows first..last of the list (by index, so
         rows that are scrolled out of sight count too): their layers take the same value."""
-        if getattr(self, "_paint", None) is None:
+        if self._paint is None:
             return
         rows = self._rows.rows
         lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
@@ -1493,7 +1506,7 @@ class Backend(QObject):
     def flagPaintEnd(self):
         """The drag over the switches is over."""
         self._paint = None
-        if getattr(self, "_paint_macro", False):
+        if self._paint_macro:
             self._paint_macro = False
             try:
                 self._project.endUndoMacro()
@@ -1604,10 +1617,6 @@ class Backend(QObject):
         self._macro("Outliner: render order", run)
         self._poll()
 
-    def _set_parent(self, layer, parent, keep=True):
-        """Parent the layer for real (None: un-parent), keeping it in place on screen."""
-        return ap_parent.set_parent(layer, parent, keep)
-
     def _apply_order(self, names):
         """Make the composition's render order the given order of unique names, top of the stack
         first (the Outliner's rows, depth first). Layers not named keep their place below."""
@@ -1641,14 +1650,7 @@ class Backend(QObject):
         if not moving:
             return
 
-        def below(x, anc):
-            """True when x is anc or hangs below it: a layer cannot become the child of one of
-            its own children."""
-            while x is not None:
-                if x is anc:
-                    return True
-                x = x.parent
-            return False
+        below = self._below     # a layer cannot become the child of one of its own children
         if target is not None and any(below(target, m) for m in moving):
             self.message.emit("A layer cannot be parented to itself or to one of its children.")
             return
@@ -1739,9 +1741,8 @@ class Backend(QObject):
         copy_of = {id(o): c for o, c in pairs}
 
         def fix():
-            """Runs a moment after the duplicate, when the copies exist: give each copy its
-            original's source, hang copied children below the copied parent, and put the copies
-            where the drop was made."""
+            """Once the copies exist: give each copy its original's source, and hang copied
+            children below the copied parent (tree places and Reset Parent included)."""
             for o, c in pairs:
                 # a copy shows what its original shows (a composition, footage)
                 try:
@@ -2113,6 +2114,8 @@ class Backend(QObject):
             return [leaf(have[n]) for n in names if n in have]
 
         def group(gid, label, icon, items):
+            """Append a sub-menu entry holding items (trailing separators dropped; none when
+            empty). Its icon is the first item's when none is given."""
             while items and items[-1]["sep"]:
                 items.pop()
             if items:
@@ -2225,10 +2228,13 @@ class Backend(QObject):
         edge = L.segs[-1][1] if what == "trimOut" else L.segs[0][0]
         self.stripBegin(uid, mode)
         if self._drag is not None:
-            for it in self._drag["items"]:
-                own = it["segs"][-1][1] if what == "trimOut" else (it["segs"][0][0] if it["segs"] else edge)
-                self._guard("strip", self._apply_strip, it, mode, self._time - own)
-            self.stripEnd()
+            try:
+                for it in self._drag["items"]:
+                    # a selected layer without a strip moves by the clicked layer's amount
+                    own = (it["segs"][-1][1] if what == "trimOut" else it["segs"][0][0]) if it["segs"] else edge
+                    self._guard("strip", self._apply_strip, it, mode, self._time - own)
+            finally:
+                self.stripEnd()     # always: it closes the undo step and ends the drag
 
     # ------------------------------------------------------------------ slots: strips
 
@@ -2267,14 +2273,14 @@ class Backend(QObject):
     def _snapped(self, dt, edges, threshold):
         """dt adjusted so that one of the dragged edges lands on a snap point."""
         best = None
-        hit = -1e9
+        hit = NO_SNAP
         for e in edges:
             for p in self._drag["points"]:
                 d = p - (e + dt)
                 if abs(d) <= threshold and (best is None or abs(d) < abs(best)):
                     best = d
                     hit = p
-        self._set_snap(hit if best is not None else -1e9)
+        self._set_snap(hit if best is not None else NO_SNAP)
         return dt + best if best is not None else dt
 
     @Slot(float, float)
@@ -2296,7 +2302,7 @@ class Backend(QObject):
         if snap > 0 and edges:
             dt = self._snapped(dt, edges, float(snap))
         else:
-            self._set_snap(-1e9)
+            self._set_snap(NO_SNAP)
             dt = self._frame(dt)
         for it in drag["items"]:
             self._guard("strip drag", self._apply_strip, it, mode, dt)
@@ -2355,7 +2361,7 @@ class Backend(QObject):
     def stripEnd(self):
         """The drag of a bar is over: close its undo step and read the layers again."""
         drag, self._drag = self._drag, None
-        self._set_snap(-1e9)
+        self._set_snap(NO_SNAP)
         if drag is not None and drag.get("macro"):
             try:
                 self._project.endUndoMacro()
@@ -2412,7 +2418,7 @@ class Backend(QObject):
 
     @Slot(result="QVariantList")
     def debugRows(self):
-        """A plain snapshot of the rows, for the test."""
+        """A plain snapshot of the rows (used by the tests)."""
         return [dict(r.state, **r.static) for r in self._rows.rows]
 
     @Slot()

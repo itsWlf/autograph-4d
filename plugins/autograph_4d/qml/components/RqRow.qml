@@ -21,8 +21,6 @@ Item {
 
     required property var row
     required property var st
-    required property bool rowHidden
-    required property int index
 
     property QtObject backend: null
     property var panel: null
@@ -67,6 +65,11 @@ Item {
         property real pressY: 0
         property bool moved: false
         property bool band: false
+        property bool pendingSingle: false
+        property bool pendingToggle: false
+        // Left press: may start a rectangle (empty stretch), a drag, or a selection change; a click
+        // on an already-selected row is resolved on release (Ctrl toggles, plain narrows to this
+        // row) so that a drag keeps the selection.
         onPressed: function(mouse) {
             moved = false
             pressY = mouse.y
@@ -91,8 +94,6 @@ Item {
             else
                 area.pendingSingle = true
         }
-        property bool pendingSingle: false
-        property bool pendingToggle: false
         onPositionChanged: function(mouse) {
             if (!(pressedButtons & Qt.LeftButton))
                 return

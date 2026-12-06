@@ -10,7 +10,7 @@
 // "@<unique name>|<display name>" for a generator / modifier on the way).
 //
 // Only the generator's top list ("content") can be reached like this: the Inspector has no
-// nodes for the entries of the list (they are in none of its models, seen 2026-12-04; they
+// nodes for the entries of the list (they are in none of its models; they
 // belong to the Timeline's tree). So the panel always reads the top list's menu and, for a
 // folder further down, moves what was added into that folder (ap_backend.endShapeAdd).
 // When the Inspector is not there or shows another layer, read() returns nothing and the panel
@@ -94,6 +94,8 @@ Item {
         return out
     }
 
+    // Flatten menu m into out: sub-menus become "Menu ▸ Entry", entries without text become
+    // separators, arg is the path of indices ("2/0"). Stops at 200 entries.
     function walk(m, prefix, labelPrefix, out) {
         var list = m && m.entries ? m.entries : []
         for (var i = 0; i < list.length && out.length < 200; ++i) {

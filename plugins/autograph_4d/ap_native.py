@@ -13,6 +13,18 @@ from PySide6.QtCore import QObject
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
+from ap_log import log
+
+_LOGGED = set()     # what _log_once has logged already
+
+
+def _log_once(what, e):
+    """Log a failure once per `what`: the walks here run often, and a failure makes every
+    finder come back empty without a trace."""
+    if what not in _LOGGED:
+        _LOGGED.add(what)
+        log("native items: %s failed: %s" % (what, e))
+
 
 def window_items():
     """Every QQuickItem below the top-level windows (a few thousand; do not call per poll)."""
@@ -30,8 +42,8 @@ def window_items():
                     stack.extend(it.childItems())
                 except Exception:
                     pass
-    except Exception:
-        pass
+    except Exception as e:
+        _log_once("walking the windows", e)
     return out
 
 
@@ -103,6 +115,6 @@ def named_children(root):
             n = o.objectName()
             if n and n not in out:
                 out[n] = o
-    except Exception:
-        pass
+    except Exception as e:
+        _log_once("listing named children", e)
     return out
