@@ -79,6 +79,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Entries, their outputs, and folders in one list. Drag to reorder, Ctrl + drag to duplicate, drag a rectangle to select. Markers decide what renders.
 - File name pattern, path and container per output, with Format and Output settings and presets.
 - Render, quick render and cancel, with progress.
+- Export paths relative to the project file (`./renders`, `../renders`), and a list of file-name tokens that are inserted at the text cursor.
 - A Parameters tab for compositions that have custom parameters.
 
 ### Sources

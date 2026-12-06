@@ -831,10 +831,39 @@ Rectangle {
                             restoreMode: Binding.RestoreNone
                         }
                         onEditingFinished: if (text !== root.detail.fileName) root.backend.setFileName(text)
+                        // Where the text cursor was when the field was left: a click on the
+                        // token list beside it may take the keyboard away first.
+                        property int leftAt: -1
+                        property int leftEnd: -1
+                        property real leftWhen: 0
+                        onActiveFocusChanged: {
+                            if (!activeFocus) {
+                                leftAt = selectedText.length > 0 ? selectionStart : cursorPosition
+                                leftEnd = selectedText.length > 0 ? selectionEnd : cursorPosition
+                                leftWhen = Date.now()
+                            }
+                        }
+                        // The place a token goes to: [start, end] of the cursor or the selected
+                        // text, or [-1, -1] (= the end) when the field is not being typed in.
+                        function tokenPlace() {
+                            if (activeFocus)
+                                return selectedText.length > 0 ? [selectionStart, selectionEnd] : [cursorPosition, cursorPosition]
+                            if (leftAt >= 0 && Date.now() - leftWhen < 1500)
+                                return [leftAt, leftEnd]
+                            return [-1, -1]
+                        }
+                        function addToken(token, place) {
+                            var now = root.backend.insertNameToken(text, token, place[0], place[1])
+                            text = now
+                            if (place[0] >= 0) {
+                                forceActiveFocus()
+                                cursorPosition = Math.min(now.length, place[0] + token.length)
+                            }
+                        }
                         UICore.ToolTip {
                             visible: nameInput.hovered && !nameInput.activeFocus
                             delay: 800
-                            text: "$comp stands for the composition's name. Image sequences get #### for the frame number."
+                            text: "$comp stands for the composition's name. Image sequences get #### for the frame number.\nThe list beside the field has every token."
                         }
                     }
                     IconBtn {
@@ -842,11 +871,12 @@ Rectangle {
                         visible: root.detailKind === "out"
                         iconPath: "PropertiesWindow/Forward"
                         rotation: 90
-                        tip: "File name patterns"
-                        onClicked: root.openMenu(nameMenuBtn, [
-                            { label: "$comp", arg: "$comp" }, { label: "$comp_v1", arg: "$comp_v1" },
-                            { label: "$comp_v2", arg: "$comp_v2" }, { label: "$comp_final", arg: "$comp_final" } ],
-                            function(e) { root.backend.setFileName(e.arg) })
+                        focusPolicy: Qt.NoFocus        // the text cursor stays in the field
+                        tip: "Tokens for the file name: the chosen one goes to where the text cursor is\n(in place of selected text), or to the end when the field is not being typed in"
+                        property var place: [-1, -1]
+                        onPressed: place = nameInput.tokenPlace()       // before the click moves the keyboard
+                        onClicked: root.openMenu(nameMenuBtn, root.backend.nameTokens(),
+                                                 function(e) { nameInput.addToken(e.arg, nameMenuBtn.place) })
                     }
 
                     UICore.Text {
@@ -869,12 +899,21 @@ Rectangle {
                             restoreMode: Binding.RestoreNone
                         }
                         onEditingFinished: if (text !== root.detail.path) root.backend.setPath(text)
+                        UICore.ToolTip {
+                            visible: pathInput.hovered && !pathInput.activeFocus
+                            delay: 800
+                            text: (root.detail.pathRelative
+                                   ? (root.detail.pathFull ? "Relative to the project file. Now: " + root.detail.pathFull
+                                                           : "Relative to the project file: takes effect once the project is saved")
+                                   : "The export folder")
+                                  + "\n./renders = a folder beside the project file,  ../renders = one folder up"
+                        }
                         IconBtn {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             iconPath: "ProjectWindow/Folder"
                             tip: "Choose the folder"
-                            onClicked: root.pickFolder(root.detail.path)
+                            onClicked: root.pickFolder(root.detail.pathFull ? root.detail.pathFull : (root.detail.pathRelative ? "" : root.detail.path))
                         }
                     }
                     IconBtn {
@@ -882,9 +921,13 @@ Rectangle {
                         visible: root.detailKind !== "folder"
                         iconPath: "PropertiesWindow/Forward"
                         rotation: 90
-                        tip: "Copy or paste the export path"
-                        onClicked: root.openMenu(pathMenuBtn, [ { label: "Copy Export Path", arg: "copy" }, { label: "Paste Export Path", arg: "paste" } ],
+                        tip: "Copy or paste the export path, or make it relative to the project file"
+                        onClicked: root.openMenu(pathMenuBtn, [ { label: "Copy Export Path", arg: "copy" }, { label: "Paste Export Path", arg: "paste" },
+                                                                root.detail.pathRelative ? { label: "Make Absolute", arg: "abs" }
+                                                                                         : { label: "Make Relative to Project File", arg: "rel" } ],
                             function(e) {
+                                if (e.arg === "rel") { root.backend.makePathRelative(); return }
+                                if (e.arg === "abs") { root.backend.makePathAbsolute(); return }
                                 var rows = root.backend.debugRows()
                                 for (var i = 0; i < rows.length; ++i)
                                     if (rows[i].primary) {

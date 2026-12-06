@@ -62,6 +62,19 @@ CUSTOM_PRESET = "(custom)"
 # entry or an output is duplicated.
 INST_PROPS = ("custom_format_id", "custom_format_width", "custom_format_height", "custom_format_par", "frame_range_mode_id",
               "custom_start_time", "custom_end_time", "frame_step", "override_framerate", "framerate_override")
+# What the File Name field understands, for the list beside it: (token, what it stands for).
+# "$comp" follows the composition's name as long as it leads or ends the name; "#" is
+# Autograph's own (one per digit of the frame number); the others are the panel's and are
+# filled in at the moment the name is set (Autograph keeps a plain name).
+NAME_TOKENS = (("$comp", "Composition name"),
+               ("####", "Frame number (image sequences)"),
+               ("$project", "Project file name"),
+               ("$width", "Composition width"),
+               ("$height", "Composition height"),
+               ("$fps", "Frame rate"),
+               ("$date", "Today's date (YYYY-MM-DD)"),
+               ("$time", "Time now (HHMM)"))
+
 NAME_PROPS = ("inherit_basename", "is_prefix", "presufix", "name")
 # "params": the composition's custom parameters. That tab has no fields of ours: QML shows
 # Autograph's own parameter tree on the render instance's compositionCustomParamsModel.
@@ -86,7 +99,7 @@ def _strip_tags(text):
 
 
 class _Out:
-    __slots__ = ("uid", "file", "inst", "node", "inst_node", "path", "preset", "modified")
+    __slots__ = ("uid", "file", "inst", "node", "inst_node", "path", "preset", "modified", "rel", "rel_abs")
 
     def __init__(self, uid, f):
         self.uid = uid
@@ -97,10 +110,12 @@ class _Out:
         self.path = ()          # (render, instance, file) indices in the native tree
         self.preset = ""        # name of the preset last applied here
         self.modified = False   # changed through this panel since
+        self.rel = ""           # the export folder as typed relative to the project file ("./renders")
+        self.rel_abs = ""       # the folder that stood for when it was last applied
 
 
 class _Comp:
-    __slots__ = ("uid", "render", "insts", "outs", "node", "inst_node", "inst_nodes", "expanded", "index")
+    __slots__ = ("uid", "render", "insts", "outs", "node", "inst_node", "inst_nodes", "expanded", "index", "rel", "rel_abs")
 
     def __init__(self, uid, render):
         self.uid = uid
@@ -112,6 +127,8 @@ class _Comp:
         self.inst_nodes = []    # of every instance, in order
         self.expanded = True
         self.index = 0
+        self.rel = ""           # as for an output
+        self.rel_abs = ""
 
 
 class _Folder:
@@ -281,7 +298,14 @@ class Backend(QObject):
             for o in c.outs:
                 if o.preset:
                     presets["/".join(str(x) for x in o.path)] = [o.preset, o.modified]
-        return {"layout": layout, "presets": presets,
+        rel = {}
+        for i, c in enumerate(self._comps):
+            if c.rel:
+                rel["c:%d" % i] = c.rel
+            for o in c.outs:
+                if o.rel:
+                    rel["o:" + "/".join(str(x) for x in o.path)] = o.rel
+        return {"layout": layout, "presets": presets, "relPaths": rel,
                 "collapsed": [index[c.uid] for c in self._comps if not c.expanded]}
 
     def load_project(self, data):
@@ -372,6 +396,7 @@ class Backend(QObject):
             self._bridge_ready = ready
             self.changed.emit()
         self._sync()
+        self._guard("relative paths", self._sync_relative)
         self._refresh_compositions()
         self._refresh_rendering()
         self._refresh_rows()
@@ -646,6 +671,16 @@ class Backend(QObject):
             o = by_path.get(key)
             if o is not None and isinstance(val, list) and len(val) == 2:
                 o.preset, o.modified = str(val[0]), bool(val[1])
+        # folders typed relative to the project file: they are worked out again for where
+        # the project lies now
+        for key, val in (data.get("relPaths") or {}).items():
+            try:
+                x = comps[int(key[2:])] if key.startswith("c:") else by_path.get(key[2:])
+            except (ValueError, IndexError):
+                x = None
+            if x is not None and isinstance(val, str) and val:
+                x.rel, x.rel_abs = val, ""
+        self._rel_base = None
 
     def _refresh_compositions(self):
         """List the project's compositions for the dropdowns (every fifth tick is often enough)."""
@@ -770,7 +805,7 @@ class Backend(QObject):
         composition's name. Autograph itself only knows "the composition's name with a prefix or
         a suffix", or a full path that overrides everything; the pattern is translated to
         whichever fits."""
-        text = text.strip()
+        text = self._fill_tokens(o, text.strip())
         if not text or o.node is None:
             return
         n = o.node
@@ -791,6 +826,31 @@ class Backend(QObject):
             self._ns(n, "inherit_basename", False)
             self._ns(n, "name", text.replace("$comp", self._comp_name_of(o)))
         self._fix_sequence_name(o)
+
+    def _fill_tokens(self, o, text):
+        """Replace the tokens that are filled in once ($project, $width, $height, $fps, $date,
+        $time) by what they stand for now. $comp and # are left to _set_template."""
+        if "$" not in text:
+            return text
+        values = {"$date": time.strftime("%Y-%m-%d"), "$time": time.strftime("%H%M")}
+        try:
+            path = self._project.getProjectFilePath() if self._project is not None else ""
+            values["$project"] = os.path.splitext(os.path.basename(path))[0] if path else "Untitled"
+        except Exception:
+            values["$project"] = "Untitled"
+        try:
+            c = self._comp_of(o)
+            comp = c.render.getComposition() if c is not None else None
+            fmt = comp.getFormat()
+            fps = float(comp.framerate)
+            values["$width"], values["$height"] = str(int(fmt[0])), str(int(fmt[1]))
+            values["$fps"] = ("%g" % round(fps, 3)).replace(".", "-")
+        except Exception:
+            pass
+        # longest first, so that no token is cut by a shorter one
+        for token in sorted(values, key=len, reverse=True):
+            text = text.replace(token, values[token])
+        return text
 
     def _fix_sequence_name(self, o):
         """Image sequences need '#' in the file name (frame number); other outputs must not
@@ -867,6 +927,90 @@ class Backend(QObject):
     def _dir_of(self, o):
         path = self._abs_path(o)
         return os.path.dirname(path).replace("\\", "/") if path else ""
+
+    # ---- folders relative to the project file (as in Cinema 4D's render settings) ----
+    # "./renders" lies beside the project file, "../renders" one folder up, and a path that is
+    # not a full one ("renders") counts from the project's folder too. Autograph itself takes
+    # such a text as it is (relative to nothing in particular), so the panel keeps the text
+    # (_Comp.rel / _Out.rel, saved in the project) and hands Autograph the full folder.
+
+    @staticmethod
+    def _is_relative(text):
+        t = (text or "").replace("\\", "/")
+        return bool(t) and not (t.startswith("/") or (len(t) > 1 and t[1] == ":"))
+
+    def _project_dir(self):
+        """The folder of the project file, "" while the project was never saved."""
+        try:
+            path = self._project.getProjectFilePath() if self._project is not None else ""
+        except Exception:
+            path = ""
+        return os.path.dirname(path).replace("\\", "/") if path else ""
+
+    def _resolve(self, rel):
+        """The full folder a relative one stands for, "" while the project has no file."""
+        base = self._project_dir()
+        if not base:
+            return ""
+        return os.path.normpath(os.path.join(base, rel)).replace("\\", "/")
+
+    def _current_dir(self, x):
+        if isinstance(x, _Out):
+            return self._dir_of(x)
+        return str(self._np(x.node, "directory", "") or x.render.exportDirectory or "").replace("\\", "/")
+
+    def _apply_dir(self, x, directory):
+        """Give an entry or an output a (full) folder."""
+        if isinstance(x, _Out):
+            self._set_dir(x, directory)
+        elif not self._ns(x.node, "directory", directory):
+            self._guard("exportDirectory", setattr, x.render, "exportDirectory", directory)
+
+    def _set_folder(self, x, text):
+        """The Path field's text for one entry or output: a full folder, or one relative to the
+        project file, which is remembered and applied as the folder it stands for."""
+        text = text.strip().replace("\\", "/")
+        if not self._is_relative(text):
+            x.rel = x.rel_abs = ""
+            self._apply_dir(x, text)
+            return
+        x.rel = text.rstrip("/") or "."
+        full = self._resolve(x.rel)
+        x.rel_abs = full
+        if full:
+            self._apply_dir(x, full)
+        else:
+            self.message.emit("Save the project first: \"%s\" is counted from the project file's folder and takes effect then." % x.rel)
+
+    def _sync_relative(self):
+        """Keep the relative folders true: work them out again when the project file has
+        moved (saved, saved under another name), and forget one whose folder was changed
+        somewhere else since."""
+        base = self._project_dir()
+        moved = base != getattr(self, "_rel_base", None)
+        self._rel_base = base
+        for c in self._comps:
+            for x in [c] + list(c.outs):
+                if not x.rel:
+                    continue
+                if moved or not x.rel_abs:
+                    full = self._resolve(x.rel)
+                    if full and full != x.rel_abs:
+                        x.rel_abs = full
+                        self._apply_dir(x, full)
+                elif _norm(self._current_dir(x)) != _norm(x.rel_abs):
+                    x.rel = x.rel_abs = ""
+
+    def _shown_dir(self, x):
+        """(text for the Path field, the full folder): the relative text where one is kept."""
+        cur = self._current_dir(x)
+        if x.rel:
+            return x.rel, (x.rel_abs or "")
+        if isinstance(x, _Out):
+            c = self._comp_of(x)
+            if c is not None and c.rel and _norm(cur) == _norm(c.rel_abs):
+                return c.rel, c.rel_abs
+        return cur, cur
 
     def _set_dir(self, o, directory):
         """Send one output to a folder. Outputs follow their entry's folder; only a full path
@@ -1248,13 +1392,16 @@ class Backend(QObject):
             c = comp.render.getComposition()
             detail["compId"] = c.getUniqueName() if c is not None else ""
             detail["compName"] = c.getDisplayName() if c is not None else ""
-            detail["path"] = str(self._np(comp.node, "directory", "") or comp.render.exportDirectory or "").replace("\\", "/")
+            detail["path"], detail["pathFull"] = self._shown_dir(comp)
         if out is not None:
             detail["fileName"] = self._template(out)
-            detail["path"] = self._dir_of(out) or detail.get("path", "")
+            if self._dir_of(out) or out.rel:
+                detail["path"], detail["pathFull"] = self._shown_dir(out)
             detail["container"] = str(self._np(out.node, "container", "") or out.file.fileFormat or "")
             detail["containers"] = self._menus.get("formats", [])
             detail["absPath"] = self._abs_path(out)
+        if detail.get("path"):
+            detail["pathRelative"] = self._is_relative(detail["path"])
         if isinstance(primary, _Folder):
             detail["folderName"] = primary.name
             detail["folderCount"] = len(primary.items)
@@ -1902,6 +2049,29 @@ class Backend(QObject):
             self._guard("setFileName", self._set_template, o, text)
         self._poll()
 
+    @Slot(result="QVariantList")
+    def nameTokens(self):
+        """The list beside the File Name field: every token the field understands."""
+        return [{"label": "%s      %s" % (t, what), "arg": t} for t, what in NAME_TOKENS]
+
+    @Slot(str, str, int, int, result=str)
+    def insertNameToken(self, text, token, start, end):
+        """Put a token into the File Name field's text: in place of the characters start..end
+        (the text cursor, or the selected text), or at the end when start is negative. Sets the
+        name and returns the field's text as it is afterwards."""
+        text = text or ""
+        if start < 0 or start > len(text):
+            new = text + token
+        else:
+            end = max(start, min(len(text), end))
+            new = text[:start] + token + text[end:]
+        self.setFileName(new)
+        primary = self._primary()
+        try:
+            return self._template(primary) if isinstance(primary, _Out) else new
+        except Exception:
+            return new
+
     @Slot(str)
     def setPath(self, text):
         """The Path field: the export folder of the selected outputs, or of the selected
@@ -1911,14 +2081,36 @@ class Backend(QObject):
             text = QUrl(text).toLocalFile()
         if not text:
             return
-        outs = self._scope_outs()
-        if outs:
-            for o in outs:
-                self._guard("setPath", self._set_dir, o, text)
-        else:
-            for c in self._scope_comps():
-                if not self._ns(c.node, "directory", text):
-                    self._guard("exportDirectory", setattr, c.render, "exportDirectory", text)
+        for x in (self._scope_outs() or self._scope_comps()):
+            self._guard("setPath", self._set_folder, x, text)
+        self._poll()
+
+    @Slot()
+    def makePathRelative(self):
+        """Turn the folder of the selected outputs / entries into one relative to the project
+        file ("./renders", "../out"). The files stay where they were going."""
+        base = self._project_dir()
+        if not base:
+            self.message.emit("Save the project first: a relative path is counted from the project file's folder.")
+            return
+        for x in (self._scope_outs() or self._scope_comps()):
+            cur = self._current_dir(x)
+            try:
+                rel = os.path.relpath(cur, base).replace("\\", "/") if cur else ""
+            except ValueError:          # another drive: there is no relative path
+                rel = ""
+            if not rel:
+                self.message.emit("%s is on another drive than the project file." % cur)
+                continue
+            x.rel = rel if rel.startswith(".") else "./" + rel
+            x.rel_abs = self._resolve(x.rel)
+        self._poll()
+
+    @Slot()
+    def makePathAbsolute(self):
+        """Forget the relative text: the folder stays, written in full."""
+        for x in (self._scope_outs() or self._scope_comps()):
+            x.rel = x.rel_abs = ""
         self._poll()
 
     @Slot(int, str)
