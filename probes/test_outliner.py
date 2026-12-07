@@ -1,0 +1,1703 @@
+"""End-to-end check of the Outliner panel, run inside Autograph with --exe_script.
+
+Builds a composition with four layers, opens the panel from the Panels menu, drives the backend
+slots the UI calls (time, selection, switches, parenting, strips, keyframes, filters, viewer
+link), does two real mouse drags with synthetic events, writes screenshots and report.json to
+probes/out/outliner, then closes the project without saving and quits.
+"""
+import json
+import os
+import shutil
+import traceback
+
+import Autograph
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPointF, Qt, QTimer, Q_ARG, Q_RETURN_ARG
+from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
+from PySide6.QtQuick import QQuickItem  # noqa: F401
+
+PANEL_LABEL = "Outliner"
+ROOT_NAME = "outlinerRoot"
+OUT = os.path.join(os.environ.get("AG_PROBE_OUT") or os.path.dirname(os.path.abspath(__file__)), "outliner")
+shutil.rmtree(OUT, ignore_errors=True)
+os.makedirs(OUT, exist_ok=True)
+INV = Autograph.KeyFrame.InvalidTime
+
+report = {"steps": [], "errors": [], "checks": {}}
+K = []
+S = {}
+
+
+def flush():
+    with open(os.path.join(OUT, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=1, default=str)
+
+
+def step(t):
+    report["steps"].append(t)
+    flush()
+
+
+def check(name, ok, detail=""):
+    report["checks"][name] = {"ok": bool(ok), "detail": detail}
+    try:
+        report.setdefault("tree_log", []).append((name, str(tree())))
+    except Exception:
+        pass
+    if not ok:
+        report["errors"].append("CHECK FAILED %s: %s" % (name, detail))
+    flush()
+
+
+def all_items():
+    out = []
+    for win in QGuiApplication.topLevelWindows():
+        root = win.property("contentItem")
+        if root is None:
+            continue
+        stack = [root]
+        while stack:
+            it = stack.pop()
+            K.append(it)
+            out.append(it)
+            try:
+                stack.extend(it.childItems())
+            except Exception:
+                pass
+    return out
+
+
+def clickable(it):
+    while it is not None:
+        if it.metaObject().indexOfMethod("click()") >= 0:
+            return it
+        it = it.parentItem()
+    return None
+
+
+def find(object_name=None, text=None, menu_bar=None):
+    for it in all_items():
+        if object_name is not None and it.objectName() == object_name:
+            return it
+        if text is not None:
+            try:
+                if it.property("text") != text or not it.isVisible():
+                    continue
+                c = clickable(it)
+                is_bar = c is not None and c.metaObject().className().startswith("MenuBarButton")
+                if menu_bar is None or menu_bar == is_bar:
+                    return it
+            except Exception:
+                pass
+    return None
+
+
+def panel():
+    for p in Autograph.app.getActiveProject().getPanels():
+        if p.displayName == PANEL_LABEL:
+            return p
+    return None
+
+
+def capture(name):
+    cap = Autograph.app.getActiveProject().screenCapturePanel(panel())
+    cap.waitUntilCaptured(10.0)
+    if cap.getStatus() == Autograph.ScreenCaptureResult.Status.Success:
+        cap.writeToFile(os.path.join(OUT, name))
+        step("captured " + name)
+    else:
+        report["errors"].append("capture %s failed: %s" % (name, cap.getErrorString()))
+
+
+def backend():
+    root = find(object_name=ROOT_NAME)
+    return root.property("backend") if root is not None else None
+
+
+def call(name, *args):
+    return getattr(backend(), name)(*args)
+
+
+def rows():
+    return [dict(r) for r in call("debugRows")]
+
+
+def layers():
+    return [r for r in rows() if r["kind"] == "layer"]
+
+
+def by_name(name):
+    return next((r for r in layers() if r["name"] == name), None)
+
+
+def uid(name):
+    return by_name(name)["uid"]
+
+
+def set_comp(comp):
+    """The dropdown's choice is applied on the next event-loop turn; the test does it at once."""
+    call("setComposition", comp.getUniqueName())
+    backend()._apply_composition()
+
+
+def refresh(n=2):
+    for _ in range(n):
+        call("refreshNow")
+
+
+def tree():
+    return [(r["name"], r["depth"]) for r in layers()]
+
+
+def segs(name):
+    return [[round(a, 3), round(b, 3)] for a, b in by_name(name)["segs"]]
+
+
+def row_item(row_id):
+    for it in all_items():
+        if it.objectName() != "olRow":
+            continue
+        row = it.property("row")
+        try:
+            row = row.toVariant() if hasattr(row, "toVariant") else row
+            if int(dict(row).get("id", -1)) == row_id:
+                return it
+        except Exception:
+            pass
+    return None
+
+
+def mouse(win, kind, pos, button, buttons):
+    ev = QMouseEvent(kind, pos, QPointF(win.mapToGlobal(pos.toPoint())), button, buttons, Qt.NoModifier)
+    QCoreApplication.sendEvent(win, ev)
+
+
+def press_key(win, key, mods=Qt.NoModifier):
+    """A key as the window gets it from the keyboard. QTest sends it through Qt's shortcut
+    handling first (so a key that an application shortcut takes away never arrives); without
+    QTest it goes straight to the focused item."""
+    try:
+        from PySide6.QtTest import QTest
+        QTest.keyClick(win, key, mods)
+        report["key_path"] = "QTest: shortcuts first, then the focused item"
+    except Exception as e:
+        report["key_path"] = "sendEvent to the window (no QTest: %s)" % e
+        for t in (QEvent.KeyPress, QEvent.KeyRelease):
+            QCoreApplication.sendEvent(win, QKeyEvent(t, key, mods))
+
+
+def arrow_keys(expect_first, selected, names):
+    """Runs the arrow keys over the list. Real key events when they arrive (the window must be
+    the active one); else the backend's keyNav is called, and report["keys_real"] says so.
+    Returns press(name, shift) -> None."""
+    root = find(object_name=ROOT_NAME)
+    win = root.window()
+    win.requestActivate()
+    QMetaObject.invokeMethod(root, "focusList")
+    focus = win.activeFocusItem()
+    report["key_focus"] = "%s active=%s" % (focus.objectName() if focus is not None else None, win.isActive())
+    codes = {"up": Qt.Key_Up, "down": Qt.Key_Down, "left": Qt.Key_Left, "right": Qt.Key_Right}
+    call("clearSelection")
+    # Qt asks the focused item before a shortcut takes a key: the list must claim its keys
+    claimed = {}
+    for label, code in (("down", Qt.Key_Down), ("delete", Qt.Key_Delete), ("space", Qt.Key_Space)):
+        ev = QKeyEvent(QEvent.ShortcutOverride, code, Qt.NoModifier)
+        ev.setAccepted(False)
+        QCoreApplication.sendEvent(win, ev)
+        claimed[label] = ev.isAccepted()
+    report["keys_claimed"] = claimed
+    press_key(win, Qt.Key_Down)
+    real = selected() == expect_first
+    report["keys_real"] = real
+    call("clearSelection")
+
+    def press(name, shift=False):
+        if real:
+            press_key(win, codes[name], Qt.ShiftModifier if shift else Qt.NoModifier)
+        else:
+            call("keyNav", name, shift)
+    return press
+
+
+def drag(src, src_pt, dst, dst_pt):
+    win = src.window()
+    p0, p1 = src.mapToScene(src_pt), dst.mapToScene(dst_pt)
+    mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+    for t in (0.2, 0.5, 0.8, 1.0, 1.0):
+        mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+    mouse(win, QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton)
+
+
+# ---------------------------------------------------------------- steps
+
+def s_scene():
+    proj = Autograph.app.getActiveProject()
+    comp = proj.createComposition(None, True)
+    comp.setDisplayName("Main")
+    comp.duration = 10.0
+    made = {}
+    for name in ("A", "B", "C", "D"):
+        layer = Autograph.Layer2D()
+        comp.addLayer(layer, True)
+        layer.setDisplayName(name)
+        if name in ("A", "B"):
+            layer.param("source").setGeneratorEffect(Autograph.Effect("Autograph.ConstantGenerator"), 0, True)
+        made[name] = layer
+    op = made["A"].param("opacity")
+    op.setValue(0.2, 1.0, 0, True)
+    op.setValue(1.0, 3.0, 0, True)
+    second = proj.createComposition(None, True)
+    second.setDisplayName("Second")
+    second.duration = 4.0
+    x = Autograph.Layer2D()
+    second.addLayer(x, True)
+    x.setDisplayName("X")
+    tl = proj.getLastFocusedTimelinePanel()
+    tl.activeComposition = comp
+    K.extend([proj, comp, second, x, tl] + list(made.values()))
+    S.update(proj=proj, comp=comp, second=second, tl=tl, L=made)
+    step("scene built")
+
+
+# The panels of this plugin sit in a sub-menu of the Panels menu ("Autograph 4D"), so the
+# entry is not found by clicking through the menu: it is looked up in the menu's own entries,
+# sub-menus included, and toggled, which is what a click on it does.
+_MENU_HELPER = b"""
+import QtQuick
+QtObject {
+    property Item button: null
+    property string out: ""
+    function toggle(label, really) {
+        out = "not found"
+        function walk(m, inside) {
+            for (var i = 0; m && m.entries && i < m.entries.length; ++i) {
+                var e = m.entries[i]
+                if ("" + e.text === label && e.checkable) {
+                    if (really)
+                        e.toggle()
+                    out = (really ? "toggled in: " : "found in: ") + inside
+                    return true
+                }
+                if (e.entries && e.entries.length && walk(e, "" + e.text))
+                    return true
+            }
+            return false
+        }
+        try { walk(button.model, "") } catch (e) { out = "ERR " + e }
+    }
+}
+"""
+
+
+def menu_entry(label, toggle):
+    """Find a panel's entry in the Panels menu; toggle it when asked. Returns "found in: <sub-menu>"."""
+    from PySide6.QtCore import QByteArray, QUrl, Q_ARG
+    from PySide6.QtQml import QQmlComponent
+    btn = find(text="Panels", menu_bar=True)
+    comp = QQmlComponent(Autograph.app.getQmlEngine())
+    comp.setData(QByteArray(_MENU_HELPER), QUrl("test_menu_helper.qml"))
+    helper = comp.create()
+    K.extend([comp, helper])
+    helper.setProperty("button", clickable(btn))
+    QMetaObject.invokeMethod(helper, "toggle", Q_ARG("QVariant", label), Q_ARG("QVariant", bool(toggle)))
+    return str(helper.property("out"))
+
+
+def s_open():
+    p = panel()
+    if p is not None:
+        tab = find(text=PANEL_LABEL, menu_bar=False)
+        step("panel already in the workspace: clicking its tab %s" % tab)
+        if tab is not None:
+            pt = tab.mapToScene(QPointF(tab.width() / 2, tab.height() / 2))
+            mouse(tab.window(), QEvent.MouseButtonPress, pt, Qt.LeftButton, Qt.LeftButton)
+            mouse(tab.window(), QEvent.MouseButtonRelease, pt, Qt.LeftButton, Qt.NoButton)
+        return
+    step("Panels menu: %s" % menu_entry(PANEL_LABEL, True))
+
+
+def s_entry():
+    if not S.get("menu"):
+        return
+    entry = find(text=PANEL_LABEL, menu_bar=False)
+    if entry is None:
+        raise RuntimeError("Panels > Outliner not found")
+    QMetaObject.invokeMethod(clickable(entry), "click")
+
+
+def s_escape():
+    if not S.get("menu"):
+        return
+    for win in QGuiApplication.topLevelWindows():
+        if win.isVisible():
+            for t in (QEvent.KeyPress, QEvent.KeyRelease):
+                QCoreApplication.sendEvent(win, QKeyEvent(t, Qt.Key_Escape, Qt.NoModifier))
+
+
+def s_maximize():
+    p = panel()
+    if p is None:
+        raise RuntimeError("panel not found in project.getPanels()")
+    p.maximized = True
+    check("panel_type", type(p).__name__ == "OutlinerPanel", type(p).__name__)
+    root = find(object_name=ROOT_NAME)
+    check("qml_root_loaded", root is not None, "root %s" % ("found" if root else "missing: error panel?"))
+    if root is not None:
+        root.setProperty("debugWidth", 1200)
+
+
+def s_basic():
+    b = backend()
+    set_comp(S["comp"])
+    refresh(3)
+    check("composition", b.property("compName") == "Main" and b.property("hasTimeline") is True, b.property("compName"))
+    check("layers_listed", tree() == [("D", 0), ("C", 0), ("B", 0), ("A", 0)], str(tree()))
+    check("render_numbers", [r["number"] for r in layers()] == ["001", "002", "003", "004"], str([r["number"] for r in layers()]))
+    check("strips_default", all(segs(n) == [[0.0, 10.0]] for n in "ABCD"), str([segs(n) for n in "ABCD"]))
+    report["row_A"] = {k: v for k, v in by_name("A").items()}
+    check("row_fields", by_name("A")["visible"] is True and by_name("A")["blend"] == "Normal" and abs(by_name("A")["opacity"] - 1.0) < 0.81
+          and by_name("A")["icon"] != "", str(by_name("A")))
+    call("setTime", 2.5)
+    refresh()
+    tl = S["tl"]
+    # New compositions take the user's default frame rate (24 fps on one machine, 30 on
+    # another), so the expected frame and timecode come from it. 2.5 s is a whole frame at
+    # 24, 25 and 30 fps.
+    fps = float(b.property("fps"))
+    want_frame = int(round(2.5 * fps))
+    want_tc = "0:00:02:%02d" % int(round(0.5 * fps))
+    check("set_time", abs(b.property("time") - 2.5) < 1e-6 and abs(tl.timecodeToSeconds(tl.currentTime) - 2.5) < 1e-6
+          and b.property("timecode") == want_tc and b.property("frame") == want_frame,
+          "%s %s %s (fps %s, want %s / %s)" % (b.property("time"), b.property("timecode"), b.property("frame"), fps, want_tc, want_frame))
+    tl.currentTime = tl.secondsToTimecode(1.0)
+    refresh()
+    check("time_follows_timeline", abs(b.property("time") - 1.0) < 1e-6, str(b.property("time")))
+    check("view_fits", b.property("viewStart") < 0 < 10 < b.property("viewEnd"), "%s..%s" % (b.property("viewStart"), b.property("viewEnd")))
+
+
+def s_select():
+    tl, L = S["tl"], S["L"]
+    call("select", uid("B"), False, False)
+    sel = [r.model[0].getDisplayName() for r in tl.getSelectedRows()]
+    check("select_to_timeline", sel == ["B"] and by_name("B")["selected"], str(sel))
+    call("select", uid("D"), True, False)
+    sel = sorted(r.model[0].getDisplayName() for r in tl.getSelectedRows())
+    check("ctrl_select", sel == ["B", "D"], str(sel))
+    tl.setSelectedRows([tl.getRow(L["A"])])
+    refresh()
+    check("selection_from_timeline", [r["name"] for r in layers() if r["selected"]] == ["A"], str([r["name"] for r in layers() if r["selected"]]))
+    # switches, on one layer and on a selection
+    call("toggleFlag", uid("B"), "visible")
+    refresh()
+    check("toggle_visible", by_name("B")["visible"] is False and L["B"].param("visible").getValues(INV)[0] is False
+          and by_name("A")["visible"] is True, str(by_name("B")["visible"]))
+    call("toggleFlag", uid("B"), "visible")
+    call("select", uid("B"), False, False)
+    call("select", uid("C"), True, False)
+    call("toggleFlag", uid("C"), "locked")
+    refresh()
+    check("toggle_on_selection", by_name("B")["locked"] and by_name("C")["locked"] and not by_name("A")["locked"],
+          str([(r["name"], r["locked"]) for r in layers()]))
+    call("toggleFlag", uid("C"), "locked")
+    modes = [dict(m) for m in call("blendModes", uid("B"))]
+    report["blend_modes"] = [m["id"] for m in modes if not m.get("sep")][:12]
+    check("blend_list", any(m["id"] == "Screen" for m in modes) and len(modes) > 10, str(len(modes)))
+    check("blend_normal_first", modes[0]["id"] == "SourceOver" and modes[0]["label"] == "Normal", str(modes[:2]))
+    call("select", uid("B"), False, False)
+    call("setBlend", uid("B"), "Screen")
+    call("setOpacity", uid("B"), 0.5)
+    refresh()
+    check("blend_and_opacity", by_name("B")["blend"] == "Screen" and abs(by_name("B")["opacity"] - 0.5) < 1e-6
+          and L["B"].param("blendMode").getValues(INV)[0] == "Screen", "%s %s" % (by_name("B")["blend"], by_name("B")["opacity"]))
+    call("rename", uid("C"), "Charlie")
+    refresh()
+    check("rename", by_name("Charlie") is not None and S["L"]["C"].getDisplayName() == "Charlie", str(tree()))
+    call("rename", uid("Charlie"), "C")
+    refresh()
+
+
+def parent_name(layer):
+    for mod in layer.param("transform").getModifiersList(0).getModifiers():
+        p = mod.param("parent")
+        if p is not None:
+            link = p.getDriverParam(0)
+            if link and link[0] is not None:
+                return link[0].getParentEffect().getDisplayName()
+    return None
+
+
+def s_parent():
+    import ap_parent
+    L, comp = S["L"], S["comp"]
+    stack = lambda: [x.getDisplayName() for x in comp.getLayers()]     # noqa: E731
+    before = stack()
+    # A sits somewhere, turned and scaled: B must stay where it is on screen when it is parented
+    ta, tb = L["A"].param("transform"), L["B"].param("transform")
+    ta.position.setValues([300.0, 100.0], INV, True)
+    ta.rotation.setValue(25.0, INV, 0, True)
+    ta.scale.setValues([0.5] * len(ta.scale.getValues(INV)), INV, True)
+    tb.position.setValues([50.0, 20.0], INV, True)
+    tb.rotation.setValue(10.0, INV, 0, True)
+    w0 = ap_parent.world(L["B"])
+    near = lambda m, n: m is not None and n is not None and max(abs(x - y) for x, y in zip(m, n)) < 1e-4    # noqa: E731
+    call("select", uid("B"), False, False)
+    call("dropLayer", uid("B"), uid("A"), "into")
+    refresh()
+    w1 = ap_parent.world(L["B"])
+    own = [round(x, 2) for x in tb.position.getValues(INV)] + [round(tb.rotation.getValues(INV)[0], 2)]
+    check("parenting_keeps_place", near(w0, w1) and own != [50.0, 20.0, 10.0], "%s -> %s own %s" % (w0, w1, own))
+    S["w0"] = w0
+    check("parent_into", tree() == [("D", 0), ("C", 0), ("A", 0), ("B", 1)] and parent_name(L["B"]) == "A" and by_name("A")["hasKids"],
+          "%s parent=%s" % (tree(), parent_name(L["B"])))
+    call("dropLayer", uid("C"), uid("B"), "after")
+    refresh()
+    check("drop_after_child", tree() == [("D", 0), ("A", 0), ("B", 1), ("C", 1)] and parent_name(L["C"]) == "A", "%s parent=%s" % (tree(), parent_name(L["C"])))
+    call("toggleExpanded", uid("A"))
+    refresh()
+    check("collapse", tree() == [("D", 0), ("A", 0)], str(tree()))
+    call("toggleExpanded", uid("A"))
+    refresh()
+    call("dropLayer", uid("A"), uid("B"), "into")
+    refresh()
+    check("no_parent_loop", tree() == [("D", 0), ("A", 0), ("B", 1), ("C", 1)] and parent_name(L["A"]) is None, str(tree()))
+    # arrow keys: up / down walk the layers, right opens a layer's children, left closes them
+    sel = lambda: [r["name"] for r in layers() if r["selected"]]     # noqa: E731
+    names = lambda: [r["name"] for r in layers()]     # noqa: E731
+    press = arrow_keys(["D"], sel, names)
+    seen = []
+    for name, shift in (("down", False), ("down", False), ("left", False), ("left", False), ("right", False), ("right", False),
+                        ("down", False), ("left", False), ("down", True), ("down", True), ("up", False)):
+        press(name, shift)
+        refresh(1)
+        seen.append((name + ("+shift" if shift else ""), sel(), len(names())))
+    want = [("down", ["D"], 4), ("down", ["A"], 4), ("left", ["A"], 2), ("left", ["A"], 2), ("right", ["A"], 4), ("right", ["B"], 4),
+            ("down", ["C"], 4), ("left", ["A"], 4), ("down+shift", ["A", "B"], 4), ("down+shift", ["A", "B", "C"], 4), ("up", ["B"], 4)]
+    check("keys_claimed_before_shortcuts", report["keys_claimed"] == {"down": True, "delete": True, "space": False}, str(report["keys_claimed"]))
+    check("arrow_keys", seen == want, "real keys: %s (%s; %s) %s" % (report.get("keys_real"), report.get("key_focus"), report.get("key_path"), seen))
+    call("select", uid("B"), False, False)
+    call("dropLayer", uid("B"), uid("D"), "before")
+    refresh()
+    check("unparent_before", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)] and parent_name(L["B"]) is None, "%s parent=%s" % (tree(), parent_name(L["B"])))
+    w2 = ap_parent.world(L["B"])
+    tbv = [round(x, 2) for x in L["B"].param("transform").position.getValues(INV)] + [round(L["B"].param("transform").rotation.getValues(INV)[0], 2)]
+    check("unparenting_keeps_place", near(S["w0"], w2) and tbv == [50.0, 20.0, 10.0], "%s -> %s own %s" % (S["w0"], w2, tbv))
+    check("render_order_follows_tree", stack() == ["C", "A", "D", "B"] and [by_name(n)["number"] for n in "BDAC"] == ["001", "002", "003", "004"],
+          "%s | %s" % (stack(), [(r["name"], r["number"]) for r in layers()]))
+    saved = backend().save_project()
+    report["save_project"] = saved
+    check("no_own_order_saved", "order" not in saved and "organised" in saved, str(saved))
+    # the toolbar arrows change the render order; brothers in the tree follow it
+    call("select", uid("A"), False, False)
+    call("moveInRender", 1)
+    refresh()
+    check("render_order_up", stack() == ["C", "D", "A", "B"] and by_name("A")["number"] == "002" and tree() == [("B", 0), ("A", 0), ("C", 1), ("D", 0)],
+          "%s | %s" % (stack(), tree()))
+    call("moveInRender", -1)
+    refresh()
+    check("render_order_down", stack() == ["C", "A", "D", "B"] and tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)], "%s | %s" % (stack(), tree()))
+    # a change of the render order in the Timeline (here through the API) shows in the rows
+    comp.moveLayer(comp.getLayerIndex(L["D"]), 3, True)
+    refresh()
+    check("rows_follow_timeline_order", tree() == [("D", 0), ("B", 0), ("A", 0), ("C", 1)], "%s | %s" % (stack(), tree()))
+    comp.moveLayer(comp.getLayerIndex(L["D"]), 2, True)
+    refresh()
+    check("rows_follow_timeline_order_back", stack() == ["C", "A", "D", "B"] and tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)],
+          "%s | %s" % (stack(), tree()))
+
+
+def s_reset_parent():
+    # Reset Parent and New Parent (set in the Attributes panel, ap_parent): the layer keeps its
+    # place in the tree, follows another layer or none, and its number turns yellow.
+    import ap_parent
+    L, comp = S["L"], S["comp"]
+    stack = lambda: [x.getDisplayName() for x in comp.getLayers()]     # noqa: E731
+    near = lambda m, n: m is not None and n is not None and max(abs(x - y) for x, y in zip(m, n)) < 1e-4    # noqa: E731
+    w0 = ap_parent.world(L["C"])
+    ap_parent.set_reset(comp, L["C"], True)
+    refresh()
+    c = by_name("C")
+    check("reset_keeps_tree", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)] and parent_name(L["C"]) is None
+          and c["differs"] is True and c["follows"] == "", "%s parent=%s %s" % (tree(), parent_name(L["C"]), c))
+    check("reset_keeps_place_outliner", near(w0, ap_parent.world(L["C"])), "%s -> %s" % (w0, ap_parent.world(L["C"])))
+    check("reset_number_not_for_others", by_name("A")["differs"] is False and by_name("B")["differs"] is False, str(by_name("A")))
+    ap_parent.set_new_parent(comp, L["C"], L["D"])
+    refresh()
+    c = by_name("C")
+    check("new_parent_keeps_tree", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)] and parent_name(L["C"]) == "D"
+          and c["differs"] is True and c["follows"] == "D", "%s parent=%s %s" % (tree(), parent_name(L["C"]), c))
+    # moving it in the tree only changes its place; it keeps following D
+    call("select", uid("C"), False, False)
+    call("dropLayer", uid("C"), uid("B"), "into")
+    refresh()
+    check("tree_move_keeps_new_parent", tree() == [("B", 0), ("C", 1), ("D", 0), ("A", 0)] and parent_name(L["C"]) == "D"
+          and by_name("C")["differs"] is True and stack() == ["A", "D", "C", "B"], "%s parent=%s %s" % (tree(), parent_name(L["C"]), stack()))
+    S["reset_w0"] = w0
+
+
+def s_cap_reset_parent():
+    capture("02b_reset_parent.png")
+
+
+def s_reset_parent2():
+    import ap_parent
+    L, comp = S["L"], S["comp"]
+    stack = lambda: [x.getDisplayName() for x in comp.getLayers()]     # noqa: E731
+    near = lambda m, n: m is not None and n is not None and max(abs(x - y) for x, y in zip(m, n)) < 1e-4    # noqa: E731
+    w0 = S["reset_w0"]
+    # dropped on the layer it follows: listed there, no longer yellow, Reset Parent still ticked
+    # (only the user clears it)
+    call("select", uid("C"), False, False)
+    call("dropLayer", uid("C"), uid("D"), "into")
+    refresh()
+    check("drop_on_followed_keeps_reset", tree() == [("B", 0), ("D", 0), ("C", 1), ("A", 0)] and parent_name(L["C"]) == "D"
+          and ap_parent.is_reset(comp, L["C"]) and by_name("C")["differs"] is False and stack() == ["A", "C", "D", "B"],
+          "%s parent=%s reset=%s %s" % (tree(), parent_name(L["C"]), ap_parent.is_reset(comp, L["C"]), stack()))
+    call("dropLayer", uid("C"), uid("B"), "into")
+    refresh()
+    check("reset_still_yellow_elsewhere", tree() == [("B", 0), ("C", 1), ("D", 0), ("A", 0)] and parent_name(L["C"]) == "D"
+          and by_name("C")["differs"] is True, "%s parent=%s" % (tree(), parent_name(L["C"])))
+    saved = backend().save_project()
+    check("reset_tick_saved", L["C"].getUniqueName() in saved.get("resetParent", {}).get(comp.getUniqueName(), []), str(saved.get("resetParent")))
+    # following the tree parent again: the user clears the tick
+    ap_parent.set_reset(comp, L["C"], False)
+    refresh()
+    check("reset_off_follows_tree", parent_name(L["C"]) == "B" and by_name("C")["differs"] is False
+          and L["C"].getUniqueName() not in ap_parent.places(comp) and near(w0, ap_parent.world(L["C"])),
+          "parent=%s places %s" % (parent_name(L["C"]), dict(ap_parent.places(comp))))
+    # back to the state the next steps expect: C below A
+    call("dropLayer", uid("C"), uid("A"), "into")
+    refresh()
+    check("back_below_a", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)] and parent_name(L["C"]) == "A" and stack() == ["C", "A", "D", "B"],
+          "%s parent=%s %s" % (tree(), parent_name(L["C"]), stack()))
+
+
+def _mixed():
+    import ap_parent
+    L, comp = S["L"], S["comp"]
+    ap_parent.use_comp(comp)
+    pn = lambda x: (ap_parent.parent_layer(x).getDisplayName() if ap_parent.parent_layer(x) is not None else None)     # noqa: E731
+    links = lambda x: [m.getDisplayName() for m, d in ap_parent._pmods(ap_parent.active(x)) if d is not None]          # noqa: E731
+    near = lambda m, n: m is not None and n is not None and max(abs(x - y) for x, y in zip(m, n)) < 1e-2                # noqa: E731
+    return ap_parent, L, comp, pn, links, near
+
+
+def s_mixed1():
+    # 2D and 3D layers parented to each other (C hangs below A). Every step keeps C where it is.
+    ap_parent, L, comp, pn, links, near = _mixed()
+    S["mixed_msgs"] = []
+    backend().message.connect(S["mixed_msgs"].append)
+    S["mixed_w0"] = ap_parent.world(L["C"])
+    call("toggleFlag", uid("A"), "threeD")          # the parent to 3D
+
+
+def s_mixed2():
+    ap_parent, L, comp, pn, links, near = _mixed()
+    refresh()
+    check("parent_to_3d_keeps_child", ap_parent.is3d(L["A"]) and not ap_parent.is3d(L["C"]) and pn(L["C"]) == "A"
+          and links(L["C"]) == ["Parent Transform (3D -> 2D)"] and near(S["mixed_w0"], ap_parent.world(L["C"])),
+          "A 3D %s, parent %s, links %s, %s -> %s" % (ap_parent.is3d(L["A"]), pn(L["C"]), links(L["C"]), S["mixed_w0"], ap_parent.world(L["C"])))
+    call("toggleFlag", uid("C"), "threeD")          # the child to 3D as well
+
+
+def s_mixed3():
+    ap_parent, L, comp, pn, links, near = _mixed()
+    refresh()
+    check("child_to_3d_takes_link_along", ap_parent.is3d(L["C"]) and pn(L["C"]) == "A" and ap_parent.active_name(L["C"]) == "transform3D"
+          and links(L["C"]) == ["Parent Transform 3D"] and near(S["mixed_w0"], ap_parent.world(L["C"])),
+          "C 3D %s, parent %s, links %s, %s -> %s" % (ap_parent.is3d(L["C"]), pn(L["C"]), links(L["C"]), S["mixed_w0"], ap_parent.world(L["C"])))
+    # a 3D layer dragged below a 2D one
+    call("select", uid("C"), False, False)
+    call("dropLayer", uid("C"), uid("D"), "into")
+    refresh()
+    check("drag_3d_below_2d", pn(L["C"]) == "D" and links(L["C"]) == ["Parent Transform (2D -> 3D)"] and by_name("C")["unlinked"] is False
+          and by_name("C")["depth"] == 1 and near(S["mixed_w0"], ap_parent.world(L["C"])) and not S["mixed_msgs"],
+          "parent %s, links %s, row %s, messages %s, %s -> %s" % (pn(L["C"]), links(L["C"]), by_name("C"), S["mixed_msgs"], S["mixed_w0"], ap_parent.world(L["C"])))
+    # a link that cannot be made: the layer still takes its place, with a red number, no message
+    real = ap_parent.set_parent
+    ap_parent.set_parent = lambda *a, **k: False
+    try:
+        call("dropLayer", uid("C"), uid("B"), "into")
+    finally:
+        ap_parent.set_parent = real
+    refresh()
+    saved = backend().save_project()
+    check("red_number_when_not_linked", [t for t in tree() if t[0] in ("B", "C")] == [("B", 0), ("C", 1)] and by_name("C")["unlinked"] is True
+          and pn(L["C"]) == "D" and L["C"].getUniqueName() in saved.get("unlinked", {}).get(comp.getUniqueName(), []) and not S["mixed_msgs"],
+          "%s unlinked %s parent %s saved %s messages %s" % (tree(), by_name("C")["unlinked"], pn(L["C"]), saved.get("unlinked"), S["mixed_msgs"]))
+    call("dropLayer", uid("C"), uid("A"), "into")
+    refresh()
+    check("red_number_gone_when_linked", pn(L["C"]) == "A" and by_name("C")["unlinked"] is False
+          and L["C"].getUniqueName() not in ap_parent.places(comp) and near(S["mixed_w0"], ap_parent.world(L["C"])),
+          "parent %s unlinked %s places %s" % (pn(L["C"]), by_name("C")["unlinked"], dict(ap_parent.places(comp))))
+    call("toggleFlag", uid("C"), "threeD")          # the child back to 2D, below its 3D parent
+
+
+def s_mixed4():
+    ap_parent, L, comp, pn, links, near = _mixed()
+    refresh()
+    check("child_back_to_2d", not ap_parent.is3d(L["C"]) and pn(L["C"]) == "A" and links(L["C"]) == ["Parent Transform (3D -> 2D)"]
+          and near(S["mixed_w0"], ap_parent.world(L["C"])),
+          "C 3D %s, parent %s, links %s, %s -> %s" % (ap_parent.is3d(L["C"]), pn(L["C"]), links(L["C"]), S["mixed_w0"], ap_parent.world(L["C"])))
+    call("clearSelection")
+    call("toggleFlag", uid("A"), "threeD")          # the parent back to 2D
+
+
+def s_mixed5():
+    ap_parent, L, comp, pn, links, near = _mixed()
+    refresh()
+    stack = [x.getDisplayName() for x in comp.getLayers()]
+    check("mixed_back_to_2d", not ap_parent.is3d(L["A"]) and not ap_parent.is3d(L["C"]) and pn(L["C"]) == "A"
+          and links(L["C"]) == ["Parent Transform"] and near(S["mixed_w0"], ap_parent.world(L["C"]))
+          and tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)] and stack == ["C", "A", "D", "B"]
+          and not S["mixed_msgs"] and not ap_parent._STALE and not any(ap_parent.UNLINKED.values()),
+          "A 3D %s, C 3D %s, parent %s, links %s, %s -> %s, %s %s, messages %s" % (
+              ap_parent.is3d(L["A"]), ap_parent.is3d(L["C"]), pn(L["C"]), links(L["C"]), S["mixed_w0"], ap_parent.world(L["C"]), tree(), stack, S["mixed_msgs"]))
+
+
+def s_strips():
+    L = S["L"]
+    off = lambda n: round(L[n].param("time_offset").getValues(INV)[0], 3)      # noqa: E731
+    call("clearSelection")
+    call("stripBegin", uid("B"), "move")
+    call("stripDrag", 2.0, 0.0)
+    call("stripEnd")
+    refresh()
+    check("strip_move", segs("B") == [[2.0, 12.0]] and segs("A") == [[0.0, 10.0]] and off("B") == -2.0, "%s offset %s" % (segs("B"), off("B")))
+    call("stripBegin", uid("B"), "in")
+    call("stripDrag", 1.0, 0.0)
+    call("stripEnd")
+    refresh()
+    check("strip_trim_in", segs("B") == [[3.0, 12.0]], str(segs("B")))
+    call("stripBegin", uid("B"), "out")
+    call("stripDrag", -4.0, 0.0)
+    call("stripEnd")
+    refresh()
+    check("strip_trim_out", segs("B") == [[3.0, 8.0]], str(segs("B")))
+    # Shift: the end snaps to the playhead
+    call("setTime", 5.0)
+    call("stripBegin", uid("B"), "out")
+    call("stripDrag", -2.8, 0.4)
+    call("stripEnd")
+    refresh()
+    check("strip_snap_playhead", segs("B") == [[3.0, 5.0]], str(segs("B")))
+    # D has no visibility keyframes: it is visible for ever and drawn over the whole composition.
+    # Several selected layers move together; trimming D gives it its two ends.
+    check("endless_layer", segs("D") == [[0.0, 10.0]] and len(list(L["D"].param("animatedVisibility").getCurve(0).getKeyFrames())) == 0, str(segs("D")))
+    call("select", uid("D"), False, False)
+    call("select", uid("B"), True, False)
+    call("stripBegin", uid("D"), "move")
+    call("stripDrag", 1.0, 0.0)
+    call("stripEnd")
+    refresh()
+    check("strips_move_together", segs("B") == [[4.0, 6.0]] and off("D") == -1.0 and off("B") == -3.0 and segs("A") == [[0.0, 10.0]],
+          "%s D offset %s" % (segs("B"), off("D")))
+    call("stripBegin", uid("B"), "out")
+    call("stripDrag", -1.0, 0.0)
+    call("stripEnd")
+    refresh()
+    check("strips_trim_together", segs("B") == [[4.0, 5.0]] and segs("D") == [[0.0, 9.0]], "%s %s" % (segs("B"), segs("D")))
+    call("clearSelection")
+
+
+def s_keys():
+    refresh(4)      # the keyframe search takes a few polls
+    a = by_name("A")
+    check("keyed_flag", a["keyed"] is True and by_name("C")["keyed"] is False, "A=%s C=%s" % (a["keyed"], by_name("C")["keyed"]))
+    call("toggleKeys", uid("A"))
+    refresh()
+    keys = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]]
+    report["key_rows"] = [(r["label"], r["times"]) for r in keys]
+    check("key_rows", len(keys) == 1 and "Opacity" in keys[0]["label"] and [round(t, 3) for t in keys[0]["times"]] == [1.0, 3.0], str(report["key_rows"]))
+    if keys:
+        call("moveKey", keys[0]["id"], 3.0, 4.0)
+        refresh()
+        keys = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]]
+        times = sorted(round(k.time, 3) for k in S["L"]["A"].param("opacity").getCurve(0).getKeyFrames())
+        check("key_moved", [round(t, 3) for t in keys[0]["times"]] == [1.0, 4.0] and times == [1.0, 4.0], "%s | %s" % (keys[0]["times"], times))
+        # two keyframes selected (as a rectangle would): dragging one moves both
+        rid = keys[0]["id"]
+        call("marqueeBegin", False)
+        call("marqueeSelect", [uid("A")], json.dumps([[rid, [1.0, 4.0]]]))
+        call("marqueeEnd")
+        k = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]][0]
+        check("keys_selected", [round(t, 3) for t in k["sel"]] == [1.0, 4.0], str(k.get("sel")))
+        call("moveKey", rid, 1.0, 1.5)
+        refresh()
+        k = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]][0]
+        check("selected_keys_move_together", [round(t, 3) for t in k["times"]] == [1.5, 4.5] and [round(t, 3) for t in k["sel"]] == [1.5, 4.5],
+              "%s sel %s" % (k["times"], k["sel"]))
+    # a rectangle over layer rows selects those layers
+    call("marqueeBegin", False)
+    call("marqueeSelect", [uid("D"), uid("A")], "")
+    call("marqueeEnd")
+    sel = sorted(r.model[0].getDisplayName() for r in S["tl"].getSelectedRows())
+    check("marquee_layers", sel == ["A", "D"] and sorted(r["name"] for r in layers() if r["selected"]) == ["A", "D"], str(sel))
+    # locked: no strip move, no tree move
+    call("select", uid("B"), False, False)
+    call("toggleFlag", uid("B"), "locked")
+    s0, t0 = segs("B"), tree()
+    call("stripBegin", uid("B"), "move")
+    call("stripDrag", 1.0, 0.0)
+    call("stripEnd")
+    call("dropLayer", uid("B"), uid("A"), "into")
+    refresh()
+    check("locked_stays", segs("B") == s0 and tree() == t0 and by_name("B")["locked"] is True, "%s %s" % (segs("B"), tree()))
+    call("toggleFlag", uid("B"), "locked")
+    # 2D / 3D: the tree stays as it is
+    t0 = tree()
+    call("toggleFlag", uid("A"), "threeD")
+    refresh(3)
+    a3 = (tree(), by_name("A")["threeD"])
+    call("toggleFlag", uid("C"), "threeD")
+    refresh(3)
+    c3 = tree()
+    check("tree_survives_3d", a3 == (t0, True) and c3 == t0, "%s | %s | %s" % (t0, a3, c3))
+    call("toggleFlag", uid("C"), "threeD")
+    call("toggleFlag", uid("A"), "threeD")
+    refresh()
+    call("select", uid("A"), False, False)
+    refresh()
+
+
+def s_cap_keys():
+    capture("01_outliner.png")
+    # Autograph re-creates the parent link of B (un-parented earlier) a moment after A was
+    # switched between 2D and 3D; the Outliner removes it again.
+    refresh(3)
+    check("unparented_stays_after_3d_switch", parent_name(S["L"]["B"]) is None and tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)]
+          and parent_name(S["L"]["C"]) == "A", "%s parent of B: %s" % (tree(), parent_name(S["L"]["B"])))
+    call("toggleKeys", uid("A"))
+    refresh()
+    check("key_folder_closed", not any(r["kind"] == "key" for r in rows()), str([r["kind"] for r in rows()]))
+    call("setFilter", "c")
+    refresh()
+    check("filter_name", tree() == [("A", 0), ("C", 1)], str(tree()))
+    call("setFilter", "")
+    call("setKeyOnly", True)
+    refresh()
+    check("filter_keyed", tree() == [("A", 0)], str(tree()))
+    call("setKeyOnly", False)
+    refresh()
+    # add and remove
+    n = S["comp"].getNumLayers()
+    call("addLayer")
+    refresh()
+    new = [r for r in layers() if r["selected"]]
+    check("add_layer", S["comp"].getNumLayers() == n + 1 and len(new) == 1 and new[0]["number"] == "001", str(tree()))
+    call("removeSelected")
+    refresh()
+    check("remove_layer", S["comp"].getNumLayers() == n and len(layers()) == 4, str(tree()))
+
+
+def s_link():
+    b = backend()
+    viewers = [dict(v)["id"] for v in b.property("viewers")]
+    report["viewers"] = viewers
+    name = next((v for v in viewers if v), "")
+    check("viewer_listed", name != "", str(viewers))
+    if not name:
+        return
+    viewer = next(p for p in S["proj"].getPanels() if isinstance(p, Autograph.ViewerPanel) and p.displayName == name)
+    call("setLink", name)
+    viewer.mainSource = S["second"]
+    refresh(3)
+    check("follows_viewer", b.property("compName") == "Second" and tree() == [("X", 0)]
+          and S["tl"].activeComposition.getDisplayName() == "Second", "%s %s" % (b.property("compName"), tree()))
+    set_comp(S["comp"])
+    refresh(1)
+    check("choice_holds_while_viewer_catches_up", b.property("compName") == "Main", b.property("compName"))
+    refresh(7)
+    report["viewer_set_directly"] = b._viewer_forced
+    check("linked_choice_sets_viewer", viewer.mainSource.getDisplayName() == "Main" and b.property("compName") == "Main", viewer.mainSource.getDisplayName())
+    call("setLink", "")
+    refresh()
+    check("order_kept_per_composition", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)], str(tree()))
+
+
+def s_mouse():
+    """Real mouse drags: a strip to the right, and a layer onto another in the tree."""
+    root = find(object_name=ROOT_NAME)
+    b = backend()
+    pps = root.property("pxPerSec")
+    strip_x = root.property("stripX")
+    a = by_name("A")
+    item = row_item(a["id"])
+    if item is None:
+        check("mouse_row_found", False, "row item of A")
+        return
+    s0 = segs("A")
+    x_mid = strip_x + (5.0 - b.property("viewStart")) * pps
+    drag(item, QPointF(x_mid, item.height() / 2), item, QPointF(x_mid + 2.0 * pps, item.height() / 2))
+    refresh()
+    report["mouse_strip"] = [s0, segs("A"), pps]
+    check("mouse_strip_move", abs(segs("A")[0][0] - 2.0) < 0.05 and abs(segs("A")[0][1] - 12.0) < 0.05, "%s -> %s" % (s0, segs("A")))
+    # a rectangle dragged from an empty spot over the first three rows selects those layers
+    first, third = layers()[0], layers()[2]
+    fi, ti = row_item(first["id"]), row_item(third["id"])
+    x_free = strip_x + (b.property("viewEnd") - 0.15 - b.property("viewStart")) * pps
+    drag(fi, QPointF(x_free, fi.height() / 2), ti, QPointF(x_free - 60, ti.height() / 2))
+    refresh()
+    picked = [r["name"] for r in layers() if r["selected"]]
+    check("mouse_rectangle_select", picked == [r["name"] for r in layers()[:3]], str(picked))
+    # a click on an empty spot of the tree side clears the selection
+    drag(fi, QPointF(118.0, fi.height() / 2), fi, QPointF(118.0, fi.height() / 2))
+    refresh()
+    check("mouse_click_empty_clears", not any(r["selected"] for r in layers()), str([r["name"] for r in layers() if r["selected"]]))
+    # the tree: D dragged by its name onto B (its middle) becomes B's child
+    d_item, b_item = row_item(by_name("D")["id"]), row_item(by_name("B")["id"])
+    d_name = find(object_name="olName_%d" % uid("D"))
+    press = d_item.mapFromItem(d_name, QPointF(d_name.width() / 2, d_name.height() / 2))
+    drag(d_item, press, b_item, QPointF(press.x(), b_item.height() / 2))
+    refresh()
+    check("mouse_tree_parent", parent_name(S["L"]["D"]) == "B" and tree()[:2] == [("B", 0), ("D", 1)], "%s parent=%s" % (tree(), parent_name(S["L"]["D"])))
+    # the ruler: a click sets the time
+    ruler = find(object_name="olRuler")
+    pt = ruler.mapToScene(QPointF((7.0 - b.property("viewStart")) * pps, 10))
+    mouse(ruler.window(), QEvent.MouseButtonPress, pt, Qt.LeftButton, Qt.LeftButton)
+    mouse(ruler.window(), QEvent.MouseButtonRelease, pt, Qt.LeftButton, Qt.NoButton)
+    refresh()
+    check("mouse_ruler_time", abs(b.property("time") - 7.0) < 0.05, str(b.property("time")))
+    # the plus: the Timeline's own list of layer kinds, and one of them added
+    check("native_add_button", b.property("nativeAddButton") is not None, str(b.property("nativeAddButton")))
+    raw = QMetaObject.invokeMethod(root, "addMenuJson", Q_RETURN_ARG("QVariant"))
+    entries = json.loads(raw) if isinstance(raw, str) else []
+    report["add_menu"] = [(e["id"], e["label"], e["sep"], [x["label"] for x in e.get("sub") or []]) for e in entries]
+    null = next((e for e in entries if e["label"].startswith("Null")), None)
+    # the order the user asked for; Light and Mesh, and three groups of generators, as lists beside the entry
+    tops = [e["label"] for e in entries if not e["sep"]]
+    subs = {e["label"]: [x["label"] for x in e["sub"]] for e in entries if e.get("sub")}
+    check("add_menu_order", tops == ["Null (Empty Layer)", "Adjustment Layer", "Adjustment Layer (Infinite)", "Shapes", "Shape", "Text", "Generator",
+                                     "Layer Image", "Utility", "Camera", "3D Asset", "Material", "Light", "Mesh"], str(tops))
+    check("add_menu_groups", subs.get("Shape") == ["Constant", "Gradient", "Circle", "Polygon", "Grid", "Noise"]
+          and subs.get("Generator") == ["Cloner", "Shadertoy", "Audio Spectrum Height-Map"]
+          and subs.get("Utility") == ["Switch", "Image/Video Reader", "Transform To Vectors", "Transition"]
+          and subs.get("Light") == ["Point", "Directional", "Dome Light", "Sun", "Spot"]
+          and subs.get("Mesh") == ["Plane", "Cube", "Sphere", "Cylinder", "Cone"] and "More" not in subs, str(subs))
+    check("add_menu_icons", all(e["icon"] for e in entries if not e["sep"]) and len({e["id"] for e in entries if not e["sep"]}) == len(tops),
+          str([(e["label"], e["icon"][-30:]) for e in entries if not e["sep"] and not e["icon"]]))
+    if null is not None:
+        n = S["comp"].getNumLayers()
+        QMetaObject.invokeMethod(root, "triggerAdd", Q_ARG("QVariant", null["id"]))
+        refresh(3)
+        check("add_menu_adds_layer", S["comp"].getNumLayers() == n + 1 and len(layers()) == n + 1, "%d -> %d" % (n, S["comp"].getNumLayers()))
+    call("toggleKeys", uid("A"))
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_extra():
+    """Round 3: materials in the tree, Ctrl + drag copies, the source popup's slots, drop area."""
+    b, comp, L = backend(), S["comp"], S["L"]
+    S["messages"] = []
+    mat = Autograph.MaterialLayer()
+    comp.addLayer(mat, True)
+    mat.setDisplayName("Mat")
+    K.append(mat)
+    refresh(3)
+    # a material has no transform: it takes a place in the tree without being parented
+    call("select", uid("Mat"), False, False)
+    call("dropLayer", uid("Mat"), uid("A"), "into")
+    refresh()
+    toast = find(object_name="olToast")
+    check("material_in_tree", by_name("Mat")["depth"] == 1 and ("A", 0) in tree() and tree()[tree().index(("A", 0)) + 1][1] == 1
+          and (toast is None or "parent" not in str(toast.property("text")).lower()), "%s toast=%s" % (tree(), toast.property("text") if toast else None))
+    # and a layer can sit below a material, also only in the Outliner
+    call("select", uid("C"), False, False)
+    call("dropLayer", uid("C"), uid("Mat"), "into")
+    refresh()
+    check("layer_below_material", by_name("C")["depth"] == 2 and parent_name(L["C"]) is None, "%s parent=%s" % (tree(), parent_name(L["C"])))
+    saved = b.save_project()
+    check("tree_places_saved", len(saved.get("organised", {}).get(comp.getUniqueName(), {})) == 2, str(saved.get("organised")))
+    call("dropLayer", uid("C"), uid("A"), "into")
+    refresh()
+    check("back_to_real_parent", parent_name(L["C"]) == "A" and by_name("C")["depth"] == 1, "%s parent=%s" % (tree(), parent_name(L["C"])))
+    # Ctrl + drag: the copy lands where it was dropped, the original stays
+    n = comp.getNumLayers()
+    t0 = tree()
+    call("select", uid("C"), False, False)
+    call("dropLayerCopy", uid("C"), uid("A"), "before")
+    S["after_copy"] = (n, t0)
+    report["loading_flag_same_turn"] = S["proj"].loadingSerialization
+
+
+def s_extra2():
+    b, comp, L = backend(), S["comp"], S["L"]
+    n, t0 = S["after_copy"]
+    report["loading_flag_next_turn"] = S["proj"].loadingSerialization
+    refresh(3)
+    names = [r["name"] for r in layers()]
+    copy = [x for x in names if x.startswith("C") and x != "C"]
+    check("ctrl_drag_copies", comp.getNumLayers() == n + 1 and len(copy) == 1 and by_name(copy[0])["depth"] == 0
+          and names.index(copy[0]) == names.index("A") - 1 and by_name("C")["depth"] == 1 and by_name(copy[0])["selected"],
+          "%s -> %s" % (t0, tree()))
+    # the source slot: the Attributes panel's popup works on a layer's source
+    info = dict(call("slotInfo", uid("C")))
+    cat = dict(call("catalog", "gen", info.get("slotType", "")))
+    report["slot_info"] = {k: v for k, v in info.items() if k != "mods"}
+    check("source_slot_info", info.get("ok") is True and info.get("canGen") is True and info.get("slotType") == "Image"
+          and (cat.get("loading") or len(cat.get("entries", [])) > 5), "%s | %d entries" % (info, len(cat.get("entries", []))))
+    call("setGenerator", uid("C"), 0, "Autograph.ConstantGenerator")
+    refresh(3)
+    gen = L["C"].param("source").getGeneratorEffect(0)
+    check("source_set_from_outliner", gen is not None and gen.getDisplayName() == "Constant" and by_name("C")["icon"] != ""
+          and len(dict(call("slotInfo", uid("C"))).get("gens", [])) == 1, "%s icon=%s" % (gen.getDisplayName() if gen else None, by_name("C")["icon"]))
+    call("setGenerator", uid("C"), 0, "")
+    refresh(3)
+    check("source_removed", by_name("C")["icon"] == "", by_name("C")["icon"])
+    # drops from the Project panel go to the Timeline's own drop handling
+    drop = find(object_name="olDrop")
+    check("drop_area_loaded", b.property("nativeTimelineItem") is not None and drop is not None and drop.property("item") is not None,
+          "item=%s loaded=%s" % (b.property("nativeTimelineItem"), drop.property("item") if drop else None))
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_round4():
+    """Composition layers (icon, double click, back), Ctrl + drag with children, layer image."""
+    b, comp, L = backend(), S["comp"], S["L"]
+    lay = lambda name: b._by_uid[uid(name)].layer      # noqa: E731
+    sub = Autograph.Layer2D()
+    comp.addLayer(sub, True)
+    sub.setDisplayName("SubComp")
+    sub.param("source").setGeneratorEffect(S["second"].getProjectItem(), 0, True)
+    K.append(sub)
+    refresh(3)
+    row = by_name("SubComp")
+    check("composition_layer_icon", row["icon"].endswith("Medias_Types/Composition") and row["compId"] == S["second"].getUniqueName(), str((row["icon"], row["compId"])))
+    call("openLayer", row["uid"])
+    refresh(3)
+    check("double_click_opens", b.property("compName") == "Second" and b.property("canGoBack") is True, b.property("compName"))
+    call("goBack")
+    refresh(3)
+    check("back_button", b.property("compName") == "Main" and b.property("canGoBack") is False, b.property("compName"))
+    # Ctrl + drag of a composition layer: the copy shows the composition too
+    n = comp.getNumLayers()
+    call("select", uid("SubComp"), False, False)
+    call("dropLayerCopy", uid("SubComp"), uid("SubComp"), "after")
+    S["r4"] = n
+
+
+def s_round4b():
+    b, comp, L = backend(), S["comp"], S["L"]
+    refresh(3)
+    copies = [r for r in layers() if r["name"].startswith("SubComp") and r["name"] != "SubComp"]
+    check("copy_of_composition_layer", comp.getNumLayers() == S["r4"] + 1 and len(copies) == 1
+          and copies[0]["compId"] == S["second"].getUniqueName(), str([(r["name"], r.get("compId")) for r in layers()]))
+    # Ctrl + drag of a layer with children: the children are copied and hang below the copy
+    t = tree()
+    at = t.index(("A", 0))
+    kids = []
+    for name, depth in t[at + 1:]:
+        if depth == 0:
+            break
+        kids.append((name, depth))
+    S["r4kids"] = kids
+    S["r4n"] = comp.getNumLayers()
+    call("select", uid("A"), False, False)
+    call("dropLayerCopy", uid("A"), uid("B"), "before")
+
+
+def s_round4c():
+    b, comp, L = backend(), S["comp"], S["L"]
+    refresh(3)
+    kids = S["r4kids"]
+    t = tree()
+    copy = next((r for r in layers() if r["name"].startswith("A ") and r["depth"] == 0), None)
+    got = []
+    if copy is not None:
+        at = [r["name"] for r in layers()].index(copy["name"])
+        for name, depth in t[at + 1:]:
+            if depth == 0:
+                break
+            got.append((name, depth))
+    real = [parent_name(b._by_uid[uid(name)].layer) for name, _ in got if b._by_uid[uid(name)].layer.param("transform") is not None]
+    import ap_parent
+    report["copy_children_debug"] = {"tree": t, "stack": [x.getDisplayName() for x in comp.getLayers()],
+                                     "real": {r["name"]: (parent_name(b._by_uid[r["uid"]].layer) if b._by_uid[r["uid"]].layer.param("transform") is not None else "-")
+                                              for r in layers()},
+                                     "places": {k: v for k, v in ap_parent.places(comp).items()}, "messages": S.get("messages")}
+    check("copy_takes_children", copy is not None and len(kids) > 0 and len(got) == len(kids) and [d for _, d in got] == [d for _, d in kids]
+          and comp.getNumLayers() == S["r4n"] + 1 + len(kids) and all(x == copy["name"] for x in real),
+          "kids %s copy %s -> %s real parents %s" % (kids, copy["name"] if copy else None, got, real))
+    # a layer dropped on a generator button: a Layer Image that points at it
+    S["tl"].setSelectedRows([S["tl"].getRow(L["B"])])
+    eng = b._slot_engine(uid("C"))
+    eng.setLayerImage(uid("C"), 0)
+    eng._rows_by_id = {}
+    refresh(3)
+    gen = L["C"].param("source").getGeneratorEffect(0)
+    linked = gen.param("layer").getGeneratorEffect(0) if gen is not None and gen.param("layer") is not None else None
+    check("layer_image_reference", gen is not None and gen.getDisplayName() == "Layer Image" and linked is not None
+          and linked.getDisplayName() == "B", "%s -> %s" % (gen.getDisplayName() if gen else None, linked.getDisplayName() if linked else None))
+    which = gen.param("which").getValues(INV)[0] if gen is not None and gen.param("which") is not None else None
+    report["layer_image_which"] = which
+    check("layer_image_source_with_effects", which is not None and "effect" in str(which).lower(), str(which))
+    # a layer dropped on a transform becomes the parent (the Outliner says which layer it drags)
+    import ap_backend
+    ap_backend.DRAGGED["layers"] = [L["B"]]
+    ap_backend.DRAGGED["time"] = __import__("time").monotonic()
+    eng = b._slot_engine(uid("D"))
+    eng._rows_by_id[uid("D")].params = [L["D"].param("transform")]
+    eng.setLayerImage(uid("D"), 0)
+    eng._rows_by_id = {}
+    refresh(3)
+    check("layer_on_transform_parents", parent_name(L["D"]) == "B", str(parent_name(L["D"])))
+    # right-click menu
+    menu = [dict(m) for m in call("layerMenu", uid("D"))]
+    ids = [m["id"] for m in menu if not m.get("sep")]
+    check("layer_menu", all(x in ids for x in ("rename", "duplicate", "remove", "visible", "locked", "unparent", "reveal")), str(ids))
+    call("layerAction", uid("D"), "unparent")
+    refresh(3)
+    check("menu_unparent", parent_name(L["D"]) is None and by_name("D")["depth"] == 0, "%s %s" % (parent_name(L["D"]), by_name("D")["depth"]))
+    # visibility keyframes get a row once there are more than the strip's two
+    vis = L["B"].param("animatedVisibility")
+    n_keys = vis.getCurve(0).getKeyFrameCount()
+    vis.setValue(False, 0.5, 0, True)
+    vis.setValue(True, 0.75, 0, True)
+    refresh(5)
+    if not by_name("B")["keysOpen"]:
+        call("toggleKeys", uid("B"))
+    refresh(2)
+    keys = [r for r in rows() if r["kind"] == "key" and r["uid"] == uid("B")]
+    check("visibility_key_row", by_name("B")["keyed"] is True and len(keys) >= 1 and keys[0]["label"] == "Visible"
+          and len(keys[0]["times"]) == n_keys + 2, "%d keys before, rows %s" % (n_keys, [(r["label"], r["times"]) for r in keys]))
+    # arrow keys on a layer without children: left closes its key rows, right opens them
+    if not by_name("B")["hasKids"]:
+        call("select", uid("B"), False, False)
+        call("keyNav", "left", False)
+        refresh()
+        closed = by_name("B")["keysOpen"]
+        call("keyNav", "right", False)
+        refresh()
+        check("arrow_keys_key_rows", closed is False and by_name("B")["keysOpen"] is True, "%s then %s" % (closed, by_name("B")["keysOpen"]))
+    # Shift-drag: the time it snaps to is published (the strips colour that edge)
+    call("setTime", 5.0)
+    snap_uid = uid("A")
+    call("stripBegin", snap_uid, "move")
+    s0 = by_name("A")["segs"][0][0]
+    call("stripDrag", (5.0 - s0) + 0.2, 0.4)
+    snapped = b.property("snapTime")
+    call("stripEnd")
+    check("snap_published", abs(snapped - 5.0) < 1e-6 and b.property("snapTime") < -1e8, "%s then %s" % (snapped, b.property("snapTime")))
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_switch_drag():
+    """2026-12-05: a press on a switch and a drag down gives the same switch of the layers
+    passed the same value; the other switches stay."""
+    ls = layers()[:3]
+    names = [r["name"] for r in ls]
+
+    def flags(key):
+        return [by_name(n)[key] for n in names]
+    call("select", ls[0]["uid"], False, False)       # a single selection: only the drag reaches the others
+    refresh()
+    for prefix, key in (("olVisible_", "visible"), ("olSolo_", "solo"), ("olLock_", "locked")):
+        before = {k: flags(k) for k in ("visible", "solo", "locked")}
+        a, c = find(object_name=prefix + str(ls[0]["uid"])), find(object_name=prefix + str(ls[2]["uid"]))
+        if a is None or c is None:
+            check("switch_drag_" + key, False, "buttons not found")
+            continue
+        mid = QPointF(a.width() / 2, a.height() / 2)
+        drag(a, mid, c, mid)
+        refresh()
+        after = {k: flags(k) for k in ("visible", "solo", "locked")}
+        want = not before[key][0]
+        others = all(after[k] == before[k] for k in after if k != key)
+        check("switch_drag_" + key, after[key] == [want] * 3 and others, "%s -> %s" % (before, after))
+        # and back up: from the third to the first
+        drag(c, mid, a, mid)
+        refresh()
+        back = flags(key)
+        check("switch_drag_back_" + key, back == [not want] * 3, "%s" % back)
+    # a plain click still switches one
+    a = find(object_name="olVisible_" + str(ls[1]["uid"]))
+    v0 = flags("visible")
+    click(a)
+    refresh()
+    v1 = flags("visible")
+    check("switch_click_one", v1 == [v0[0], not v0[1], v0[2]], "%s -> %s" % (v0, v1))
+    click(a)
+    refresh()
+
+
+def _press(item, mods=Qt.NoModifier, release=True):
+    """A press (and release) in the middle of an item, with keyboard modifiers."""
+    win = item.window()
+    pt = item.mapToScene(QPointF(item.width() / 2, item.height() / 2))
+    QCoreApplication.sendEvent(win, QMouseEvent(QEvent.MouseButtonPress, pt, QPointF(win.mapToGlobal(pt.toPoint())), Qt.LeftButton, Qt.LeftButton, mods))
+    if release:
+        QCoreApplication.sendEvent(win, QMouseEvent(QEvent.MouseButtonRelease, pt, QPointF(win.mapToGlobal(pt.toPoint())), Qt.LeftButton, Qt.NoButton, mods))
+
+
+def s_guide():
+    """2026-12-05: Alt + click on the eye makes a guide layer, again a normal one; a plain
+    click on a guide layer hides it. Ctrl + click takes the layer's children along."""
+    call("clearSelection")
+    refresh()
+    a = layers()[0]          # not A: its visibility is keyframed
+    N = a["name"]
+    eye = find(object_name="olVisible_%d" % a["uid"])
+    g = backend()._by_uid[a["uid"]].layer.param("isGuideLayer")
+    K.append(g)
+    check("guide_param", g is not None and a.get("guide") is False and a["visible"] is True, "%s %s" % (g, (a.get("guide"), a["visible"])))
+
+    def state(n=N):
+        r = by_name(n)
+        return (r["visible"], r["guide"])
+    _press(eye, Qt.AltModifier)
+    refresh()
+    s1 = state()
+    check("guide_alt_click", s1 == (True, True), str(s1))
+    capture("guide.png")
+    _press(eye, Qt.AltModifier)
+    refresh()
+    s2 = state()
+    check("guide_alt_click_again", s2 == (True, False), str(s2))
+    _press(eye, Qt.AltModifier)
+    refresh()
+    _press(eye)
+    refresh()
+    s3 = state()
+    check("guide_click_hides", s3 == (False, True), str(s3))
+    _press(eye)
+    refresh()
+    s4 = state()
+    check("guide_click_shows_guide_again", s4 == (True, True), str(s4))
+    _press(eye)
+    refresh()
+    _press(eye, Qt.AltModifier)
+    refresh()
+    s5 = state()
+    check("guide_alt_on_hidden_guide_is_normal", s5 == (True, False), str(s5))
+    # Ctrl: B and its child D
+    kids = [r["name"] for r in layers() if r["depth"] > 0]
+    report["guide_tree"] = tree()
+    if by_name("D")["depth"] != by_name("B")["depth"] + 1 or [n for n, _ in tree()].index("D") != [n for n, _ in tree()].index("B") + 1:
+        check("ctrl_click_children", False, "tree %s" % tree())
+        return
+    for prefix, key in (("olVisible_", "visible"), ("olSolo_", "solo"), ("olLock_", "locked")):
+        btn = find(object_name=prefix + str(uid("B")))
+        b0 = (by_name("B")[key], by_name("D")[key], by_name(N)[key])
+        _press(btn, Qt.ControlModifier)
+        refresh()
+        b1 = (by_name("B")[key], by_name("D")[key], by_name(N)[key])
+        check("ctrl_click_children_" + key, b1 == (not b0[0], not b0[0], b0[2]), "%s -> %s" % (b0, b1))
+        _press(btn, Qt.ControlModifier)
+        refresh()
+        # without Ctrl: the child stays
+        _press(btn)
+        refresh()
+        b2 = (by_name("B")[key], by_name("D")[key])
+        check("click_leaves_children_" + key, b2 == (not b0[0], b0[1]), "%s -> %s" % (b0, b2))
+        _press(btn)
+        refresh()
+    # Alt + Ctrl: guide for the children too
+    btn = find(object_name="olVisible_%d" % uid("B"))
+    _press(btn, Qt.ControlModifier | Qt.AltModifier)
+    refresh()
+    gg = (state("B"), state("D"))
+    check("ctrl_alt_guide_children", gg == ((True, True), (True, True)), str(gg))
+    _press(btn, Qt.ControlModifier | Qt.AltModifier)
+    refresh()
+
+
+def _secs():
+    return [x["id"] for x in backend().property("sections")]
+
+
+def _shdr(sid):
+    return find(object_name="olHeader_" + sid)
+
+
+def s_sections1():
+    """2026-12-05: the titles above the rows (Keys, Tree, Source, Switches) reorder the rows'
+    sections; a right click hides and shows them in a list that stays open."""
+    check("sections_default", _secs() == ["keys", "tree", "source", "settings", "switches"], str(_secs()))
+    first = layers()[0]
+    eye = find(object_name="olVisible_%d" % first["uid"])
+    name = find(object_name="olName_%d" % first["uid"])
+    x0 = (eye.mapToScene(QPointF(0, 0)).x(), name.mapToScene(QPointF(0, 0)).x())
+    sw, k = _shdr("switches"), _shdr("keys")
+    check("section_titles", all(_shdr(i) is not None for i in _secs()), "title items")
+    # Switches dragged to the very left
+    drag(sw, QPointF(sw.width() / 2, sw.height() / 2), k, QPointF(2, k.height() / 2))
+    eye = find(object_name="olVisible_%d" % first["uid"])
+    name = find(object_name="olName_%d" % first["uid"])
+    x1 = (eye.mapToScene(QPointF(0, 0)).x(), name.mapToScene(QPointF(0, 0)).x())
+    check("section_drag_reorders", _secs() == ["switches", "keys", "tree", "source", "settings"] and x1[0] < x0[0] and x1[1] > x0[1] + 50,
+          "%s eye/name x %s -> %s" % (_secs(), x0, x1))
+    # the switch still works where it is now
+    v0 = by_name(first["name"])["visible"]
+    click(eye)
+    refresh()
+    check("section_moved_switch_works", by_name(first["name"])["visible"] == (not v0), str(by_name(first["name"])["visible"]))
+    click(eye)
+    refresh()
+    capture("06_sections_moved.png")
+    t = _shdr("tree")
+    pt = t.mapToScene(QPointF(t.width() / 2, t.height() / 2))
+    mouse(t.window(), QEvent.MouseButtonPress, pt, Qt.RightButton, Qt.RightButton)
+    mouse(t.window(), QEvent.MouseButtonRelease, pt, Qt.RightButton, Qt.NoButton)
+    menu = [(e["id"], e["checked"], e["off"]) for e in call("sectionMenu")]
+    check("section_menu", menu == [("switches", True, False), ("keys", True, False), ("tree", True, True), ("source", True, False), ("settings", True, False)], str(menu))
+
+
+def _sec_click(sid):
+    e = find(object_name="olMenu_" + sid)
+    if e is None:
+        return False
+    click(e)
+    return True
+
+
+def s_sections2():
+    ok = _sec_click("keys")
+    check("section_menu_hides", ok and _secs() == ["switches", "tree", "source", "settings"], "%s %s" % (ok, _secs()))
+
+
+def s_sections3():
+    ok = _sec_click("source")
+    first = layers()[0]
+    src = find(object_name="olSource_%d" % first["uid"])
+    check("section_menu_stays_open", ok and _secs() == ["switches", "tree", "settings"] and (src is None or not src.isVisible()), "%s %s" % (ok, _secs()))
+    capture("07_sections_hidden.png")
+    saved = backend().save_state()
+    check("sections_saved", [e[0] for e in saved.get("sections", []) if e[1]] == ["switches", "tree", "settings"], str(saved.get("sections")))
+    # Settings resized: the opacity box takes the width
+    box = find(object_name="olOpacity_%d" % first["uid"])
+    w0 = box.width()
+    call("setSectionWidth", "settings", 258.0)
+    w1 = box.width()
+    call("moveSection", "settings", 0)       # to the left, where the narrow test panel shows its right edge
+    sh = _shdr("settings")
+    edge = QPointF(sh.width() - 1, sh.height() / 2)
+    drag(sh, edge, sh, QPointF(sh.width() - 61, sh.height() / 2))
+    w2 = box.width()
+    u = find(object_name=ROOT_NAME).property("u")
+    check("settings_resize_sizes_opacity", abs((w1 - w0) - 100 * u) < 2 and abs((w1 - w2) - 60) < 3, "box %s -> %s -> %s (u %s)" % (w0, w1, w2, u))
+    capture("08_settings_wide.png")
+    # right of the tree, the section is resized at its LEFT edge, which follows the mouse
+    backend().load_state({"sections": [["keys", True], ["tree", True], ["source", True], ["settings", True], ["switches", True]], "sectionWidths": {}})
+    refresh()
+    sh = _shdr("settings")
+    x0, wb0 = sh.mapToScene(QPointF(0, 0)).x(), find(object_name="olOpacity_%d" % first["uid"]).width()
+    drag(sh, QPointF(1, sh.height() / 2), sh, QPointF(41, sh.height() / 2))
+    sh = _shdr("settings")
+    x1, wb1 = sh.mapToScene(QPointF(0, 0)).x(), find(object_name="olOpacity_%d" % first["uid"]).width()
+    check("settings_left_edge_follows_mouse", abs((x1 - x0) - 40) < 3 and abs((wb0 - wb1) - 40) < 3, "x %s -> %s, box %s -> %s" % (x0, x1, wb0, wb1))
+    # dragged far to the left: it grows only as far as the tree can give room, and stays under the mouse's side
+    sh = _shdr("settings")
+    drag(sh, QPointF(1, sh.height() / 2), sh, QPointF(-400, sh.height() / 2))
+    tr = _shdr("tree")
+    check("settings_resize_keeps_tree", tr.width() >= 59, "tree %s wide" % tr.width())
+    call("setSectionWidth", "settings", 158.0)
+    # a layout saved before Settings existed: it appears right behind Source
+    backend().load_state({"sections": [["switches", True], ["keys", True], ["tree", True], ["source", True]]})
+    check("sections_old_layout_gets_settings", _secs() == ["switches", "keys", "tree", "source", "settings"], str(_secs()))
+    for child in find(object_name=ROOT_NAME).findChildren(QObject):
+        if child.objectName() == "olListPopup":
+            QMetaObject.invokeMethod(child, "close")
+    backend().load_state(dict(saved, sections=[["keys", True], ["tree", True], ["source", True], ["settings", True], ["switches", True]], sectionWidths={}))
+    refresh()
+    check("sections_loaded", _secs() == ["keys", "tree", "source", "settings", "switches"], str(_secs()))
+
+
+def s_ext_drop_end():
+    """2026-12-06: something dropped from the Project panel below the last row goes to the end
+    of the rows = the bottom of the stack (it stayed on top). The Timeline's part of the drop
+    is played by addLayer."""
+    set_comp(S["comp"])
+    refresh()
+    call("externalDropBegin")
+    layer = Autograph.Layer2D()
+    S["comp"].addLayer(layer, True)
+    layer.setDisplayName("DroppedLast")
+    K.append(layer)
+    call("externalDropEnd", -1, "end")
+    refresh(3)
+    names = [r["name"] for r in layers()]
+    bottom = S["comp"].getLayerAtIndex(0).getDisplayName()
+    check("external_drop_at_end", names[-1] == "DroppedLast" and bottom == "DroppedLast" and by_name("DroppedLast")["depth"] == 0,
+          "rows end %s, stack bottom %s" % (names[-3:], bottom))
+
+
+def s_scroll1():
+    """Auto-scroll: many layers, then a switch drag held at the lower edge of the list."""
+    set_comp(S["comp"])
+    for i in range(45):
+        layer = Autograph.Layer2D()
+        S["comp"].addLayer(layer, True)
+        layer.setDisplayName("Fill%02d" % i)
+        K.append(layer)
+    refresh(3)
+
+
+def _list():
+    return find(object_name="olList")
+
+
+def s_scroll2():
+    lst = _list()
+    first = layers()[0]
+    S["scroll_names"] = [r["name"] for r in layers()]
+    S["scroll_y0"] = lst.property("contentY")
+    report["scroll_list"] = [lst.height(), lst.property("contentHeight"), len(layers())]
+    eye = find(object_name="olVisible_%d" % first["uid"])
+    win = eye.window()
+    p0 = eye.mapToScene(QPointF(eye.width() / 2, eye.height() / 2))
+    p1 = QPointF(p0.x(), lst.mapToScene(QPointF(0, lst.height() - 4)).y())
+    S["scroll_pt"] = p1
+    mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+    for t in (0.3, 0.7, 1.0):
+        mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+
+
+def s_scroll3():
+    lst = _list()
+    y1 = lst.property("contentY")
+    mouse(lst.window(), QEvent.MouseButtonRelease, S["scroll_pt"], Qt.LeftButton, Qt.NoButton)
+    refresh()
+    hidden = [r["name"] for r in layers() if r["visible"] is False]
+    fit = int(lst.height() / max(1.0, lst.property("contentHeight") / max(1, len(layers()))))
+    check("scroll_overflow", lst.property("contentHeight") > lst.height() + 100, str(report["scroll_list"]))
+    check("switch_drag_scrolls", y1 > S["scroll_y0"] + 50, "contentY %s -> %s" % (S["scroll_y0"], y1))
+    check("switch_drag_reaches_scrolled_rows", len(hidden) > fit + 2 and hidden == S["scroll_names"][:len(hidden)],
+          "%d hidden, %d fit in the list; %s" % (len(hidden), fit, hidden[-3:]))
+    for r in layers():
+        if r["visible"] is False:
+            call("toggleFlag", r["uid"], "visible")
+    lst.setProperty("contentY", lst.property("originY"))
+    refresh()
+
+
+def s_scroll4():
+    """A layer dragged by its name to the lower edge: the list scrolls."""
+    lst = _list()
+    first = layers()[0]
+    S["scroll_first"] = first["name"]
+    S["scroll_y0"] = lst.property("contentY")
+    name = find(object_name="olName_%d" % first["uid"])
+    win = name.window()
+    p0 = name.mapToScene(QPointF(name.width() / 2, name.height() / 2))
+    p1 = QPointF(p0.x(), lst.mapToScene(QPointF(0, lst.height() - 4)).y())
+    S["scroll_pt"] = p1
+    mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+    for t in (0.1, 0.3, 0.7, 1.0):
+        mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+
+
+def s_scroll5():
+    lst = _list()
+    y1 = lst.property("contentY")
+    root = find(object_name=ROOT_NAME)
+    mark = (root.property("dropWhere"), root.property("dragging"))
+    mouse(lst.window(), QEvent.MouseButtonRelease, S["scroll_pt"], Qt.LeftButton, Qt.NoButton)
+    refresh(3)
+    names = [r["name"] for r in layers()]
+    at = names.index(S["scroll_first"]) if S["scroll_first"] in names else -1
+    check("layer_drag_scrolls", y1 > S["scroll_y0"] + 50 and mark[1] is True, "contentY %s -> %s, %s" % (S["scroll_y0"], y1, mark))
+    check("layer_drag_drops_far_down", at > 12, "%s is now row %d of %d" % (S["scroll_first"], at, len(names)))
+
+
+def shown(object_name):
+    for it in all_items():
+        if it.objectName() == object_name and it.isVisible():
+            return it
+    return None
+
+
+def click(item, button=Qt.LeftButton):
+    win = item.window()
+    pt = item.mapToScene(QPointF(item.width() / 2, item.height() / 2))
+    mouse(win, QEvent.MouseButtonPress, pt, button, button)
+    mouse(win, QEvent.MouseButtonRelease, pt, button, Qt.NoButton)
+
+
+def qml(fn, *args):
+    """Call a function of the panel's root item; JSON answers are decoded."""
+    root = find(object_name=ROOT_NAME)
+    raw = QMetaObject.invokeMethod(root, fn, Q_RETURN_ARG("QVariant"), *[Q_ARG("QVariant", a) for a in args])
+    try:
+        return json.loads(raw) if isinstance(raw, str) and raw[:1] in "[{" else raw
+    except ValueError:
+        return raw
+
+
+def sub_of(entries, label):
+    return next((e.get("sub") or [] for e in entries if e["label"] == label), [])
+
+
+def entry_of(entries, group, label):
+    return next((x for x in sub_of(entries, group) if x["label"] == label and not x["sep"]), None)
+
+
+def s_layer_menu():
+    """The layer menu: the Timeline's own commands in the Outliner's order, read and run through
+    the Timeline's menu while that panel is hidden."""
+    target = next(r for r in layers() if not r.get("compId") and r["name"] != "C")
+    name = target["name"]
+    S["menu_layer"] = name
+    call("select", uid("C"), False, False)
+    entries = qml("layerMenuJson", uid(name))
+    report["layer_menu"] = [(e["id"], e["label"], [x["label"] for x in e.get("sub") or []]) for e in entries]
+    tops = [e["label"] for e in entries if not e["sep"]]
+    check("layer_menu_order", tops == ["Edit", "Sub-Composition From Selection", "Actions", "Switches", "Timeline", "Toggles", "Filter", "Supersampling",
+                                       "Retiming", "Motion-Blur", "Mode", "Add Tracker", "Save as Layer Preset…", "Rename"], str(tops))
+    labels = lambda g: [x["label"] for x in sub_of(entries, g) if not x["sep"]]     # noqa: E731
+    check("layer_menu_edit", labels("Edit") == ["Copy", "Paste", "Paste (Shared)", "Duplicate", "Duplicate (Shared)", "Unshare", "Reset To Default", "Remove"]
+          and entry_of(entries, "Edit", "Remove")["id"] == "remove", str(sub_of(entries, "Edit")))
+    check("layer_menu_actions", labels("Actions")[:9] == ["Reset Time Offset", "Move Layer(s) Up", "Move Layer(s) Down", "Reverse Layers", "Layer Group From Selection",
+                                                         "Remove Mask", "Create Mask From Active Layer", "Parent To Active Layer", "Follow Active Tracker"], str(labels("Actions")))
+    check("layer_menu_switches", labels("Switches") == ["Toggle Source Modifiers", "Adjustment Layer", "Preserve Underlying Transparency", "Blend Pass-Through Sub-Comp",
+                                                        "Enable Mask", "Invert Mask", "Use Mask Bounding Box", "Transform Mask", "Transform Before Modifiers",
+                                                        "Orient Along Trajectory", "3D Vector Material", "Guide Layer"], str(labels("Switches")))
+    # the layer's own toggles: checked when on, done by the Outliner
+    tog = sub_of(entries, "Toggles")
+    check("layer_menu_toggles", [x["label"] for x in tog] == ["Visibility", "Solo Layer", "Lock Layer", "Toggle 3D"]
+          and [x["id"] for x in tog] == ["visible", "solo", "locked", "threeD"] and [bool(x["checked"]) for x in tog] == [True, False, False, False],
+          str([(x["id"], x["label"], x["checked"]) for x in tog]))
+    call("layerAction", uid(name), "solo")
+    refresh()
+    solo = entry_of(qml("layerMenuJson", uid(name)), "Toggles", "Solo Layer")
+    check("layer_menu_toggle_runs", solo["checked"] is True and by_name(name)["solo"] is True, "%s row solo %s" % (solo, by_name(name).get("solo")))
+    call("layerAction", uid(name), "solo")
+    refresh()
+    check("layer_menu_timeline", labels("Timeline") == ["Split Layer", "Set In Point", "Set Out Point", "Move In Point to Playhead", "Move Out Point to Playhead",
+                                                        "Show in Timeline"], str(labels("Timeline")))
+    filt, mode = sub_of(entries, "Filter"), sub_of(entries, "Mode")
+    check("layer_menu_lists", len(filt) >= 30 and sum(1 for x in filt if x.get("checked")) == 1 and len(labels("Supersampling")) == 5
+          and sum(1 for x in mode if x.get("checked")) == 1 and any(x["sep"] and x["label"] for x in mode)
+          and len(labels("Retiming")) >= 4 and len(labels("Motion-Blur")) == 3 and len(labels("Add Tracker")) == 2 and not sub_of(entries, "More"),
+          "filter %d, mode %d, more %s" % (len(filt), len(mode), [x["label"] for x in sub_of(entries, "More")]))
+    check("layer_menu_icons", all(e["icon"] for e in entries if not e["sep"]), str([e["label"] for e in entries if not e["sep"] and not e["icon"]]))
+    sel = [r["name"] for r in layers() if r["selected"]]
+    check("layer_menu_selects_its_layer", sel == [name] and str(qml("nativeMenuState")).startswith("ready idle"), "%s %s" % (sel, qml("nativeMenuState")))
+    # a switch of Autograph's menu
+    guide = entry_of(entries, "Switches", "Guide Layer")
+    qml("nativeAct", True, guide["id"])
+    now = entry_of(qml("layerMenuJson", uid(name)), "Switches", "Guide Layer")
+    check("layer_menu_switch", guide["checked"] is False and now["checked"] is True, "%s -> %s" % (guide, now))
+    qml("nativeAct", True, now["id"])
+    # one of a set: the blend mode
+    add = entry_of(entries, "Mode", "Add")
+    qml("nativeAct", True, add["id"])
+    refresh()
+    mode = [x["label"] for x in sub_of(qml("layerMenuJson", uid(name)), "Mode") if x.get("checked")]
+    check("layer_menu_mode", mode == ["Add"] and by_name(name)["blend"] == "Add", "%s row %s" % (mode, by_name(name).get("blend")))
+    qml("nativeAct", True, entry_of(entries, "Mode", "Normal")["id"])
+    refresh()
+    check("layer_menu_mode_back", by_name(name)["blend"] == "Normal" and "does not offer" not in str(qml("nativeMenuState")),
+          "%s %s" % (by_name(name)["blend"], qml("nativeMenuState")))
+    # a command: duplicate. Its layer arrives a turn later (Autograph loads it like a paste,
+    # and the Outliner does not poll while that goes on), so each command has a step of its own.
+    S["menu_n"] = len(layers())
+    qml("nativeAct", True, entry_of(entries, "Edit", "Duplicate")["id"])
+
+
+def s_layer_menu_copy():
+    refresh(3)
+    name = S["menu_layer"]
+    S["menu_n1"] = len(layers())
+    call("select", uid(name), False, False)
+    qml("nativeAct", True, entry_of(qml("layerMenuJson", uid(name)), "Edit", "Copy")["id"])
+
+
+def s_layer_menu_paste():
+    # Paste of the empty space's menu
+    empty = qml("emptyMenuJson")
+    paste = next((e for e in empty if str(e["id"]).startswith("n:")), None)
+    check("empty_menu_paste", [e["label"] for e in empty][:2] == ["Add Layer…", "Paste"] and paste is not None and not paste.get("off")
+          and [e["id"] for e in empty][2:] == ["", "all", "none", "fit"], str(empty))
+    if paste is not None:
+        qml("nativeAct", False, paste["id"])
+
+
+def s_layer_menu_done():
+    refresh(3)
+    n, n1 = S["menu_n"], S["menu_n1"]
+    check("layer_menu_commands", n1 == n + 1 and len(layers()) == n + 2 and str(qml("nativeMenuState")).startswith("ready idle"),
+          "%d -> %d -> %d layers; %s" % (n, n1, len(layers()), qml("nativeMenuState")))
+    # a real right click on the layer's name
+    call("select", uid("C"), False, False)
+    refresh()
+    click(find(object_name="olName_%d" % uid(S["menu_layer"])), Qt.RightButton)
+
+
+def s_layer_menu_click():
+    group = shown("olMenu_sub:switches")
+    S["layer_menu_open"] = group is not None and shown("olMenu_sub:edit") is not None and shown("olMenu_rename") is not None
+    if group is not None:
+        click(group)
+
+
+def s_layer_menu_side():
+    cap = S["proj"].screenCaptureMainWindow()
+    cap.waitUntilCaptured(10.0)
+    if cap.getStatus() == Autograph.ScreenCaptureResult.Status.Success:
+        cap.writeToFile(os.path.join(OUT, "05_layer_menu_window.png"))
+    name = S["menu_layer"]
+    names = [x.objectName() for x in all_items() if x.objectName().startswith("olSub_") and x.objectName().endswith("|guideLayer") and x.isVisible()]
+    check("layer_menu_side_list", S["layer_menu_open"] and len(names) == 1, "menu %s, entries %s" % (S["layer_menu_open"], names))
+    if names:
+        click(shown(names[0]))
+    now = entry_of(qml("layerMenuJson", uid(name)), "Switches", "Guide Layer")
+    check("layer_menu_click_runs", bool(names) and now["checked"] is True and shown("olMenu_sub:switches") is None,
+          "guide layer %s, menu still open %s" % (now, shown("olMenu_sub:switches") is not None))
+    if now["checked"]:
+        qml("nativeAct", True, now["id"])
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_link_and_drop():
+    """The viewer link survives junk from the workspace file; a source dropped on a layer's
+    source input replaces the source of every selected layer."""
+    import sys
+    b = backend()
+    keep = b.save_state()
+    b.load_state({"split": keep.get("split", 0.36), "link": chr(0) * 8 + chr(4) + chr(0) * 7})    # what Autograph made of ""
+    junk = b.property("link")
+    b.setLink("")
+    saved = b.save_state()
+    b.load_state({"split": keep.get("split", 0.36), "link": "Viewer 1"})
+    named = b.property("link")
+    b.load_state(keep)
+    check("viewer_link_no_junk", junk == "" and "link" not in saved and named == "Viewer 1" and "composition" in b.save_project(),
+          "junk -> %r, saved %s, named %r" % (junk, saved, named))
+    # the source input is found under a drag
+    probe = {n: qml("sourceSlotProbe", uid(n)) for n in ("A", "B")}
+    check("source_input_found", probe == {"A": uid("A"), "B": uid("B")} and qml("sourceSlotAt", 2.0, 2.0) == -1, "%s, corner %s" % (probe, qml("sourceSlotAt", 2.0, 2.0)))
+    # a composition dropped on the input of one of two selected layers: both get it; a third does not
+    item = next(i for i in S["proj"].getAllProjectItems() if i.getDisplayName() == "Second")
+    K.append(item)
+    b._dragged_items = lambda text: [item]
+
+    def source_of(n):
+        layer = next(L for L in S["comp"].getLayers() if L.getDisplayName() == n)
+        g = layer.param("source").getGeneratorEffect(0)
+        K.extend([layer, g])
+        it = g.getProjectItem() if g is not None else None
+        return it.getDisplayName() if it is not None else None
+    before = {n: source_of(n) for n in ("A", "B", "C")}
+    call("select", uid("A"), False, False)
+    call("select", uid("B"), True, False)
+    n = call("dropSourceOn", uid("B"), "")
+    refresh()
+    after = {n2: source_of(n2) for n2 in ("A", "B", "C")}
+    kept = sorted(r["name"] for r in layers() if r["selected"])
+    check("source_drop_on_selection", n == 2 and after["A"] == "Second" and after["B"] == "Second" and after["C"] == before["C"] and kept == ["A", "B"],
+          "%s layers; %s -> %s; selected afterwards %s" % (n, before, after, kept))
+    # on a layer that is not selected: only that one
+    call("select", uid("A"), False, False)
+    n = call("dropSourceOn", uid("C"), "")
+    refresh()
+    report["source_drop_selection_after"] = [r["name"] for r in layers() if r["selected"]]
+    check("source_drop_on_one", n == 1 and source_of("C") == "Second" and source_of("A") == "Second",
+          "%s layers, C shows %s, selected %s" % (n, source_of("C"), report["source_drop_selection_after"]))
+    # a composition cannot be put into itself
+    main = next(i for i in S["proj"].getAllProjectItems() if i.getDisplayName() == "Main")
+    K.append(main)
+    b._dragged_items = lambda text: [main]
+    msgs = []
+    b.message.connect(msgs.append)
+    n = call("dropSourceOn", uid("C"), "")
+    check("source_drop_not_into_itself", n == 0 and len(msgs) == 1 and source_of("C") == "Second", "%s %s" % (n, msgs))
+    del b._dragged_items
+    report["sp_names_for_drag"] = sys.modules["sp_backend"].names_for_drag("AAAAAQAAAAAAAAAB")
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_add_open():
+    """The plus with real clicks: the list, the list beside "Shape", "Constant" in it."""
+    S["add_n"] = len(layers())
+    S["add_names"] = [r["name"] for r in layers()]
+    click(find(object_name="olAdd"))
+
+
+def s_add_group():
+    group = shown("olMenu_sub:Shape")
+    S["add_open"] = group is not None and shown("olMenu_sub:newLightMenu") is not None
+    if group is not None:
+        click(group)
+
+
+def s_add_pick():
+    cap = S["proj"].screenCaptureMainWindow()
+    cap.waitUntilCaptured(10.0)
+    if cap.getStatus() == Autograph.ScreenCaptureResult.Status.Success:
+        cap.writeToFile(os.path.join(OUT, "04_add_menu_window.png"))
+    root = find(object_name=ROOT_NAME)
+    entries = json.loads(QMetaObject.invokeMethod(root, "addMenuJson", Q_RETURN_ARG("QVariant")))
+    shape = next((e for e in entries if e["label"] == "Shape"), {"sub": []})
+    const = next((x for x in shape["sub"] if x["label"] == "Constant"), None)
+    item = shown("olSub_%s" % const["id"]) if const is not None else None
+    check("add_menu_side_list", S["add_open"] and item is not None, "list %s, Constant in the side list %s" % (S["add_open"], item is not None))
+    if item is not None:
+        click(item)
+
+
+def s_add_done():
+    refresh(3)
+    new = [r["name"] for r in layers() if r["name"] not in S["add_names"]]
+    check("add_menu_click_adds_layer", len(layers()) == S["add_n"] + 1 and len(new) == 1 and shown("olMenu_sub:Shape") is None,
+          "%d -> %d layers, new %s, list still open %s" % (S["add_n"], len(layers()), new, shown("olMenu_sub:Shape") is not None))
+    call("select", uid("C"), False, False)
+    refresh()
+
+
+def s_cap_final():
+    capture("02_parented.png")
+    panel().maximized = False
+
+
+def s_cap_docked():
+    root = find(object_name=ROOT_NAME)
+    root.setProperty("debugWidth", 0)
+    report["docked_size"] = [root.width(), root.height()]
+    capture("03_docked.png")
+
+
+def s_finish():
+    root = find(object_name=ROOT_NAME)
+    for child in (root.findChildren(QObject) if root is not None else []):
+        if child.metaObject().indexOfMethod("close()") >= 0 and child.metaObject().className().startswith("Popup"):
+            QMetaObject.invokeMethod(child, "close")
+    report["finished"] = True
+    flush()
+    try:
+        S["proj"].close(False)
+    except Exception:
+        report["errors"].append("close: " + traceback.format_exc())
+        flush()
+    QTimer.singleShot(800, QCoreApplication.quit)
+
+
+STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
+         (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys),
+         (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
+
+
+# AG_SKIP: names of steps to leave out, comma separated (to bisect a crash)
+_skip = [x for x in os.environ.get("AG_SKIP", "").split(",") if x]
+if _skip:
+    STEPS = [(d, f) for d, f in STEPS if not any(f.__name__.startswith(x) for x in _skip)]
+
+
+def run(i=0):
+    if i >= len(STEPS):
+        return
+    delay, fn = STEPS[i]
+
+    def go():
+        try:
+            fn()
+        except Exception:
+            report["errors"].append("%s: %s" % (fn.__name__, traceback.format_exc()))
+            flush()
+        run(i + 1)
+    QTimer.singleShot(delay, go)
+
+
+run()

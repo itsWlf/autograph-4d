@@ -1,7 +1,7 @@
-# Only the plugin itself is published: plugins/autograph_4d, the README with its pictures
-# (readme_assets) and, once it exists, the LICENSE. Everything else in this folder is internal
-# working material (notes, mockups, probes, test scripts, tools) and stays out of the
-# repository.
+# Published: the plugin (plugins/autograph_4d), the README with its pictures (readme_assets),
+# the LICENSE, and what is needed to run the end-to-end tests (probes/test_*.py and the
+# scripts in tools/ that start them). Everything else in this folder is internal working
+# material (notes, mockups, one-off probes and their output) and stays out of the repository.
 #
 # The rules below ignore everything at the top level and then let those few paths back in.
 # To publish something else later, add a "!/name" line for it.
@@ -17,6 +17,21 @@
 # inside plugins/, only the plugin's own folder
 /plugins/*
 !/plugins/autograph_4d/
+
+# the end-to-end tests: one script per panel, run inside Autograph (their output, probes/out,
+# and the one-off probe_*.py investigations are not published)
+!/probes/
+/probes/*
+!/probes/test_*.py
+
+# the scripts that install the plugin and run the tests
+!/tools/
+/tools/*
+!/tools/install-plugin.ps1
+!/tools/run-in-autograph.ps1
+!/tools/run-all-factory.ps1
+!/tools/set-test-env.ps1
+!/tools/test-*.ps1
 
 # never, wherever they turn up
 __pycache__/

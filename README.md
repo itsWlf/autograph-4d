@@ -135,6 +135,45 @@ If a panel misbehaves, that log and `%LOCALAPPDATA%\Maxon\Autograph.log` are the
 |---|---|
 | `plugins/autograph_4d/` | The plugin: all panels live in this one folder so they can share components. See its [README](plugins/autograph_4d/README.md) for how the code is organised |
 | `readme_assets/` | Pictures used by this page |
+| `probes/test_*.py` | The end-to-end tests, one per panel. Each runs inside Autograph |
+| `tools/` | PowerShell scripts that install the plugin and run the tests |
+
+## Running the tests
+
+The tests need Windows and Autograph 2027 installed in `C:\Program Files\Maxon Autograph 2027`.
+Each one installs the plugin from `plugins/autograph_4d` into
+`Documents\Maxon\Autograph\Python`, starts a fresh Autograph with a test script, drives the
+panel (its backend slots, and synthetic mouse and key events), writes screenshots and a
+`report.json` to `probes/out/<name>/`, closes the project without saving and quits.
+
+- **Close Autograph first.** The scripts refuse to start while one is running.
+- **Keep the screen unlocked.** With a locked screen the screenshots and every mouse check fail.
+- One test, about a minute:
+
+  ```
+  powershell -ExecutionPolicy Bypass -File tools\test-panel.ps1
+  ```
+
+  `test-panel` is the Attributes panel; the others are `test-outliner`, `test-render-queue`,
+  `test-sources`, `test-presets` and `test-toolpanel`.
+- All six, one after another, with Autograph's factory window layout (your own workspace files
+  are set aside and put back, and their hashes compared):
+
+  ```
+  powershell -ExecutionPolicy Bypass -File tools\run-all-factory.ps1
+  powershell -ExecutionPolicy Bypass -File tools\run-all-factory.ps1 -Tests outliner,sources -Repeat 3
+  ```
+
+  It prints one line per run: the exit line, the number of checks, the failed checks and errors.
+
+A run passes when the report says `finished: True`, the list of failed checks and `ERRORS:` are
+empty, and the `Exit:` line says `"finished" with exit code: 0`. Read that line: a crash while
+quitting leaves every check green. When Autograph crashes the line can be missing; it is then in
+`%LOCALAPPDATA%\Maxon\Autograph_crash_reporter.log` a few seconds later.
+
+What the tests do not show: how a control feels under a real mouse, and real drags between
+panels. They call the panels' slots and send synthetic events. The tests point the preset
+stores at files under `probes/out`, so your own presets are not touched.
 
 ## Author
 
