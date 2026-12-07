@@ -1,7 +1,8 @@
 # Published: the plugin (plugins/autograph_4d), the README with its pictures (readme_assets),
-# the LICENSE, and what is needed to run the end-to-end tests (probes/test_*.py and the
-# scripts in tools/ that start them). Everything else in this folder is internal working
-# material (notes, mockups, one-off probes and their output) and stays out of the repository.
+# the LICENSE, what is needed to run the end-to-end tests (probes/test_*.py and the scripts in
+# tools/ that start them), and the notes on building Autograph plugins (references/AGENTS.md,
+# references/docs). Everything else in this folder is internal working material (working
+# notes, mockups, one-off probes and their output) and stays out of the repository.
 #
 # The rules below ignore everything at the top level and then let those few paths back in.
 # To publish something else later, add a "!/name" line for it.
@@ -23,6 +24,13 @@
 !/probes/
 /probes/*
 !/probes/test_*.py
+
+# notes on building Autograph plugins, for people and agents (the example plugins and tools
+# beside them are not published)
+!/references/
+/references/*
+!/references/AGENTS.md
+!/references/docs/
 
 # the scripts that install the plugin and run the tests
 !/tools/

@@ -137,6 +137,11 @@ If a panel misbehaves, that log and `%LOCALAPPDATA%\Maxon\Autograph.log` are the
 | `readme_assets/` | Pictures used by this page |
 | `probes/test_*.py` | The end-to-end tests, one per panel. Each runs inside Autograph |
 | `tools/` | PowerShell scripts that install the plugin and run the tests |
+| `references/` | Notes on building Autograph plugins: start at [AGENTS.md](references/AGENTS.md) |
+
+## Notes for building Autograph plugins
+
+[references/AGENTS.md](references/AGENTS.md) and the files in `references/docs/` record what building these panels taught about Autograph 2027's Python and QML side: how a panel is registered, the rules that prevent crashes on quit, the scripting API and its gaps, using Autograph's own panels as engines, drag and drop, saving panel state, and testing inside Autograph. Each claim says whether it was tested, observed, documented or inferred. They were written as working notes for coding agents and are published as they are, so they also point at a few files that are not in this repository; the top of `AGENTS.md` says which.
 
 ## Running the tests
 
