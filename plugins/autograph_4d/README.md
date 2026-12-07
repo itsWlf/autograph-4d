@@ -32,6 +32,7 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ap_live.py` | Which panels are open: how one panel reaches another |
 | `ap_parent.py` | Parenting for the Outliner and Attributes: the real parent, the place in the tree (Reset / New Parent, materials), keeping a layer in place on screen |
 | `ap_store.py` | Packs what a panel keeps in the workspace and project files into numbers (Autograph loses text there) |
+| `ap_files.py` | Writes the preset files so that a failed write never empties them |
 | `ap_log.py` | `log()`: writes to Autograph's log and to the plugin's own log file |
 | `qml/components/` | Shared pieces: rows, popups, small controls, and the bridges to the built-in panels |
 | `qml/icons/` | The plugin's own icons; all others are Autograph's |

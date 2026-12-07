@@ -1,6 +1,6 @@
 """The Presets panel: every preset the user has saved, in four categories, with folders.
 
-Design: designs/Presets Panel. Two lists side by side. On the left the folders: per category
+Two lists side by side. On the left the folders: per category
 (Render settings, Layer Presets, Generators, Modifiers) a "Favorited" folder, an "All ...
 Presets" folder and, below a line, the user's own folders. For generators and modifiers "All"
 has sub-folders that follow Autograph's Generators / Modifiers menus (data type, category,
@@ -35,6 +35,7 @@ import ap_backend
 import ap_catalog
 import ap_live
 import ap_native
+import ap_parent
 import ap_presets
 import pp_library
 import rq_presets
@@ -714,6 +715,8 @@ class Backend(QObject):
         project = self._project()
         if project is not None and (project.loadingSerialization or project.isClosingProject()):
             return
+        if ap_parent.busy():
+            return      # a staged 2D / 3D switch is running: no panel reads Params meanwhile (ap_parent.busy)
         if not self._menus.loaded:
             self._menus.load()
         info_ver = (self._ap.version, self._rq.version, self._menus.loaded)

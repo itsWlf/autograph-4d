@@ -332,7 +332,7 @@ Rectangle {
         backend.refreshNow()
     }
 
-    function addMenuJson() {    // Test hook: probes/test_outliner.py calls it by name
+    function addMenuJson() {    // Test hook: the Outliner's test calls it by name
         return JSON.stringify(addMenuEntries())
     }
 
@@ -429,7 +429,7 @@ Rectangle {
                  })
     }
 
-    // Test hooks: probes/test_outliner.py calls these by name.
+    // Test hooks: the Outliner's test calls these by name.
     function layerMenuJson(uid) { return JSON.stringify(layerMenuEntries(uid)) }
     function emptyMenuJson() { return JSON.stringify(emptyMenuEntries()) }
     function nativeMenuState() { return (nativeMenu.ready ? "ready" : "no timeline") + (nativeMenu.busy ? " busy" : " idle") + " " + nativeMenu.error }
@@ -498,7 +498,7 @@ Rectangle {
         }
     }
 
-    // Test hook (probes/test_outliner.py): is the source input of this layer found at its own centre?
+    // Test hook: is the source input of this layer found at its own centre?
     function sourceSlotProbe(uid) {
         var item = null
         for (var i = 0; i < list.count && !item; ++i) {

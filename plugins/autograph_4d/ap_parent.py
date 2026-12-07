@@ -761,9 +761,10 @@ def _switch_one(comp, layer, on, hint=""):
             UNLINKED.setdefault(key, set()).add(n)
 
 
-def _later(comp, names, ms, fn):
+def _later(comp, names, ms, fn, failed=None):
     """Run fn(layers) after ms as one undo step, unless the project closed meanwhile. The
-    layers are busy until then: the panels do not poll (busy)."""
+    layers are busy until then: the panels do not poll (busy). `failed`, when given, is called
+    if the step does not run to its end, for whoever waits for it."""
     from PySide6.QtCore import QTimer
     until = time.monotonic() + ms / 1000.0 + LATER_MARGIN
     for n in names:
@@ -776,6 +777,11 @@ def _later(comp, names, ms, fn):
         key = _key(comp)
         for n in names:
             _WANT.pop((key, n), None)
+        if failed is not None:
+            try:
+                failed()
+            except Exception:
+                log("staged switch: clean-up failed:%s%s" % (chr(10), traceback.format_exc()))
 
     def run():
         """The delayed step: skipped when the project closed or changed, else fn(layers) as
@@ -799,10 +805,11 @@ def _later(comp, names, ms, fn):
     QTimer.singleShot(ms, run)
 
 
-def _heal(comp, layer, then=None):
+def _heal(comp, layer, then=None, failed=None):
     """The layer was switched in the Timeline while it was parented: its link is on the
     transform it no longer uses, where Autograph crashes on it. Switch it back now and, a
-    moment later, switch it again the way _switch_one does."""
+    moment later, switch it again the way _switch_one does. `then` is called after that second
+    switch, `failed` when it could not be made."""
     key, n = _key(comp), _name(layer)
     want = is3d(layer)
     _HEALED[n] = time.monotonic()
@@ -818,7 +825,7 @@ def _heal(comp, layer, then=None):
                 _switch_one(comp, x, want)
         if then is not None:
             then()
-    _later(comp, [n], STAGE_MS, again)
+    _later(comp, [n], STAGE_MS, again, failed)
 
 
 def switch_dimension(comp, layer, on):
@@ -861,9 +868,15 @@ def switch_dimension(comp, layer, on):
             left[0] -= 1
             if left[0] == 0:
                 _later(comp, [n], STAGE_MS, do)
+
+        def gave_up():
+            """A child could not be repaired, so one_done never counts down to the switch:
+            forget this layer's wish, or every later switch of it would only update a wish
+            that nothing carries out."""
+            _WANT.pop(k, None)
         PENDING[n] = time.monotonic() + HEAL_BUSY_STAGES * STAGE_MS / 1000.0
         for x in stale:
-            _heal(comp, x, one_done)
+            _heal(comp, x, one_done, gave_up)
         return ""
     if _STALE.get(k) and parent_layer(layer) is None:
         # its own link sits on the other transform: after this switch it is in use again

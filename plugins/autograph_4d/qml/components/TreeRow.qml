@@ -187,7 +187,7 @@ Item {
                 objectName: "tag_" + t.row.id + "_" + index
                 width: 20 * t.u
                 height: 18 * t.u
-                radius: 3
+                radius: 3 * t.u
                 color: selected ? (tagHover.hovered ? Qt.lighter(UICore.Theme.highlightColor, 1.15) : UICore.Theme.highlightColor)
                                 : (tagHover.hovered ? Qt.lighter(t.panel ? t.panel.controlColor : "#3a3a3a", 1.4)
                                                     : (t.panel ? t.panel.controlColor : "#3a3a3a"))

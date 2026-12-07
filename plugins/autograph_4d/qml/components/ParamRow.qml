@@ -42,8 +42,8 @@ Item {
     // Nested content sits on a slightly darker band.
     Rectangle {
         anchors.fill: parent
-        anchors.leftMargin: 4
-        anchors.rightMargin: 2
+        anchors.leftMargin: 4 * u
+        anchors.rightMargin: 2 * u
         visible: d.kind === "effect" || (d.depth > 1 && d.kind !== "section")
         color: Qt.rgba(0, 0, 0, d.kind === "effect" ? 0.28 : 0.16)
     }
@@ -52,8 +52,8 @@ Item {
     // presets apply to the selected values.
     Rectangle {
         anchors.fill: parent
-        anchors.leftMargin: 4
-        anchors.rightMargin: 2
+        anchors.leftMargin: 4 * u
+        anchors.rightMargin: 2 * u
         visible: !!(d.panel && (d.kind === "value" || d.kind === "group" || d.kind === "info") && d.panel.selRows.indexOf(d.row.id) >= 0)
         color: Qt.rgba(UICore.Theme.highlightColor.r, UICore.Theme.highlightColor.g, UICore.Theme.highlightColor.b, 0.55)
     }
@@ -82,7 +82,7 @@ Item {
         id: sb
         property bool showGen: true
         property bool showMod: true
-        spacing: 3
+        spacing: 3 * d.u
         SlotButton {
             id: genBtn
             shown: sb.showGen
@@ -136,7 +136,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 width: addRow.implicitWidth + 14 * d.u
                 height: 22 * d.u
-                radius: 3
+                radius: 3 * d.u
                 color: addHover.hovered ? Qt.lighter(d.panel.controlColor, 1.25) : d.panel.controlColor
                 HoverHandler { id: addHover }
                 Row {
@@ -247,8 +247,8 @@ Item {
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 4 + d.indent
-                anchors.rightMargin: 6
-                spacing: 2
+                anchors.rightMargin: 6 * d.u
+                spacing: 2 * d.u
                 Chevron {
                     collapsed: !!d.row.collapsed
                     onClicked: d.backend.toggleCollapsed(d.row.id)
@@ -259,7 +259,7 @@ Item {
                     sourceSize: Qt.size(16 * d.u, 16 * d.u)
                     color: UICore.Theme.textColor
                     opacity: d.st && d.st.enabled === false ? 0.4 : 1
-                    Layout.rightMargin: 3
+                    Layout.rightMargin: 3 * d.u
                 }
                 UICore.Text {
                     text: d.row.label
@@ -278,7 +278,7 @@ Item {
                     text: d.hasGen ? d.st.gen : ""
                     color: UICore.Theme.disabledTextColor
                     elide: Text.ElideRight
-                    Layout.leftMargin: 8
+                    Layout.leftMargin: 8 * d.u
                 }
                 Item { Layout.fillWidth: true }
                 // An entry of a Shapes generator: on / off, and on a folder the plus that
@@ -325,8 +325,8 @@ Item {
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 4 + d.indent
-                anchors.rightMargin: 6
-                spacing: 2
+                anchors.rightMargin: 6 * d.u
+                spacing: 2 * d.u
                 Chevron {
                     collapsed: !!d.row.collapsed
                     onClicked: d.backend.toggleCollapsed(d.row.id)
@@ -344,7 +344,7 @@ Item {
                     font.bold: true
                     elide: Text.ElideRight
                     opacity: d.st && d.st.enabled === false ? 0.5 : 1
-                    Layout.leftMargin: 4
+                    Layout.leftMargin: 4 * d.u
                     Layout.fillWidth: true
                 }
                 // Presets of this generator / modifier, left of its FX button
@@ -378,7 +378,7 @@ Item {
             RowLayout {
                 width: parent.width
                 height: 26 * d.u
-                spacing: 2
+                spacing: 2 * d.u
                 Item { Layout.preferredWidth: 26 * d.u + d.indent }
                 UICore.Text {
                     text: d.row.label ? d.row.label : ""
@@ -433,11 +433,11 @@ Item {
           }
           RowLayout {
             anchors.fill: parent
-            spacing: 3
+            spacing: 3 * d.u
 
             KeyButton {
                 objectName: "keyBtn_" + d.row.id
-                Layout.leftMargin: 4
+                Layout.leftMargin: 4 * d.u
                 shown: !!d.row.canKey && !d.hasGen
                 keyState: d.st && d.st.key ? d.st.key : 0
                 onPaintBegin: d.panel.keyPaintBegin(d.row.id)
@@ -511,7 +511,7 @@ Item {
                 onClicked: d.panel.openDimPopup(dimBtn, d.row.id, d.st ? d.st.mode : 0)
             }
             SlotButtons {
-                Layout.rightMargin: 6
+                Layout.rightMargin: 6 * d.u
                 showGen: !!d.row.canGen
                 showMod: !!d.row.canMod
             }
@@ -544,7 +544,7 @@ Item {
     Component {
         id: numEditor
         RowLayout {
-            spacing: 4
+            spacing: 4 * d.u
             // Colour swatch: click opens the colour picker.
             Rectangle {
                 id: swatch
@@ -552,7 +552,7 @@ Item {
                 visible: !!d.row.isColor
                 Layout.preferredWidth: 26 * d.u
                 Layout.preferredHeight: 18 * d.u
-                radius: 2
+                radius: 2 * d.u
                 border.width: 1
                 border.color: swatchArea.containsMouse ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
                 color: d.st && d.st.vals && d.st.vals.length >= 3
@@ -572,7 +572,7 @@ Item {
                 RowLayout {
                     id: fieldCell
                     required property int index
-                    spacing: 3
+                    spacing: 3 * d.u
                     Layout.fillWidth: true
                     UICore.Text {
                         readonly property string dimLabel: d.row.dimLabels && d.row.dimLabels[fieldCell.index]
@@ -603,7 +603,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 20 * d.u
                 height: 20 * d.u
-                radius: 4
+                radius: 4 * d.u
                 readonly property bool on: !!(d.st && d.st.vals && d.st.vals[0])
                 enabled: !d.hasGen
                 opacity: enabled ? 1 : 0.5
@@ -716,7 +716,7 @@ Item {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 height: 22 * d.u
-                radius: 3
+                radius: 3 * d.u
                 color: choiceHover.hovered ? Qt.lighter(d.panel ? d.panel.fieldColor : "#1b1b1b", 1.4) : (d.panel ? d.panel.fieldColor : "#1b1b1b")
                 readonly property string current: d.st && d.st.vals ? String(d.st.vals[0]) : ""
                 readonly property string currentLabel: {
@@ -730,7 +730,7 @@ Item {
                 UICore.Text {
                     anchors.left: parent.left
                     anchors.right: arrow.left
-                    anchors.leftMargin: 8
+                    anchors.leftMargin: 8 * d.u
                     anchors.verticalCenter: parent.verticalCenter
                     text: choiceBox.currentLabel
                     elide: Text.ElideRight
@@ -770,14 +770,14 @@ Item {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 height: 22 * d.u
-                radius: 3
+                radius: 3 * d.u
                 readonly property bool on: !!(d.st && d.st.on)
                 color: refHover.hovered ? Qt.lighter(d.panel ? d.panel.fieldColor : "#1b1b1b", 1.4) : (d.panel ? d.panel.fieldColor : "#1b1b1b")
                 HoverHandler { id: refHover }
                 UICore.Text {
                     anchors.left: parent.left
                     anchors.right: pickBtn.left
-                    anchors.leftMargin: 8
+                    anchors.leftMargin: 8 * d.u
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
                     text: !d.st ? ""
@@ -794,7 +794,7 @@ Item {
                 IconBtn {
                     id: pickBtn
                     anchors.right: parent.right
-                    anchors.rightMargin: 2
+                    anchors.rightMargin: 2 * d.u
                     anchors.verticalCenter: parent.verticalCenter
                     iconPath: "Timeline/Parenting"
                     tip: "Choose the layer to follow (or drag a layer from the Timeline or the Outliner here)"
@@ -818,7 +818,7 @@ Item {
                     anchors.fill: parent
                     visible: refDrop.containsDrag
                     color: "transparent"
-                    radius: 3
+                    radius: 3 * d.u
                     border.width: 2
                     border.color: UICore.Theme.highlightColor
                 }

@@ -120,7 +120,7 @@ UICore.Popup {
 
     x: parent ? parent.width - width : 0
     y: parent ? parent.height + 2 : 0
-    padding: 6
+    padding: 6 * pop.u
     modal: false
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
@@ -155,12 +155,12 @@ UICore.Popup {
         color: UICore.Theme.lightBackgroundColor
         border.width: 1
         border.color: UICore.Theme.outlineColor
-        radius: 3
+        radius: 3 * pop.u
 
         UICore.TextLineInput {
             id: boxFilter
-            x: 3
-            y: 3
+            x: 3 * pop.u
+            y: 3 * pop.u
             width: parent.width - 6
             background: Rectangle {
                 color: UICore.Theme.textInputSecondaryBackgroundColor
@@ -176,7 +176,7 @@ UICore.Popup {
 
         ListView {
             id: boxList
-            x: 3
+            x: 3 * pop.u
             y: boxFilter.y + boxFilter.height + 3
             width: parent.width - 6
             height: 24 * pop.u * box.visibleItems
@@ -194,16 +194,16 @@ UICore.Popup {
                 color: ListView.isCurrentItem ? UICore.Theme.hoverColor : "transparent"
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 6
-                    anchors.rightMargin: 12
-                    spacing: 6
+                    anchors.leftMargin: 6 * pop.u
+                    anchors.rightMargin: 12 * pop.u
+                    spacing: 6 * pop.u
                     IconImage {
                         visible: !entry.modelData.color
                         source: entry.modelData.icon ? entry.modelData.icon : "image://plugin-res/com.leftangle.AppLib/Icons/Empty_Icon"
                         sourceSize: Qt.size(16, 16)
                         color: "transparent"
-                        Layout.preferredWidth: 16
-                        Layout.preferredHeight: 16
+                        Layout.preferredWidth: 16 * pop.u
+                        Layout.preferredHeight: 16 * pop.u
                     }
                     // a layer: its colour dot, as in the Outliner
                     Rectangle {
@@ -236,7 +236,7 @@ UICore.Popup {
                     objectName: "layerListButton"
                     visible: entry.hasSide
                     anchors.right: parent.right
-                    anchors.rightMargin: 10
+                    anchors.rightMargin: 10 * pop.u
                     width: 32 * pop.u
                     height: parent.height
                     color: box.sideOn ? UICore.Theme.highlightColor : (sideArea.containsMouse ? Qt.lighter(UICore.Theme.lightBackgroundColor, 1.9)
@@ -270,7 +270,7 @@ UICore.Popup {
     }
 
     contentItem: ColumnLayout {
-        spacing: 6
+        spacing: 6 * pop.u
 
         // ---------------------------------------------------------------- applied list
         UICore.Text {
@@ -289,7 +289,7 @@ UICore.Popup {
                 required property var modelData
                 Layout.fillWidth: true
                 Layout.preferredHeight: 26 * pop.u
-                radius: 3
+                radius: 3 * pop.u
                 color: appliedHover.hovered ? UICore.Theme.hoverColor : "transparent"
                 HoverHandler { id: appliedHover }
                 MouseArea {
@@ -302,9 +302,9 @@ UICore.Popup {
                 }
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 2
-                    anchors.rightMargin: 6
-                    spacing: 6
+                    anchors.leftMargin: 2 * pop.u
+                    anchors.rightMargin: 6 * pop.u
+                    spacing: 6 * pop.u
                     // Remove sits on the left, away from where a click on the name lands.
                     IconBtn {
                         iconPath: "Timeline/Remove_Filters"
@@ -323,8 +323,8 @@ UICore.Popup {
                         sourceSize: Qt.size(16, 16)
                         color: "transparent"
                         opacity: appliedRow.modelData.enabled === false ? 0.4 : 1
-                        Layout.preferredWidth: 16
-                        Layout.preferredHeight: 16
+                        Layout.preferredWidth: 16 * pop.u
+                        Layout.preferredHeight: 16 * pop.u
                     }
                     UICore.Text {
                         text: appliedRow.modelData.name
@@ -356,7 +356,7 @@ UICore.Popup {
         // Per-dimension slot choice when the Param is in Separated mode
         RowLayout {
             visible: pop.mode === "add" && pop.allowed && !!(pop.info.dims && pop.info.dims.length > 1)
-            spacing: 2
+            spacing: 2 * pop.u
             UICore.Text { text: "Apply to"; color: UICore.Theme.disabledTextColor }
             Repeater {
                 model: pop.info.dims ? pop.info.dims : []
@@ -379,7 +379,7 @@ UICore.Popup {
 
         RowLayout {
             visible: (pop.mode === "add" && pop.allowed) || pop.mode === "parent"
-            spacing: 2
+            spacing: 2 * pop.u
 
             ListBox {
                 id: layerBox

@@ -1453,7 +1453,9 @@ class Backend(QObject):
                     return False                    # not a layer that can be a guide
                 value = (True, not guide)
             else:
-                value = (not cur, guide)
+                # None: a plain press leaves "guide layer" alone on every layer it reaches (it
+                # used to copy the pressed layer's guide state onto all of them)
+                value = (not cur, None)
         else:
             value = not cur
         try:
@@ -1480,7 +1482,7 @@ class Backend(QObject):
                 on = value[0] if flag == "visible" else value
                 if bool(_val(p, False)) != on:
                     p.setValue(on, INV, 0, True)
-                if flag == "visible":
+                if flag == "visible" and value[1] is not None:      # an Alt press: guide on or off
                     g = _guide_param(x.layer)
                     if g is not None and bool(_val(g, False)) != value[1]:
                         g.setValue(value[1], INV, 0, True)

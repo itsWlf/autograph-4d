@@ -24,10 +24,10 @@ UICore.ToolButton {
 
     implicitWidth: 22 * u
     implicitHeight: 22 * u
-    leftPadding: 2
-    rightPadding: 2
-    topPadding: 2
-    bottomPadding: 2
+    leftPadding: 2 * u
+    rightPadding: 2 * u
+    topPadding: 2 * u
+    bottomPadding: 2 * u
     opacity: shown ? (enabled ? 1 : 0.35) : 0
     enabled: shown
 

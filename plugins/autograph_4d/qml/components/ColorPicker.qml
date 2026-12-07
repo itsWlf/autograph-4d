@@ -118,7 +118,7 @@ UICore.Popup {
         }
         Rectangle {
             x: Math.round(bar.value * (bar.width - width))
-            y: -2
+            y: -2 * pop.u
             width: 5 * pop.u
             height: parent.height + 4
             color: "transparent"
@@ -128,7 +128,7 @@ UICore.Popup {
         }
         MouseArea {
             anchors.fill: parent
-            anchors.margins: -3
+            anchors.margins: -3 * pop.u
             preventStealing: true
             function at(mx) { bar.moved(pop.clamp((mx - 3) / Math.max(1, bar.width))) }
             onPressed: function(mouse) { at(mouse.x) }

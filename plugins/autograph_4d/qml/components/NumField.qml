@@ -46,7 +46,7 @@ UICore.SpinBox {
     property color fieldColor: "#1b1b1b"
     background: Rectangle {
         implicitWidth: 40 * spin.u
-        radius: 2
+        radius: 2 * spin.u
         color: {
             if (spin.hasGenerator)
                 return UICore.Style.numeric_param_spinbox_with_generator_background_color
@@ -59,7 +59,7 @@ UICore.SpinBox {
         Rectangle {
             visible: spin.showRange && spin.maximum > spin.minimum && !spin.editing
             height: parent.height
-            radius: 2
+            radius: 2 * spin.u
             width: parent.width * Math.max(0, Math.min(1, (spin.value - spin.minimum) / (spin.maximum - spin.minimum)))
             color: Qt.rgba(1, 1, 1, 0.10)
         }

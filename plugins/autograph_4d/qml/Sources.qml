@@ -232,7 +232,7 @@ Rectangle {
         })
     }
 
-    // Test hook: probes/test_sources.py calls it by name.
+    // Test hook: the Sources test calls it by name.
     function closeLists() { listPopup.close() }
     // above: the list opens over its item instead of below it (for the footer's button)
     function openList(item, entries, current, done, above) {

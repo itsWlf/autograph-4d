@@ -39,7 +39,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        radius: 3
+        radius: 3 * u
         color: area.pressed ? Qt.lighter(btn.baseColor, 1.5) : (area.containsMouse ? Qt.lighter(btn.baseColor, 1.25) : btn.baseColor)
         border.width: 1
         border.color: btn.applied ? btn.appliedColor : "transparent"
@@ -71,7 +71,7 @@ Item {
     DropArea {
         id: layerDrop
         anchors.fill: parent
-        anchors.margins: -3
+        anchors.margins: -3 * btn.u
         enabled: (btn.acceptLayers || btn.acceptSources || btn.acceptPresets) && btn.shown
         readonly property string projectKey: "ProjectPanelDragMimeTypeKey"
         readonly property string presetKey: "application/x-ag4d-preset"
@@ -103,7 +103,7 @@ Item {
             anchors.fill: parent
             visible: layerDrop.containsDrag
             color: "transparent"
-            radius: 3
+            radius: 3 * btn.u
             border.width: 2
             border.color: UICore.Theme.highlightColor
         }

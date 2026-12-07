@@ -11,6 +11,7 @@ every change. A test points it at a file of its own with `shared().use_file(path
 import json
 import os
 
+from ap_files import write_json
 from ap_log import DATA_DIR, log
 
 _FILE = os.path.join(DATA_DIR, "Autograph-render_queue-presets.json")
@@ -52,13 +53,17 @@ class Presets:
             self._user = []
 
     def _save(self):
-        """Write the user's presets (the built-in ones are not stored)."""
+        """Write the user's presets (the built-in ones are not stored). A failure is logged
+        and leaves the file as it was (write_json); a change whose values cannot be written as
+        JSON is dropped by reading the file again, as in ap_presets."""
         self.version += 1
         try:
-            with open(self._file, "w", encoding="utf-8") as f:
-                json.dump({"presets": self._user}, f, indent=1)
+            write_json(self._file, {"presets": self._user})
         except OSError as e:
             log("presets: could not save: %s" % e)
+        except (TypeError, ValueError) as e:
+            log("presets: could not save, the change is dropped: %s" % e)
+            self._load()
 
     def all(self):
         """User presets first (they may replace a built-in one of the same name)."""

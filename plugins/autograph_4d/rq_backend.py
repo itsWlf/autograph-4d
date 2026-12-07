@@ -210,7 +210,6 @@ class Backend(QObject):
         self._fresh = set()         # ids of outputs added here that still need a unique name
         self._path_clip = ""
         self._pending_layout = None
-        self._rel_base = None       # the project's folder the relative export folders were last worked out for
         self._marquee_base = []     # the selection a rectangle selection adds to
         self._split = SPLIT_DEFAULT
         self._active = True
@@ -401,6 +400,12 @@ class Backend(QObject):
     def _poll(self):
         if not self._active:
             return
+        self._guard("poll", self._poll_impl)
+
+    def _read_now(self):
+        """Read the render list again whether the panel is on screen or not. For commands that
+        must see their own result at once and can come from another panel (an output preset
+        from the Presets panel, while the Render Queue is a hidden tab and does not poll)."""
         self._guard("poll", self._poll_impl)
 
     def _poll_impl(self):
@@ -713,7 +718,6 @@ class Backend(QObject):
                 x = None
             if x is not None and isinstance(val, str) and val:
                 x.rel, x.rel_abs = val, ""
-        self._rel_base = None
 
     def _refresh_compositions(self):
         """List the project's compositions for the dropdowns (every fifth tick is often enough)."""
@@ -1022,19 +1026,23 @@ class Backend(QObject):
         """Keep the relative folders true: work them out again when the project file has
         moved (saved, saved under another name), and forget one whose folder was changed
         somewhere else since."""
-        base = self._project_dir()
-        moved = base != self._rel_base
-        self._rel_base = base
         for c in self._comps:
             for x in [c] + list(c.outs):
                 if not x.rel:
                     continue
-                if moved or not x.rel_abs:
-                    full = self._resolve(x.rel)
-                    if full and full != x.rel_abs:
-                        x.rel_abs = full
-                        self._apply_dir(x, full)
-                elif _norm(self._current_dir(x)) != _norm(x.rel_abs):
+                if isinstance(x, _Out) and (x.node is None or not _is_valid(x.node)):
+                    # No node right now (the Render Manager's list is being read again, or the
+                    # panel is not in the workspace): the output's folder can neither be read
+                    # nor set. Wait; taking the empty answer for "changed somewhere else" made
+                    # the output forget its relative folder.
+                    continue
+                full = self._resolve(x.rel)
+                if full and full != x.rel_abs:      # the project file moved, or this was never applied
+                    self._apply_dir(x, full)
+                    x.rel_abs = full
+                    continue
+                cur = self._current_dir(x)
+                if cur and x.rel_abs and _norm(cur) != _norm(x.rel_abs):
                     x.rel = x.rel_abs = ""
 
     def _shown_dir(self, x):
@@ -1686,7 +1694,7 @@ class Backend(QObject):
         c.expanded = True
         # the mirror may be stale (after a move it does not show new rows): build it again
         self._js("rebuild")
-        self._poll()
+        self._read_now()        # not _poll: the new output must be found also while the panel is hidden
         # a new instance that came without a file gets one (only when nothing was added yet:
         # filling every empty instance made the plus add two outputs)
         for j, inst in enumerate(c.insts):
@@ -1696,13 +1704,13 @@ class Backend(QObject):
             if inst.getNumFiles() == 0 and node is not None and _is_valid(node):
                 self._guard("addRenderFile", QMetaObject.invokeMethod, node, "addRenderFile")
                 self._js("rebuild")
-                self._poll()
+                self._read_now()
         for o in c.outs:
             if id(o.file) not in before:
                 self._fresh.add(id(o.file))
                 self._sel = [o.uid]
                 self._anchor = o.uid
-        self._poll()
+        self._read_now()
 
     @Slot()
     def addFolder(self):
@@ -2159,9 +2167,16 @@ class Backend(QObject):
 
     @Slot()
     def makePathAbsolute(self):
-        """Forget the relative text: the folder stays, written in full."""
+        """Forget the relative text: the folder stays, written in full. An output that has no
+        relative folder of its own but shows its entry's (it exports to the entry's folder)
+        makes the entry's absolute, since that is the text the field shows."""
         for x in (self._scope_outs() or self._scope_comps()):
-            x.rel = x.rel_abs = ""
+            if x.rel:
+                x.rel = x.rel_abs = ""
+            elif isinstance(x, _Out):
+                c = self._comp_of(x)
+                if c is not None and c.rel and _norm(self._current_dir(x)) == _norm(c.rel_abs):
+                    c.rel = c.rel_abs = ""
         self._poll()
 
     @Slot(int, str)
@@ -2420,7 +2435,7 @@ class Backend(QObject):
         self._menu_sig = None
         self._field_sig = None
         self.detailChanged.emit()
-        self._poll()
+        self._read_now()
         if not done:
             return 0, "No output could take %s." % title
         return len(done), text

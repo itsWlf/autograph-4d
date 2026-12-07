@@ -867,11 +867,16 @@ Rectangle {
                             return [-1, -1]
                         }
                         function addToken(token, place) {
+                            // The text cursor goes behind what the token became, which is as far
+                            // from the END of the text as the cursor was: $date and the like are
+                            // replaced by their value at once, so the token's own length says
+                            // nothing about where it ends.
+                            var tail = place[0] >= 0 ? Math.max(0, text.length - Math.max(place[0], place[1])) : 0
                             var now = root.backend.insertNameToken(text, token, place[0], place[1])
                             text = now
                             if (place[0] >= 0) {
                                 forceActiveFocus()
-                                cursorPosition = Math.min(now.length, place[0] + token.length)
+                                cursorPosition = Math.max(0, now.length - tail)
                             }
                         }
                         UICore.ToolTip {
@@ -979,7 +984,7 @@ Rectangle {
                     visible: root.detailKind !== "folder"
                     Layout.leftMargin: 5 * root.u
                     Layout.topMargin: 4 * root.u
-                    spacing: 2
+                    spacing: 2 * root.u
                     Repeater {
                         model: root.detail.hasParams
                                ? [ { id: "format", label: "Format" }, { id: "output", label: "Output" }, { id: "params", label: "Parameters" } ]

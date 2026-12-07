@@ -222,7 +222,7 @@ Item {
                 maximum: f.row.max !== undefined ? f.row.max : 1e12
                 wheelEnabled: false
                 background: Rectangle {
-                    implicitWidth: 40
+                    implicitWidth: 40 * f.u
                     radius: 4 * f.u
                     color: spin.hovered || spin.editing ? f.panel.cardFieldHoverColor : f.panel.cardFieldColor
                     border.width: 1

@@ -154,7 +154,7 @@ Rectangle {
         readonly property bool on: target !== null && !!target.checked
         implicitHeight: 22 * root.u
         implicitWidth: togRow.implicitWidth + 12 * root.u
-        radius: 2
+        radius: 2 * root.u
         color: on ? Qt.darker(UICore.Theme.highlightColor, 1.35) : (togArea.containsMouse ? Qt.lighter(root.tabColor, 1.2) : root.tabColor)
         opacity: root.tool === kind ? 1 : 0.55
         RowLayout {
@@ -189,7 +189,7 @@ Rectangle {
             border.color: UICore.Theme.outlineColor
             UICore.Text {
                 anchors.fill: parent
-                anchors.leftMargin: 6
+                anchors.leftMargin: 6 * root.u
                 verticalAlignment: Text.AlignVCenter
                 elide: Text.ElideRight
                 color: UICore.Theme.disabledTextColor
@@ -215,11 +215,11 @@ Rectangle {
         color: root.fieldColor
         border.width: 1
         border.color: chArea.containsMouse || chPopup.opened ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
-        radius: 2
+        radius: 2 * root.u
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 6
-            anchors.rightMargin: 6
+            anchors.leftMargin: 6 * root.u
+            anchors.rightMargin: 6 * root.u
             spacing: 5 * root.u
             IconImage { source: ch.currentOption.icon ? root.appIcons + ch.currentOption.icon : ""; sourceSize: Qt.size(14 * root.u, 14 * root.u); color: "transparent" }
             UICore.Text { text: ch.currentOption.text; elide: Text.ElideRight; Layout.fillWidth: true }
@@ -230,7 +230,7 @@ Rectangle {
             id: chPopup
             y: ch.height + 1
             width: ch.width
-            padding: 2
+            padding: 2 * root.u
             closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
             contentItem: Column {
                 Repeater {
@@ -243,7 +243,7 @@ Rectangle {
                         color: optArea.containsMouse ? UICore.Theme.hoverColor : "transparent"
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 6
+                            anchors.leftMargin: 6 * root.u
                             spacing: 5 * root.u
                             IconImage { source: opt.modelData.icon ? root.appIcons + opt.modelData.icon : ""; sourceSize: Qt.size(14 * root.u, 14 * root.u); color: "transparent" }
                             UICore.Text { text: opt.modelData.text; Layout.fillWidth: true }
@@ -271,7 +271,7 @@ Rectangle {
             objectName: "activate_" + nt.kind
             implicitWidth: actText.implicitWidth + 14 * root.u
             implicitHeight: 20 * root.u
-            radius: 2
+            radius: 2 * root.u
             color: actArea.containsMouse ? UICore.Theme.highlightColor : root.tabColor
             UICore.Text { id: actText; anchors.centerIn: parent; text: "Use " + root.toolName[nt.kind] + " tool" }
             MouseArea { id: actArea; anchors.fill: parent; hoverEnabled: true; onClicked: root.activate(nt.kind) }
@@ -392,7 +392,7 @@ Rectangle {
                                     visible: !!modelData && modelData.visible
                                     implicitWidth: 26 * root.u
                                     implicitHeight: 22 * root.u
-                                    radius: 2
+                                    radius: 2 * root.u
                                     color: modelData && modelData.checked ? Qt.darker(UICore.Theme.highlightColor, 1.35)
                                                                            : (tbArea.containsMouse ? Qt.lighter(root.tabColor, 1.2) : "transparent")
                                     IconImage {
@@ -628,7 +628,7 @@ Rectangle {
                                     objectName: "anchorMode_" + modelData.id
                                     implicitWidth: amRow.implicitWidth + 12 * root.u
                                     implicitHeight: 22 * root.u
-                                    radius: 2
+                                    radius: 2 * root.u
                                     color: anchorSection.mode === modelData.id ? Qt.darker(UICore.Theme.highlightColor, 1.35) : (amArea.containsMouse ? Qt.lighter(root.tabColor, 1.2) : root.tabColor)
                                     RowLayout {
                                         id: amRow
@@ -656,7 +656,7 @@ Rectangle {
                                         objectName: "anchor_" + modelData
                                         width: 26 * root.u
                                         height: 24 * root.u
-                                        radius: 2
+                                        radius: 2 * root.u
                                         color: apArea.containsMouse ? UICore.Theme.highlightColor : root.tabColor
                                         IconImage {
                                             anchors.centerIn: parent

@@ -15,6 +15,7 @@ file of its own with `shared().use_file(path)`.
 import json
 import os
 
+from ap_files import write_json
 from ap_log import DATA_DIR, log
 
 _FILE = os.path.join(DATA_DIR, "Autograph-autograph_4d-presets.json")
@@ -47,14 +48,21 @@ class Presets:
             self._items = []
 
     def _save(self):
-        """Write every preset back. Returns False (and logs) when the file cannot be written."""
+        """Write every preset back. Returns False (and logs) when that fails; the file is then
+        as it was (write_json). When the file system refused, the presets stay in memory and
+        work until Autograph closes. When a value cannot be written as JSON, the change that
+        brought it is dropped by reading the file again: left in memory it would make every
+        later save fail too."""
         self.version += 1
         try:
-            with open(self._file, "w", encoding="utf-8") as f:
-                json.dump({"presets": self._items}, f, indent=1)
+            write_json(self._file, {"presets": self._items})
             return True
-        except (OSError, TypeError, ValueError) as e:
+        except OSError as e:
             log("presets: could not save: %s" % e)
+            return False
+        except (TypeError, ValueError) as e:
+            log("presets: could not save, the change is dropped: %s" % e)
+            self._load()
             return False
 
     def all(self):

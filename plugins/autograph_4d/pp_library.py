@@ -19,6 +19,7 @@ Kept for all projects in %LOCALAPPDATA%\\Maxon\\Autograph-autograph_4d-preset-li
 import json
 import os
 
+from ap_files import write_json
 from ap_log import DATA_DIR, log
 
 _FILE = os.path.join(DATA_DIR, "Autograph-autograph_4d-preset-library.json")
@@ -65,11 +66,10 @@ class Library:
         self._folders = folders
 
     def _save(self):
-        """Write the file; a failure is logged."""
+        """Write the file; a failure is logged and leaves the file as it was (write_json)."""
         self.version += 1
         try:
-            with open(self._file, "w", encoding="utf-8") as f:
-                json.dump({"favorites": self._favs, "folders": self._folders}, f, indent=1)
+            write_json(self._file, {"favorites": self._favs, "folders": self._folders})
         except (OSError, TypeError, ValueError) as e:
             log("preset library: could not save: %s" % e)
 

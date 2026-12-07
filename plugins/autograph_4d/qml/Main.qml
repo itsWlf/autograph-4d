@@ -216,9 +216,9 @@ Rectangle {
                     }
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 2
-                        spacing: 6
+                        anchors.leftMargin: 6 * root.u
+                        anchors.rightMargin: 2 * root.u
+                        spacing: 6 * root.u
                         IconImage {
                             source: presetRow.modelData.icon ? presetRow.modelData.icon : root.appIcons + "Panels/Presets/Apply_Preset"
                             sourceSize: Qt.size(14 * root.u, 14 * root.u)
@@ -245,8 +245,8 @@ Rectangle {
             UICore.Text {
                 visible: presetList.count === 0
                 width: parent.width
-                topPadding: 5
-                bottomPadding: 5
+                topPadding: 5 * root.u
+                bottomPadding: 5 * root.u
                 horizontalAlignment: Text.AlignHCenter
                 text: presetPopup.items.length === 0 ? "No presets yet" : "Enter saves it under this name"
                 color: UICore.Theme.disabledTextColor
@@ -632,7 +632,7 @@ Rectangle {
         property real py: 0
         x: atMouse ? px : 0
         y: atMouse ? py : (parent ? parent.height + 2 : 0)
-        padding: 4
+        padding: 4 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: ListView {
@@ -689,7 +689,7 @@ Rectangle {
         property var done: null
         x: 0
         y: parent ? parent.height + 2 : 0
-        padding: 6
+        padding: 6 * root.u
         modal: false
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         contentItem: UICore.TextLineInput {
@@ -710,7 +710,7 @@ Rectangle {
 
     // The two switches that show or hide the blocks. They live in the first visible header.
     component SectionToggles: RowLayout {
-        spacing: 2
+        spacing: 2 * root.u
         UICore.CheckToolButton {
             objectName: "toggleOverview"
             implicitWidth: 24 * root.u; implicitHeight: 22 * root.u
@@ -747,9 +747,9 @@ Rectangle {
         }
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 4
-            spacing: 8
+            anchors.leftMargin: 8 * root.u
+            anchors.rightMargin: 4 * root.u
+            spacing: 8 * root.u
             IconImage { source: bh.iconUrl; sourceSize: Qt.size(16 * root.u, 16 * root.u); color: UICore.Theme.textColor
                         Layout.preferredWidth: 16 * root.u; Layout.preferredHeight: 16 * root.u }
             UICore.Text { text: bh.title; font: UICore.Theme.panelTitleFont }
@@ -829,7 +829,7 @@ Rectangle {
                                     objectName: "chip_" + modelData.index
                                     width: chipRow.implicitWidth + 12 * root.u
                                     height: 22 * root.u
-                                    radius: 3
+                                    radius: 3 * root.u
                                     color: modelData.shown ? UICore.Theme.highlightColor : root.controlColor
                                     border.width: modelData.primary ? 1 : 0
                                     border.color: UICore.Theme.textColor
@@ -964,7 +964,7 @@ Rectangle {
                     color: UICore.Theme.disabledTextColor
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
-                    Layout.margins: 10
+                    Layout.margins: 10 * root.u
                 }
                 Item { visible: !root.hasTarget; Layout.fillHeight: true }
             }
@@ -983,8 +983,8 @@ Rectangle {
             MouseArea {
                 id: dividerArea
                 anchors.fill: parent
-                anchors.topMargin: -2
-                anchors.bottomMargin: -2
+                anchors.topMargin: -2 * root.u
+                anchors.bottomMargin: -2 * root.u
                 hoverEnabled: true
                 cursorShape: Qt.SplitVCursor
                 preventStealing: true
@@ -1022,10 +1022,10 @@ Rectangle {
                 RowLayout {
                     visible: root.hasTarget
                     Layout.fillWidth: true
-                    Layout.leftMargin: 10
-                    Layout.rightMargin: 10
-                    Layout.topMargin: 8
-                    spacing: 8
+                    Layout.leftMargin: 10 * root.u
+                    Layout.rightMargin: 10 * root.u
+                    Layout.topMargin: 8 * root.u
+                    spacing: 8 * root.u
                     IconImage {
                         source: root.backend.targetIcon !== "" ? root.backend.targetIcon : root.appIcons + "Empty_Icon"
                         sourceSize: Qt.size(18 * root.u, 18 * root.u)
@@ -1041,7 +1041,7 @@ Rectangle {
                             required property var modelData
                             required property int index
                             readonly property bool last: index === root.backend.crumbs.length - 1
-                            spacing: 8
+                            spacing: 8 * root.u
                             Layout.fillWidth: false
                             Layout.maximumWidth: last ? -1 : 130 * root.u
                             UICore.Text {
@@ -1129,15 +1129,15 @@ Rectangle {
                 Item {
                     visible: root.hasTarget
                     Layout.fillWidth: true
-                    Layout.leftMargin: 10
-                    Layout.rightMargin: 10
-                    Layout.topMargin: 8
-                    Layout.bottomMargin: 4
+                    Layout.leftMargin: 10 * root.u
+                    Layout.rightMargin: 10 * root.u
+                    Layout.topMargin: 8 * root.u
+                    Layout.bottomMargin: 4 * root.u
                     implicitHeight: tabFlow.height
                 Flow {
                     id: tabFlow
                     width: parent.width
-                    spacing: 2
+                    spacing: 2 * root.u
                     Repeater {
                         // counted, and each tab looks its data up: a change of the choice then
                         // keeps the tabs instead of making them anew under the mouse
@@ -1292,7 +1292,7 @@ Rectangle {
                     color: UICore.Theme.disabledTextColor
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
-                    Layout.margins: 10
+                    Layout.margins: 10 * root.u
                 }
                 Item { visible: !root.hasTarget; Layout.fillHeight: true }
 
@@ -1306,7 +1306,7 @@ Rectangle {
                         id: toastText
                         objectName: "toastText"
                         anchors.fill: parent
-                        anchors.margins: 4
+                        anchors.margins: 4 * root.u
                         wrapMode: Text.Wrap
                     }
                     Timer { id: toastTimer; interval: 5000; onTriggered: toastText.text = "" }
@@ -1387,7 +1387,7 @@ Rectangle {
                 color: UICore.Theme.disabledTextColor
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
-                Layout.margins: 10
+                Layout.margins: 10 * root.u
             }
             Item { Layout.fillHeight: true }
         }
