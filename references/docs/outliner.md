@@ -248,8 +248,8 @@ locked layers; toggle3D: the ghost parents). To move or add an entry, edit those
 > **Superseded by release 0.1.0 (2026-12-03):** not only empty strings: every text VALUE in a
 > panel's saved dict comes back as random bytes of the same length, and invalid bytes can end
 > Autograph when a workspace is chosen in the title bar (per the docstring of
-> `plugins/autograph_4d/ap_store.py`, **inferred** here: the evidence of that session is not in
-> this folder). Numbers, booleans, lists, dicts and dict KEYS survive. `init.py` now packs every
+> `plugins/autograph_4d/ap_store.py`; **tested**, the evidence is in
+> [python-panels.md](python-panels.md) "Persisting panel state"). Numbers, booleans, lists, dicts and dict KEYS survive. `init.py` now packs every
 > backend's state into a list of numbers (`ap_store.pack` / `unpack`), so the rules below
 > are no longer needed for new keys. See `release-0.1.0.md`.
 

@@ -129,9 +129,12 @@ block the run.
 
 ## Not tested
 
-The file and folder dialogs, renaming by double click, cancelling a long render,
-`saveInProject` / `loadFromProject` through a real save and reopen, the panel without the
-native Render Manager in the workspace, work-area ranges.
+The file and folder dialogs, renaming by double click, cancelling a long render, the panel
+without the native Render Manager in the workspace, work-area ranges. (`saveInProject` /
+`loadFromProject` through a real save and reopen: **tested** 2026-12-03 for the transport,
+`tools\test-persistence.ps1`; before that day the folder names and preset names came back
+as junk, see python-panels.md "Persisting panel state". The Render Queue's own
+`_apply_saved_layout` on real reopened data was still not looked at.)
 
 ## The Project panel's drag data (2026-12-01)
 

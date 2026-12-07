@@ -260,3 +260,19 @@ hold a name ("HD") instead of numbers; `Backend._specs` then uses the layer's bo
   composition's duration comes from `_specs` (the API); a source's from the Project panel's column.
 - Test trap: a step that looks rows up by name must first clear the filters and `expandAll`
   (`s_multi`); an earlier step leaves the list filtered.
+
+## A drag selects nothing; who reads the drag (2026-12-03)
+
+Until this day `externalDrag` (a drag leaving the panel) made the dragged item the selection,
+here and in the Project panel, because the Render Queue read the selection instead of the
+drag's data. That made the Attributes panel switch to the dragged item (it follows whichever
+selection changed last), so the layer whose source input the drag was meant for vanished from
+it. Now `externalDrag` does nothing, as in the Outliner (an item is selected when a click on
+it is over), and every receiver reads the data:
+`sp_backend.items_for_drag(project, text, selection=None)` gives the project items of a
+Project panel drag: by the addresses in the data when a Sources backend is alive
+(`names_for_drag`), else `selection()` (the Project panel's selection, for a drag from the
+native panel without a Sources panel). Used by `ol_backend._dragged_items`,
+`ap_backend._dragged_items` and `rq_backend.addProjectDrop` (which keeps its old guess as a
+second try). **Tested**: `externalDrag` leaves both selections alone, `items_for_drag` gives
+the item back (`test_sources.py`). **Not tested**: a real drag.

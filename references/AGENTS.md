@@ -57,6 +57,7 @@ Read the one that matches the task before writing code.
 - [docs/presets-panel.md](docs/presets-panel.md): changing the Presets panel or the preset stores, reading Autograph's Generators / Modifiers menus, making effects or layers from presets, one panel acting on another (`ap_live`), or testing several panels at once.
 - [docs/release-0.1.0.md](docs/release-0.1.0.md): what the published GitHub release (folder `plugins/autograph_4d`) changed against the earlier local `plugins/attributes_panel`, and why; read it before relying on older notes about saved panel state or drags from the Project panel.
 - [docs/review-prep.md](docs/review-prep.md): before cleaning up or reviewing `plugins/autograph_4d`: what the review pass of 2026-12-06 changed, and the findings it left open.
+- [docs/autograph-2026.md](docs/autograph-2026.md): anyone asks for Autograph 2026 support, or something has to run in 2026 (what it lacks, what was decided, how to start it).
 - [docs/outliner.md](docs/outliner.md): changing the Outliner panel, or anything that reads or edits layer timing (strips), parenting, the timeline's time or selection, or a viewer's composition.
 
 ## Evidence labels

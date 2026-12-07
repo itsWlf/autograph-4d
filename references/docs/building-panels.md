@@ -128,9 +128,13 @@ Copy the Outliner's three blocks:
 
 1. `try: import xx_backend` / `except: xx_backend = None` (a fault in one panel must not take
    the others down).
-2. A `XxPanel(Autograph.CustomPanel)` class: `createMainItem` (QML engine fetched there, never
-   at import; a failure shows the red error panel), `saveInWorkspace` / `loadFromWorkspace`,
-   and `saveInProject` / `loadFromProject` when something belongs to the project.
+2. A `XxPanel(_Panel)` class (or `_ProjectPanel` when something belongs to the project): it
+   only names its QML file and makes its backend. The base classes do `createMainItem` (QML
+   engine fetched there, never at import; a failure shows the red error panel) and the four
+   save / load callbacks, which call the backend's `save_state` / `load_state` and
+   `save_project` / `load_project` **through `ap_store.pack` / `unpack`: Autograph loses every
+   text value it is handed there** (python-panels.md "Persisting panel state"). Never return
+   a backend's state to Autograph any other way.
 3. A **module-level** factory `_make_xx_panel()` that appends the instance to `_live_panels`,
    and `Autograph.app.registerPanelClass(_make_xx_panel, XX_PANEL_ID, XX_PANEL_LABEL, XX_ICON, True)`.
 

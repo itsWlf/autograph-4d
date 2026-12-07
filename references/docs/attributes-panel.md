@@ -499,3 +499,19 @@ the Timeline (`_reveal_rows`), `key` only toggles the rows that are in the click
 key, clearanim, reveal on Rotation + Scale of a Null. **Not tried with several rows:**
 pasteshared / unshare / expose (each runs Autograph's Timeline command once per row), pastelink,
 clearmods, sub-rows of separated dimensions.
+
+## A source dropped on a generator button (2026-12-03)
+
+`SlotButton.qml` takes two kinds of drag: layers (`acceptLayers`, signal `layerDropped`) and
+Project panel drags (`acceptSources`, key `ProjectPanelDragMimeTypeKey`, signal
+`sourceDropped(data)`). `TreeRow.qml` (the strip's source button `apSource_<index>`, the slot
+rows) and `ParamRow.qml` (a value's generator button) send the data to
+`Backend.dropSource(rid, dim, data)`, which calls `setGeneratorFromDrag` on the next turn of
+the event loop: the items come from `sp_backend.items_for_drag`, the first one with an effect
+is set through `setGeneratorFromItem`. Refused with a message: a value that is not an image
+input (`_dtype(p) != "Image"`), the composition the layers are in. **Why a turn later:** when
+a source changes, Autograph rebuilds rows of its own panels and logs warnings of its own
+(`FrontendObjectTreeViewDelegate.qml:90`); called from inside our drop handler they carry our
+file name as a stack frame and the test counts them as the plugin's QML warnings. It also
+keeps the project edit out of the drop event. **Tested** by script (`test_panel.py`
+`s_source_drop`: the button's signal, the two refusals). **Not tested**: a real drag.

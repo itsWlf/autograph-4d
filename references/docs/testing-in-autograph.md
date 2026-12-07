@@ -54,3 +54,69 @@ The script's own exit status is not a verdict; read the `Exit:` line and the rep
 To check something the `open` mode cannot (a slider value, a property other than `text`, a sequence of steps), add a step function to `tools/smoke_test.py` using its `find()`, `click()` and `capture()` helpers.
 
 Note on the user's desktop: everything above runs through Autograph's own APIs, with no mouse or keyboard injection into Windows, so it does not disturb whatever the user is doing. The Autograph window does appear on screen while the test runs.
+
+## Pictures for the README, and what opening a project does to the workspace (2026-12-03)
+
+`probes/make_readme_shots.py` makes `readme_assets/*.png`: it builds a small scene in the
+workspace Autograph starts with (the user's saved layout, which holds the plugin's panels),
+captures the main window, then each panel on its own (the panel maximized, the window sized
+for it). Run it as its docstring says; `AG_SHOT_MEDIA` names a folder with footage (a copy of
+a demo project's `Resources` folder was used). Things it had to get right, all **tested**:
+
+- **`Project.screenCapturePanel` only captures a panel that is the front tab of its group.**
+  Bring it to the front with a real click on its tab title (`click_tab`); `Panel.visible`
+  cannot be set. A panel behind another tab also **does not poll**: the Render Queue got no
+  entries (`addProjectSelection` returned 0) until its tab was in front.
+- **A project file on Autograph's command line starts it without a window** ("the project has
+  no main window", only a Render Manager panel). Open a project from the script instead:
+  `Autograph.app.getActiveProject().open(path)` works on the empty start-up project.
+- **`Project.open` brings the project's own workspace** ("(Project)" in the title bar's
+  workspace dropdown): the plugin's panels are gone from the window. Toggling them on from
+  the Panels menu puts them into one tab group, which is no layout to show.
+- The dropdown is `__TitleBar_workspacesComboBox` (a `la_QtQuick::ComboBox`; its model lists
+  `Default` = "Standard *" and `currentProjectWorkspace`). `entry.trigger()` and setting
+  `currentEntryID` only change the label. A real click on the dropdown and then on the
+  "Standard" entry does switch (**tested** with `--no_init_scripts`: no crash, the built-in
+  panels), but **with the plugin loaded Autograph crashed during that click** (exit code
+  0xC0000409, twice out of two; `probes/probe_workspace.py` with `AG_WORKSPACE_HOW=click`).
+  That is why the pictures use a scene the script builds and no project file. **Explained
+  and fixed the same day**: the user had the same crash by hand; the cause was a text value
+  in the panels' saved state (python-panels.md "Persisting panel state"). With the fix the
+  scripted click works, so `make_readme_shots.py` could open a project now.
+- A Constant generator has no bounds: scaled down it still fills the picture. A Glow on a
+  layer that is added washes the whole picture out. (Both cost a round of pictures.)
+- The export folder shown in the Render Queue defaults to the user's Videos folder, which
+  has their account name in it: the script sets a neutral one before the picture is taken.
+  Look at every picture for such things before it goes into `readme_assets/`.
+
+## Catching a C++ exception inside Autograph (2026-12-03, **tested**)
+
+When Autograph's log only says "Qt has caught an exception thrown from an event handler" and
+the process exits (code 1) or dies, a probe can find out what was thrown and from where,
+without a debugger. `probes/probe_ws_crash.py` does it:
+
+- `kernel32.AddVectoredExceptionHandler(1, callback)` with a ctypes callback: Windows calls
+  it first for every exception of the process. A C++ `throw` has the code `0xE06D7363`; its
+  `ExceptionInformation` holds the thrown object [1], the compiler's throw information [2]
+  and the image base [3]. The throw information lists the type names of the object
+  (`.?AVerror_already_set@pybind11@@`, `.?AVexception@std@@`); for a `std::exception` the
+  second entry of its vtable is `what()`, callable through ctypes.
+- `RtlCaptureStackBackTrace` from inside the handler gives the call stack, through the
+  exception dispatcher down to the thrower; `GetModuleHandleExW` (from address) + dbghelp's
+  `SymFromAddr` name each frame as module + offset + nearest EXPORTED name. Autograph has no
+  symbols, but its DLLs export enough C++ names to read the path
+  (`Workspace::decodeJSON`, `AGProject::setCurrentWorkspaceByID`...).
+- Arm the handler only around the suspicious call and cap the count: C++ exceptions are also
+  thrown and caught in normal operation. Return 0 (continue search); the handler only looks.
+- Python's `faulthandler` wrote nothing for these crashes; the Windows event log
+  (`Get-WinEvent`, Application, id 1000) names the faulting module but that was ntdll (heap
+  corruption) or Qt6Core, which said little.
+- To learn where a crash is relative to the plugin's code, the same probe wraps every method
+  Autograph calls on the panel classes (`Autograph.CustomPanel.__subclasses__()`, then
+  `setattr` on the class: Autograph looks the method up at each call) and writes a line to a
+  file before and after each call, flushed: the last line is where it died. The plugin's
+  module globals (`_live_panels`...) are reachable as `_Panel.__init__.__globals__`.
+- Experiments on the saved workspace file: the runner restores the user's file after the
+  run, and **Autograph rewrites the file at start-up**, so editing the file before a run does
+  not control what it holds at the time of a later click. Control what the panels SAVE
+  instead (a temporary patch of the installed copy, read from an environment variable).
