@@ -10,6 +10,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.impl
 import QtQuick.Layouts
+import Qt.labs.platform 1.1 as Platform
 import com.leftangle.UICore 1.0 as UICore
 import "components"
 
@@ -164,6 +165,8 @@ Rectangle {
                     d.startRename()
             } else if (id === "delete") {
                 root.askDelete()
+            } else if (id === "export") {
+                root.askExport(-1)
             } else if (id === "compsAt") {
                 root.openInput(menuAnchor, "1", "Layer number (1 = top)", function(text) {
                     var n = parseInt(text)
@@ -191,10 +194,61 @@ Rectangle {
             } else if (id === "delete") {
                 confirmPopup.ask("Delete this folder and the folders in it? The presets in them are not deleted.", "Delete Folder",
                                  function() { root.backend.deleteFolder(uid) })
+            } else if (id === "export") {
+                root.askExport(uid)
+            } else if (id === "import") {
+                root.askImport(uid)
             } else {
                 root.backend.folderAction(uid, id)
             }
         })
+    }
+
+    // Export: a save dialog, then the selection (folderUid -1; with nothing selected, what the
+    // list shows) or everything a row on the left holds goes into one file.
+    function askExport(folderUid) {
+        exportDialog.folderUid = folderUid
+        // the first time, in the Documents folder; afterwards where the last export went
+        var dir = String(exportDialog.folder)
+        if (dir === "")
+            dir = String(Platform.StandardPaths.writableLocation(Platform.StandardPaths.DocumentsLocation))
+        exportDialog.folder = dir
+        exportDialog.currentFile = dir + "/" + backend.exportName()
+        exportDialog.open()
+    }
+
+    // Import: an open dialog; the presets of the chosen file are added, and also put into the
+    // user's folder the menu was opened on (folderUid; -1: none).
+    function askImport(folderUid) {
+        importDialog.folderUid = folderUid
+        importDialog.open()
+    }
+
+    Platform.FileDialog {
+        id: exportDialog
+        property int folderUid: -1
+        title: "Export presets"
+        fileMode: Platform.FileDialog.SaveFile
+        defaultSuffix: "ag4dpresets"
+        nameFilters: ["Autograph 4D presets (*.ag4dpresets)", "All files (*)"]
+        onAccepted: {
+            if (folderUid >= 0)
+                root.backend.exportFolder(folderUid, String(file))
+            else
+                root.backend.exportSelection(String(file))
+        }
+    }
+
+    Platform.FileDialog {
+        id: importDialog
+        property int folderUid: -1
+        title: "Import presets"
+        fileMode: Platform.FileDialog.OpenFiles
+        nameFilters: ["Autograph 4D presets (*.ag4dpresets *.json)", "All files (*)"]
+        onAccepted: {
+            for (var i = 0; i < files.length; ++i)
+                root.backend.importPresets(String(files[i]), folderUid)
+        }
     }
 
     // Delete (key or menu): inside a user folder it only takes the selection out of the folder;
@@ -437,6 +491,18 @@ Rectangle {
                 enabled: filterInput.text !== "" || root.backend.filterType !== ""
                 onClicked: { filterInput.text = ""; root.backend.setFilterType("") }
             }
+            BarButton {
+                objectName: "ppImport"
+                iconPath: "General/Import"
+                tip: "Import presets from a file"
+                onClicked: root.askImport(-1)
+            }
+            BarButton {
+                objectName: "ppExport"
+                iconPath: "General/Export"
+                tip: "Export the selected presets to a file\n(with none selected: the presets shown)"
+                onClicked: root.askExport(-1)
+            }
         }
     }
 
@@ -582,9 +648,12 @@ Rectangle {
                 border.width: f.dropHere && root.folderWhere !== "before" && root.folderWhere !== "after" ? Math.max(1, Math.round(root.u)) : 0
                 border.color: UICore.Theme.textColor
             }
+            // The arrow lies above the row's mouse area (z): below it, the area took the click and
+            // only a double click on the row opened the folder.
             Tri {
                 objectName: "ppTri_" + f.row.key
                 visible: f.folderish && !!f.st.hasKids
+                z: 2
                 x: f.indent
                 anchors.verticalCenter: parent.verticalCenter
                 collapsed: !f.st.expanded

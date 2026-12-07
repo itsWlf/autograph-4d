@@ -202,6 +202,7 @@ class Backend(QObject):
         self._comps_tick = 0
         self._rendering = False
         self._progress = 0.0
+        self._mark_paint = None     # what a drag over the render markers sets (True / False), while it runs
         self._plan = {}             # comp uid -> 0 waiting / 1 running / 2 done, for the progress bar
         self._restore = None        # enabled flags to put back after a quick render
         self._start_ticks = 0
@@ -1598,6 +1599,40 @@ class Backend(QObject):
         items = self._selected() if (uid in self._sel and len(self._sel) > 1) else [item]
         self._guard("toggleMark", self._set_marks, items, self._mark(item) != 2)
         self._poll()
+
+    @Slot(int, result=bool)
+    def markPaintBegin(self, uid):
+        """A render marker is pressed: toggle it (as toggleMark does, the whole selection when
+        the row is part of it) and remember what it became, for the rows the mouse is dragged
+        over next (markPaintRange). Returns False when nothing can be marked now."""
+        self._mark_paint = None
+        item = self._by_uid.get(uid)
+        if item is None or self._rendering:
+            return False
+        on = self._mark(item) != 2
+        self.toggleMark(uid)
+        self._mark_paint = on
+        return True
+
+    @Slot(int, int)
+    def markPaintRange(self, first, last):
+        """The drag passed these rows of the list (indexes, either order): give their markers
+        the state the pressed one got. A folder or an entry takes everything below it along."""
+        if self._mark_paint is None or self._rendering:
+            return
+        rows = self._rows.rows
+        lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
+        items = [self._by_uid.get(rows[i].id) for i in range(lo, hi + 1)]
+        want = 2 if self._mark_paint else 0
+        items = [x for x in items if x is not None and self._mark(x) != want]
+        if items:
+            self._guard("markPaint", self._set_marks, items, self._mark_paint)
+            self._poll()
+
+    @Slot()
+    def markPaintEnd(self):
+        """The drag over the render markers is over."""
+        self._mark_paint = None
 
     @Slot(bool)
     def markAll(self, on):

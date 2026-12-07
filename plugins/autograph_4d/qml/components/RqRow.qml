@@ -21,6 +21,7 @@ Item {
 
     required property var row
     required property var st
+    required property int index
 
     property QtObject backend: null
     property var panel: null
@@ -178,7 +179,8 @@ Item {
         id: mk
         property int mark: 0
         property bool round: true
-        signal clicked()
+        // The marker acts on the press; a drag from it gives the markers of the rows it passes
+        // the same state (RenderQueue.qml markPaint...).
         implicitWidth: 22 * r.u
         implicitHeight: 22 * r.u
         Rectangle {
@@ -201,12 +203,22 @@ Item {
             id: mkArea
             anchors.fill: parent
             hoverEnabled: true
-            onClicked: mk.clicked()
+            preventStealing: true
+            onPressed: r.panel.markPaintBegin(r.index, r.row.id)
+            onPositionChanged: function(mouse) {
+                if (!pressed)
+                    return
+                var p = mapToItem(null, mouse.x, mouse.y)
+                r.panel.markPaintMove(p.x, p.y)
+            }
+            onReleased: r.panel.markPaintEnd()
+            onCanceled: r.panel.markPaintEnd()
         }
         UICore.ToolTip {
             visible: mkArea.containsMouse
             delay: 800
-            text: mk.mark === 2 ? "Marked to render" : (mk.mark === 1 ? "Partly marked to render" : "Not rendered")
+            text: (mk.mark === 2 ? "Marked to render" : (mk.mark === 1 ? "Partly marked to render" : "Not rendered"))
+                  + "\nDrag up or down: the same for the rows there"
         }
     }
 
@@ -278,7 +290,6 @@ Item {
             Marker {
                 mark: r.st.mark !== undefined ? r.st.mark : 0
                 Layout.rightMargin: 6 * r.u
-                onClicked: r.backend.toggleMark(r.row.id)
             }
         }
     }
@@ -375,7 +386,6 @@ Item {
                 round: false
                 mark: r.st.mark !== undefined ? r.st.mark : 0
                 Layout.rightMargin: 6 * r.u
-                onClicked: r.backend.toggleMark(r.row.id)
             }
         }
     }
@@ -407,7 +417,6 @@ Item {
             Marker {
                 mark: r.st.mark !== undefined ? r.st.mark : 0
                 Layout.rightMargin: 6 * r.u
-                onClicked: r.backend.toggleMark(r.row.id)
             }
         }
     }

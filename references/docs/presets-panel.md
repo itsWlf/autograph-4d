@@ -172,3 +172,38 @@ composition black. If i then add another layer it fixes it."
 - Not in a test: it needs the viewer's picture. Re-run the probe (`AG_ADJ_MODE=native` for the
   preset, `native_attr` for the checkbox, `native_flaglast` for the bare API with the cures
   tried one by one) after touching this.
+
+## Export and import (2026-12-07)
+
+The user: "a way to export and import presets from the presets panel". Built as
+`pp_transfer.py` (the file format is in its docstring) and four slots of `pp_backend`:
+`exportSelection(url)`, `exportFolder(uid, url)`, `importPresets(url, folder_uid)`,
+`exportName()`. Tested by `test_presets.py` `s_transfer` through the slots; **the dialogs were
+never opened** (`Qt.labs.platform` `FileDialog`, as in the Render Queue).
+
+- One file for any mix of presets: the entries of `ap_presets` (layer, generator, modifier) and
+  of `rq_presets` (output) differ only in their `type`.
+- A preset carries the paths of the user's folders it sits in (names, not ids: ids are per
+  machine), and `take_in` makes missing folders again. Favourites are left out on purpose.
+- **Never replace.** `ap_presets.add` replaces a preset of the same key and name, so the import
+  compares first: same key, name and data = already there (only filed into folders); same name
+  with other data = added as "Name 2". Output presets likewise, compared as whole dicts; a
+  built-in one therefore counts as already there and is not copied into the user's file.
+- A layer or effect preset is only useful where the effect exists: an imported preset of an
+  effect that is not installed shows in the list and reports what is missing when it is used,
+  as any preset does.
+- The effect kind (`gen` / `mod`) travels as the entry's `type` and is stored as `kind`, so the
+  importing side need not work it out from the menus.
+- Choices made without asking, to confirm with the user: the extension `.ag4dpresets`; folders
+  travel, stars do not; an export with nothing selected takes what the list shows; after an
+  import of one category the panel goes to that category's All folder and selects what came
+  in; built-in output presets are exported like any other.
+
+## The tree arrow needed a double click (2026-12-07)
+
+The arrow (`Tri`) of a folder row was declared before the row's `MouseArea`, which fills the
+row, so the area lay above it and took every click; only the area's own double-click handler
+opened the folder. The arrow now has `z: 2`. **A small item that must be clickable inside a row
+with a full-size MouseArea goes above that area** (declared after it, or with a higher `z`).
+Tested with a real (synthetic) click on `ppTri_all:mod`.
+

@@ -993,6 +993,86 @@ def s_marquee2():
     p.clearSelection()
 
 
+def s_transfer():
+    """Export and import: a file holds presets with their folders; an import adds, never replaces.
+    Also: one click on a folder's arrow opens and closes it."""
+    import json as _json
+    b = pp(True)
+    ap, lib = S["ap"], S["lib"]
+    # the arrow of "All Modifier Presets", by a real click
+    tri = find(object_name="ppTri_all:mod")
+    was = {r["key"]: r["state"].get("expanded") for r in b.debugTree()}.get("all:mod")
+    if tri is not None:
+        click(tri)
+        b.refreshNow()
+        now = {r["key"]: r["state"].get("expanded") for r in b.debugTree()}.get("all:mod")
+        click(find(object_name="ppTri_all:mod"))
+        b.refreshNow()
+        back = {r["key"]: r["state"].get("expanded") for r in b.debugTree()}.get("all:mod")
+        check("arrow_single_click", now == (not was) and back == was, "%s -> %s -> %s" % (was, now, back))
+    else:
+        check("arrow_single_click", False, "no arrow item")
+    # a modifier preset in a folder inside a folder
+    mods = [p for p in ap.all() if p.get("kind") == "mod"]
+    first = mods[0]
+    outer = lib.add_folder("mod", "Transfer")
+    inner = lib.add_folder("mod", "Inner", outer)
+    lib.add_items(inner, ["a:%d" % first["id"]])
+    b.refreshNow()
+    path = os.path.join(OUT, "export_mod")          # the extension is added
+    n = b.exportFolder(b.uidOfKey("cat:mod"), path)
+    path += ".ag4dpresets"
+    doc = _json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    entry = next((e for e in doc.get("presets", []) if e.get("name") == first["name"] and e.get("key") == first["key"]), {})
+    check("export_file", n == len(mods) and doc.get("format") == "autograph-4d-presets" and len(doc.get("presets", [])) == n
+          and all(e.get("type") == "mod" and e.get("data") for e in doc["presets"]) and ["Transfer", "Inner"] in (entry.get("folders") or []),
+          "%s written, %s mods, folders %s" % (n, len(mods), entry.get("folders")))
+    # importing what is there changes nothing
+    count = len(ap.all())
+    got = b.importPresets(path, -1)
+    check("import_same_adds_nothing", got == n and len(ap.all()) == count, "%s of %s, presets %d -> %d" % (got, n, count, len(ap.all())))
+    # the preset and its folders gone, then imported: both are back
+    ap.remove(first["id"])
+    lib.remove_folder(outer)
+    b.refreshNow()
+    got = b.importPresets(path, -1)
+    again = next((p for p in ap.all() if p["key"] == first["key"] and p["name"] == first["name"]), None)
+    f_out = next((f for f in lib.folders("mod", 0) if f["name"] == "Transfer"), None)
+    f_in = next((f for f in lib.folders("mod", f_out["id"]) if f["name"] == "Inner"), None) if f_out else None
+    check("import_restores", again is not None and again["data"] == first["data"] and len(ap.all()) == count
+          and f_in is not None and f_in["items"] == ["a:%d" % again["id"]],
+          "preset %s, folder %s" % (again is not None, f_in))
+    sel = [r["state"]["name"] for r in b.debugItems() if r["state"]["selected"]]
+    check("import_shows_selected", first["name"] in sel and b.property("folderPath") != "", "%s in %s" % (sel, b.property("folderPath")))
+    # the same name with other settings: the import comes in beside it
+    if again is not None:
+        changed = dict(again["data"], name="changed for the test")
+        ap.add(again["key"], again["name"], again.get("icon", ""), changed, "mod")
+        got = b.importPresets(path, -1)
+        names = sorted(p["name"] for p in ap.all() if p["key"] == first["key"])
+        check("import_never_replaces", len(ap.all()) == count + 1 and first["name"] + " 2" in names
+              and next(p for p in ap.all() if p["id"] == again["id"])["data"] == changed, str(names))
+    # output presets, the ones that come with the panel included; then a file that is none
+    rpath = os.path.join(OUT, "export_render.ag4dpresets")
+    users = len(S["rq"]._user)
+    rn = b.exportFolder(b.uidOfKey("all:render"), rpath)
+    rgot = b.importPresets(rpath, -1)
+    check("render_round_trip", rn >= 5 and rgot == rn and len(S["rq"]._user) == users, "%s exported, %s imported, user presets %d -> %d" % (rn, rgot, users, len(S["rq"]._user)))
+    bad = os.path.join(OUT, "not_presets.json")
+    with open(bad, "w", encoding="utf-8") as f:
+        f.write('{"something": 1}')
+    check("import_refuses_other_files", b.importPresets(bad, -1) == 0 and b.importPresets(os.path.join(OUT, "missing.ag4dpresets"), -1) == 0, "")
+    # the selection goes into one file, layer and effect presets mixed
+    go("all:layer")
+    b.selectAll()
+    spath = os.path.join(OUT, "export_selection.ag4dpresets")
+    sn = b.exportSelection(spath)
+    sdoc = _json.load(open(spath, encoding="utf-8")) if os.path.exists(spath) else {}
+    check("export_selection", sn >= 1 and [e["type"] for e in sdoc.get("presets", [])] == ["layer"] * sn and b.exportName().endswith(".ag4dpresets"),
+          "%s: %s" % (sn, [e.get("type") for e in sdoc.get("presets", [])]))
+    b.clearSelection()
+
+
 def s_finish():
     report["log_presets"] = [(p["id"], p["key"], p["name"], p.get("kind")) for p in S["ap"].all()]
     report["finished"] = True
@@ -1009,7 +1089,7 @@ STEPS = [(4000, s_stores), (300, s_scene), (500, s_open), (3500, s_ready), (300,
          (600, s_cap_tree), (400, s_favorites), (400, s_folders), (400, s_real_drag), (500, s_cap_folder),
          (300, s_filters_nav), (300, s_edit_items), (400, s_render), (900, s_layer), (600, s_outliner_drop),
          (900, s_outliner_drop2), (400, s_effects), (900, s_effects2), (500, s_cap_dim), (500, s_tags), (600, s_tags_drag),
-         (700, s_cap_tags), (600, s_multi), (900, s_marquee), (500, s_marquee2), (500, s_finish)]
+         (700, s_cap_tags), (600, s_multi), (900, s_marquee), (500, s_marquee2), (600, s_transfer), (500, s_finish)]
 _i = [0]
 
 

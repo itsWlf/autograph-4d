@@ -38,6 +38,7 @@ import ap_native
 import ap_parent
 import ap_presets
 import pp_library
+import pp_transfer
 import rq_presets
 from ap_backend import Row, RowModel
 from ap_log import log
@@ -845,6 +846,11 @@ class Backend(QObject):
                 out.append({"id": "", "label": "", "sep": True})
             add("expand", "Expand All")
             add("collapse", "Collapse All")
+        if kind in ("cat", "fav", "all", "node", "folder"):
+            out.append({"id": "", "label": "", "sep": True})
+            n = len(self._export_infos(key))
+            add("export", "Export Presets… (%d)" % n if n else "Export Presets…", ICONS + "General/Export", off=not n)
+            add("import", "Import Presets Into This Folder…" if kind == "folder" else "Import Presets…", ICONS + "General/Import")
         return out
 
     @Slot(int, str)
@@ -1244,6 +1250,8 @@ class Backend(QObject):
                 sub=[{"id": "into:%d" % f["id"], "label": self._folder_path_name(f), "icon": FOLDER_ICON, "sep": False,
                       "off": False} for f in folders])
         line()
+        add("export", "Export Preset…" if not many else "Export Presets… (%d)" % len(self._isel), ICONS + "General/Export")
+        line()
         if self._folder.startswith("folder:"):
             add("removeFromFolder", "Remove from This Folder")
         add("delete", "Delete Preset…" if not many else "Delete Presets…", off=all(i["builtin"] for i in self._sel_infos()))
@@ -1432,6 +1440,100 @@ class Backend(QObject):
     def setFilterType(self, t):
         self._ftype = str(t or "")
         self._poll()
+
+    # ------------------------------------------------------------------ export / import
+
+    def _export_infos(self, key):
+        """The presets an export of a row on the left holds: what that folder shows (without
+        the filters), for a category everything in it."""
+        if key.startswith("cat:"):
+            return [i for i in self._infos if i["cat"] == key[4:]]
+        return self._folder_infos(key)
+
+    def _local_path(self, url, extension=""):
+        """A file dialog's answer as a path; the extension is added when the name has none."""
+        url = str(url or "")
+        path = QUrl(url).toLocalFile() if "://" in url else url
+        if path and extension and not os.path.splitext(path)[1]:
+            path += "." + extension
+        return path
+
+    def _export(self, infos, url):
+        """Write presets to the file a save dialog gave. Returns how many were written."""
+        path = self._local_path(url, pp_transfer.EXTENSION)
+        if not path or not infos:
+            self.message.emit("There is nothing to export.")
+            return 0
+        try:
+            n = pp_transfer.write(path, infos, self._ap, self._rq, self._lib)
+        except (OSError, TypeError, ValueError) as e:
+            log("presets panel: export to %s failed: %s" % (path, e))
+            self.message.emit("The presets could not be exported: %s" % e)
+            return 0
+        self.message.emit("Exported %s to %s." % ("1 preset" if n == 1 else "%d presets" % n, os.path.basename(path)))
+        return n
+
+    @Slot(result=str)
+    def exportName(self):
+        """A file name to suggest for an export of the selection, or of the folder shown."""
+        infos = self._sel_infos()
+        if len(infos) == 1:
+            name = infos[0]["name"]
+        else:
+            name = self._folder_label(self._folder) if self._folder else "Presets"
+        name = "".join(c for c in str(name or "Presets") if c not in '\\/:*?"<>|').strip() or "Presets"
+        return name + "." + pp_transfer.EXTENSION
+
+    @Slot(str, result=int)
+    def exportSelection(self, url):
+        """Export the selected presets; with none selected, the presets the list shows."""
+        infos = [self._by_ref[r] for r in self._listed(self._isel) if r in self._by_ref] or self._shown_infos()
+        return self._export(infos, url)
+
+    @Slot(int, str, result=int)
+    def exportFolder(self, uid, url):
+        """Export everything a row on the left holds (a category, All, Favorited, a folder)."""
+        key = self._uid_key(uid)
+        return self._export(self._export_infos(key) if key else [], url)
+
+    @Slot(str, int, result=int)
+    def importPresets(self, url, folder_uid):
+        """Import a file written by an export. The presets are added, never replaced (see
+        pp_transfer); with a folder of the user's as `folder_uid` they are also put into it.
+        The imported presets are then shown selected when they are of one category. Returns
+        how many presets the file brought (new ones and ones that were there already)."""
+        path = self._local_path(url)
+        if not path:
+            return 0
+        key = self._uid_key(folder_uid) if folder_uid >= 0 else ""
+        into = int(key[7:]) if key.startswith("folder:") else 0
+        try:
+            entries = pp_transfer.read(path)
+        except (OSError, ValueError) as e:
+            log("presets panel: import of %s failed: %s" % (path, e))
+            self.message.emit("%s could not be imported: %s" % (os.path.basename(path), e))
+            return 0
+        if not entries:
+            self.message.emit("%s holds no presets." % os.path.basename(path))
+            return 0
+        got = self._guard("import", pp_transfer.take_in, entries, self._ap, self._rq, self._lib, into)
+        refs, new, old = got if got else ([], 0, 0)
+        self._ver = None
+        self._info_ver = None
+        self._guard("poll", self._poll_impl)
+        cats = {self._by_ref[r]["cat"] for r in refs if r in self._by_ref}
+        if len(cats) == 1 and not into:
+            self._go("all:" + cats.pop())
+        self._isel = [r for r in refs if r in {i["ref"] for i in self._shown_infos()}]
+        self._anchor = self._isel[-1] if self._isel else ""
+        self._poll()
+        text = "Imported %s" % ("1 preset" if new == 1 else "%d presets" % new)
+        if old:
+            text += "; %d %s already there" % (old, "was" if old == 1 else "were")
+        if len(entries) > new + old:
+            text += "; %d could not be added" % (len(entries) - new - old)
+        self.message.emit(text + ".")
+        return new + old
 
     # ------------------------------------------------------------------ for the test
 

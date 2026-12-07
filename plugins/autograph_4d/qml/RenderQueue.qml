@@ -266,6 +266,42 @@ Rectangle {
         }, px, py)
     }
 
+    // ---------------------------------------------------------------- a drag over the render markers
+    // A press on a marker switches it; dragging on from there gives the marker of every row the
+    // mouse passes the same state. The rows are told to the backend by index, so rows skipped
+    // by a fast move, or scrolled past, are taken too.
+    property int markIndex: -1
+    property real markWx: 0
+    property real markWy: 0
+    function markPaintBegin(index, uid) {
+        markScroller.y = list.height / 2    // mid-list: no scrolling until the mouse moves
+        if (root.backend.markPaintBegin(uid))
+            markIndex = index
+    }
+    function markPaintMove(wx, wy) {
+        if (markIndex < 0)
+            return
+        markWx = wx
+        markWy = wy
+        var p = list.mapFromItem(null, wx, wy)
+        markScroller.y = p.y
+        var at = list.indexAt(list.contentX + 2, list.contentY + Math.max(0, Math.min(list.height - 1, p.y)))
+        if (at < 0 || at === markIndex)
+            return
+        root.backend.markPaintRange(markIndex + (at > markIndex ? 1 : -1), at)
+        markIndex = at
+    }
+    function markPaintEnd() {
+        markIndex = -1
+        root.backend.markPaintEnd()
+    }
+    AutoScroll {
+        id: markScroller
+        list: list
+        active: root.markIndex >= 0
+        onScrolled: root.markPaintMove(root.markWx, root.markWy)
+    }
+
     // The save dialog for one output, opened at the output's current file.
     function pickOutputFile(uid, currentPath) {
         saveDialog.uid = uid
@@ -594,6 +630,8 @@ Rectangle {
                 model: root.backend.rows
                 reuseItems: false
                 focus: true
+                // while a drag over the markers scrolls the list, the pressed row must stay alive
+                cacheBuffer: markScroller.active ? 200000 : 320
                 delegate: RqRow {
                     backend: root.backend
                     panel: root

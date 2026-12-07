@@ -29,6 +29,7 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ap_hints.py` | What the API does not tell: tab grouping, units, ranges, dimension labels, tabs per effect |
 | `ap_presets.py`, `rq_presets.py` | The preset files (one shared store each, used by every panel) |
 | `pp_library.py` | The Presets panel's favourites and folders |
+| `pp_transfer.py` | Presets as a file: what the Presets panel exports and imports (the format is in its docstring) |
 | `ap_live.py` | Which panels are open: how one panel reaches another |
 | `ap_parent.py` | Parenting for the Outliner and Attributes: the real parent, the place in the tree (Reset / New Parent, materials), keeping a layer in place on screen |
 | `ap_store.py` | Packs what a panel keeps in the workspace and project files into numbers (Autograph loses text there) |

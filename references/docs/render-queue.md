@@ -202,3 +202,18 @@ folder, "../xy/beauty" from one level up, a name without a path lands in the sce
 - Anything that is not a full path counts as relative (no leading slash, no drive letter).
 - Not handled: `directory_suffix`; tokens in the path; relative texts are not carried by
   Copy / Paste Export Path (the full folder is).
+
+## A drag over the render markers (2026-12-07)
+
+The user: "the outliner now has drag toggle, the render queue should also get drag toggle for
+the render marks." Same pattern as the Outliner's switches (building-panels.md, last section):
+the marker's `MouseArea` acts on the press and reports the drag in window coordinates
+(`RqRow.qml` `Marker`), `RenderQueue.qml` maps that to list rows by y (`markPaintBegin / Move /
+End`, `AutoScroll` as `markScroller`, a large `cacheBuffer` while it runs so the pressed row
+stays alive), and the backend gets row indexes: `markPaintBegin(uid)` toggles as `toggleMark`
+does and remembers the result, `markPaintRange(first, last)` sets every row in between to it
+(`_set_marks`; a folder or an entry takes what is below it along), `markPaintEnd()`. `RqRow`
+needs `required property int index` again for this. Tested by slots and by a synthetic press
+and drag over three rows (`marker_drag_slots`, `marker_drag_mouse`). The Render Queue still has
+no undo, so the drag is not one undo step either.
+

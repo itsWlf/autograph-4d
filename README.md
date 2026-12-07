@@ -78,7 +78,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 - Entries, their outputs, and folders in one list. Drag to reorder, Ctrl + drag to duplicate, drag a rectangle to select. Markers decide what renders.
 - File name pattern, path and container per output, with Format and Output settings and presets.
-- Render, quick render and cancel, with progress.
+- Render, quick render and cancel, with progress. Press a render marker and drag over the rows to mark or unmark several.
 - Export paths relative to the project file (`./renders`, `../renders`), and a list of file-name tokens that are inserted at the text cursor.
 - A Parameters tab for compositions that have custom parameters.
 
@@ -99,6 +99,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Double-click a preset to use it: an output on the selected Render Queue entries, a layer on top of the open composition, a generator or modifier on the value selected in Attributes. Presets that do not fit that value are drawn darker. Right-click for more (layers into the compositions selected in Sources at the top, the bottom or a given layer number).
 - Drag a generator or modifier preset onto an input in Attributes, or among a layer's modifier tags; drag a layer preset onto the Outliner.
 - Select several presets (Ctrl, Shift or a rectangle) to use them together: modifiers as a stack, layers as several layers, render presets as several outputs.
+- Export presets to a file and import them again (the buttons at the top, or right-click): for a backup, another machine or someone else. An import adds, it never replaces.
 
 The Attributes panel's modifier tags can also be dragged sideways to change the order the modifiers are applied in.
 

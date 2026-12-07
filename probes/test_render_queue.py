@@ -1022,6 +1022,36 @@ def s_marquee():
         check("arrow_outside_selection_folds_one", alone == [back[0], not back[1]], "%s -> %s" % (back, alone))
         call("toggleExpanded", cs[1]["id"])
         refresh()
+    # 2026-12-07: a press on a render marker switches it, a drag from it does the same for the
+    # rows it passes. First by the slots, then by a real press and drag.
+    rws = rows()
+    if len(rws) >= 3:
+        start = rws[0]["mark"]
+        began = call("markPaintBegin", rws[0]["id"])
+        call("markPaintRange", 1, len(rws) - 1)
+        call("markPaintEnd")
+        refresh()
+        one = [x["mark"] for x in rows()]
+        call("markPaintBegin", rws[0]["id"])
+        call("markPaintRange", len(rws) - 1, 1)
+        call("markPaintEnd")
+        refresh()
+        two = [x["mark"] for x in rows()]
+        want1, want2 = (0, 2) if start == 2 else (2, 0)
+        check("marker_drag_slots", began is True and one == [want1] * len(rws) and two == [want2] * len(rws), "%s -> %s -> %s" % (start, one, two))
+        a, b2 = row_item(rws[0]["id"]), row_item(rws[2]["id"])
+        if a is not None and b2 is not None:
+            u = a.property("u") or 1.0
+            p0 = a.mapToScene(QPointF(a.width() - 17 * u, a.height() / 2))
+            p1 = b2.mapToScene(QPointF(b2.width() - 17 * u, b2.height() / 2))
+            win = a.window()
+            mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+            for t in (0.25, 0.5, 0.75, 1.0):
+                mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+            mouse(win, QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton)
+            refresh()
+            three = [x["mark"] for x in rows()][:3]
+            check("marker_drag_mouse", three == [want1] * 3 and root.property("markIndex") == -1, "%s (was %s)" % (three, two[:3]))
     # the list claims its keys before Autograph's shortcuts (sent as Qt would ask)
     QMetaObject.invokeMethod(root, "focusList")
     claimed = {}
