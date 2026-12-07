@@ -160,7 +160,10 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   ```
 
   `test-panel` is the Attributes panel; the others are `test-outliner`, `test-render-queue`,
-  `test-sources`, `test-presets` and `test-toolpanel`.
+  `test-sources`, `test-presets` and `test-toolpanel`. Two more cover what crosses panels:
+  `test-persistence` (what the panels keep in the workspace and project files, through a
+  real workspace switch and a real save and reopen) and `test-new-features` (the features
+  added after 0.1.0, with one regression check per fault fixed after the code review).
 - All six, one after another, with Autograph's factory window layout (your own workspace files
   are set aside and put back, and their hashes compared):
 
