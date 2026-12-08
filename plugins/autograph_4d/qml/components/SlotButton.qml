@@ -13,6 +13,10 @@ Item {
     property string iconUrl: ""
     property bool applied: false
     property color appliedColor: UICore.Theme.mainYellowColor
+    // The Inspector's source button also has a border, in other colours, on a value that is
+    // shared or that other values are linked to, and draws a shared value's icon undimmed.
+    property bool lit: applied
+    property bool ownColors: applied
     property string tip: ""
     property bool shown: true
     property color baseColor: Qt.lighter(UICore.Theme.lightBackgroundColor, 1.45)
@@ -42,7 +46,7 @@ Item {
         radius: 3 * u
         color: area.pressed ? Qt.lighter(btn.baseColor, 1.5) : (area.containsMouse ? Qt.lighter(btn.baseColor, 1.25) : btn.baseColor)
         border.width: 1
-        border.color: btn.applied ? btn.appliedColor : "transparent"
+        border.color: btn.lit ? btn.appliedColor : "transparent"
     }
 
     IconImage {
@@ -51,8 +55,9 @@ Item {
         sourceSize: Qt.size(16 * btn.u, 16 * btn.u)
         width: 16 * btn.u
         height: 16 * btn.u
-        // Applied effects keep their own colours; an empty slot is drawn dimmed.
-        color: btn.applied ? "transparent" : UICore.Theme.textColor
+        // Applied effects keep their own colours; an empty slot is drawn dimmed, in the
+        // Inspector's colour for it.
+        color: btn.ownColors ? "transparent" : UICore.Theme.iconSecondaryBackgroundColor
     }
 
     MouseArea {

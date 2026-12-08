@@ -42,6 +42,8 @@ MAX_EFFECT_DEPTH = 12       # how deep modifiers on modifiers are followed (a gu
 LAYER_IMAGE_ID = "Autograph.GetLayerImageGenerator"
 # the code editor of a text value (the Shadertoy's source code): its height at 100 % UI scale
 CODE_HEIGHT_DEFAULT, CODE_HEIGHT_MIN, CODE_HEIGHT_MAX = 260.0, 80.0, 2000.0
+LINK_PREFIX = "Link: "      # how a link to another Param is named where a generator's name goes
+DEPENDENT_SCAN_STEP = 60    # Params read per tick by the search for linked-to values (about 5 ms)
 MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
 # Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
 # on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
@@ -361,6 +363,10 @@ class Backend(QObject):
         self._macro = False
         self._stack_comp = None     # the composition refresh_stack works on, when it is not the Timeline's
         self._code_heights = {}     # Param unique name -> height (px at 100 %) of its code editor, when resized
+        self._dep = {}              # id -> Param that another Param of the composition is linked to
+        self._dep_new = {}          # the same, of the scan that is running
+        self._dep_walk = None       # that scan: a generator over the composition's Params
+        self._dep_comp = None
         self._secs = 0.0
         self._tl = None
         self._rebuild_wanted = False
@@ -721,6 +727,7 @@ class Backend(QObject):
         if tl is not None:
             # parent links around 2D / 3D switches, and Inherit Dimension
             self._guard("dimensions", ap_parent.sync_dimensions, tl.activeComposition)
+            self._guard("dependents", self._dependents_tick, tl.activeComposition)
         targets = []
         if tl is not None:
             try:
@@ -1591,7 +1598,7 @@ class Backend(QObject):
             drv = p.getDriverParam(d)[0]
             if drv is not None:
                 eff = _owning_effect(drv)
-                return "Link: %s > %s" % (eff.getDisplayName() if eff is not None else "?",
+                return LINK_PREFIX + "%s > %s" % (eff.getDisplayName() if eff is not None else "?",
                                           drv.getDisplayName() or drv.getUniqueName())
         except Exception:
             pass
@@ -1875,8 +1882,59 @@ class Backend(QObject):
         state["genIcon"] = (effect_icon("gen", names[0], _dtype(p))
                             or source_icon(self._guard("source", p.getGeneratorEffect, 0))) if names else ""
         state["nmods"] = nmods
+        # what the Inspector's source button shows besides a generator: the value is linked to
+        # another one, shares its value, or has other values linked to it
+        state["glink"] = any(n.startswith(LINK_PREFIX) for n in names)
+        state["shared"] = self._shares(p, row.static.get("subDim"))
+        state["dependent"] = self._dep.get(id(p)) is p
         if sig != row.sig:
             self._rebuild_wanted = True
+
+    def _shares(self, p, only=None):
+        """True when the Param shares its value with another one (Autograph's "Paste as
+        Shared")."""
+        try:
+            dims = (only,) if only is not None else range(p.numDimensions)
+            return any(p.getSharedParams(d) for d in dims)
+        except Exception:
+            return False
+
+    def _dependents_tick(self, comp):
+        """Which Params of the composition have another Param linked to them: the Inspector
+        marks those, and the API only tells the other direction (getDriverParam). Reading every
+        Param of a composition takes too long for one tick (0.3 s for 40 layers), so each tick
+        reads DEPENDENT_SCAN_STEP of them; a finished round replaces `_dep`. A link made
+        elsewhere therefore shows up some seconds later."""
+        if comp is None or not _alive(comp):
+            self._dep, self._dep_walk, self._dep_comp = {}, None, None
+            return
+        if comp is not self._dep_comp or self._dep_walk is None:
+            self._dep_comp = comp
+            self._dep_new = {}
+            self._dep_walk = self._composition_params(comp)
+        for _ in range(DEPENDENT_SCAN_STEP):
+            try:
+                p = next(self._dep_walk)
+            except StopIteration:
+                self._dep, self._dep_walk = self._dep_new, None
+                return
+            except Exception:
+                self._dep_walk = None       # a layer went away under the scan: start again
+                return
+            try:
+                for d in range(max(1, p.numDimensions)):
+                    drv = p.getDriverParam(d)[0]
+                    if drv is not None:
+                        self._dep_new[id(drv)] = drv
+            except Exception:
+                pass
+
+    def _composition_params(self, comp):
+        """Every Param of the composition's layers, one after another."""
+        for i in range(comp.getNumLayers()):
+            layer = comp.getLayerAtIndex(i)
+            for form in layer.getForms():
+                yield from self._walk(form)
 
     def _row_state(self, row):
         """The state of a row of any kind. None means the row's object is gone and the rows must
@@ -3953,10 +4011,12 @@ class Backend(QObject):
                     seen.append(m)
             self.message.emit("\"%s\" applied, except: %s." % (preset["name"], ", ".join(seen[:6])))
 
-    def _apply_effect_preset(self, row, dim, preset, kind, index=-1):
+    def _apply_effect_preset(self, row, dim, preset, kind, index=-1, like=None):
         """Make the effect of a generator / modifier preset on a value, in every target: the
         generator replaces what is there; a modifier goes into the list at ``index`` (-1: the
-        end). Then the preset's settings. Returns (how many targets, [what was missing])."""
+        end). Then the preset's settings, and the keyframes of ``like`` when the preset is a
+        snapshot of that modifier (a dragged tag). Returns (how many targets, [what was
+        missing])."""
         data = preset["data"]
         dim = self._dim(row, dim)
         miss = []
@@ -3992,6 +4052,8 @@ class Backend(QObject):
                 if lst.getNumModifiers() != n + 1:
                     continue
                 self._apply_snap(lst.getModifierAtIndex(at), data, 1, miss)
+                if like is not None:
+                    self._copy_animation(like, lst.getModifierAtIndex(at))
                 done += 1
         return done, miss
 
@@ -4078,6 +4140,137 @@ class Backend(QObject):
             self._structural_edit()
             self._poll()
         return ok[0]
+
+    def _tag_modifier(self, rid, dim, index):
+        """(row, modifier list, modifier) of a tag, or (row, None, None)."""
+        row = self._rows_by_id.get(int(rid))
+        p = self._slot_param(row)
+        if p is None:
+            return row, None, None
+        lst = p.getModifiersList(self._dim(row, int(dim)))
+        if lst is None or not (0 <= int(index) < lst.getNumModifiers()):
+            return row, None, None
+        return row, lst, lst.getModifierAtIndex(int(index))
+
+    def _dragged_tags(self, rid, dim, index):
+        """What a drag of this tag carries: [(row, dimension, modifier)] in the tree's order.
+        A selected tag takes the other selected ones with it; an unselected one goes alone."""
+        row, _, mod = self._tag_modifier(rid, dim, index)
+        if mod is None:
+            return []
+        if len(self._tag_sel) > 1 and any(mod is e for e in self._tag_sel):
+            found = [(r, d, m) for r, d, _, m in self._mod_rows() if any(m is e for e in self._tag_sel)]
+            if any(m is mod for _, _, m in found):
+                return found
+        return [(row, self._dim(row, int(dim)), mod)]
+
+    def _tags_fitting(self, rid, dim, index, dst):
+        """Of the dragged tags, those the value of row ``dst`` takes: it has a modifier input
+        for the modifier's data type in its current mode."""
+        if dst is None or not dst.static.get("canMod"):
+            return []
+        stype = self._row_slot_type(dst)
+        return [x for x in self._dragged_tags(rid, dim, index) if x[2].dataType.name == stype]
+
+    @Slot(int, int, int, int, result=bool)
+    def tagFits(self, rid, dim, index, dst_rid):
+        """For a tag being dragged: whether the value of row ``dst_rid`` takes that modifier
+        (of several dragged tags: any of them)."""
+        return bool(self._guard("tagFits", self._tags_fitting, rid, dim, index, self._rows_by_id.get(int(dst_rid))))
+
+    @Slot(int, int, int, int, int, int, bool)
+    def dropTag(self, rid, dim, index, dst_rid, dst_dim, dst_index, copy):
+        """A tag was let go on a value's tag row: the modifier is made again there, before the
+        ``dst_index``-th modifier (-1: at the end), with its settings, keyframes and what sits
+        on its inputs; unless ``copy`` (Ctrl), the dragged one is then removed. A selected tag
+        takes the other selected tags with it, those that fit the value, in the tree's order.
+        One undo step. Done on the next turn of the event loop: the rows are rebuilt, the
+        dragged tag with them."""
+        args = (int(rid), int(dim), int(index), int(dst_rid), int(dst_dim), int(dst_index), bool(copy))
+        QTimer.singleShot(0, lambda: self._guard("dropTag", self._drop_tag, *args))
+
+    def _drop_tag(self, rid, dim, index, dst_rid, dst_dim, dst_index, copy):
+        drow = self._rows_by_id.get(dst_rid)
+        dragged = self._dragged_tags(rid, dim, index)
+        if not dragged or drow is None:
+            return
+        fits = self._tags_fitting(rid, dim, index, drow)
+        label = drow.static.get("label", "this value")
+        if not fits:
+            self.message.emit("%s not fit %s." % ("%s does" % (dragged[0][2].getDisplayName() or "This modifier") if len(dragged) == 1
+                                                  else "These modifiers do", label))
+            return
+        dp = self._slot_param(drow)
+        ddim = self._dim(drow, dst_dim)
+        self._mark_read(dp)
+        dlst = dp.getModifiersList(ddim)
+        if dlst is None:
+            return
+        # The place is kept as "before this modifier": indexes shift as modifiers come and go.
+        # A dragged modifier cannot be that anchor, it may be about to leave.
+        mods = list(dlst.getModifiers())
+        anchor = None
+        if 0 <= dst_index < len(mods):
+            anchor = next((m for m in mods[dst_index:] if not any(m is x for _, _, x in fits)), None)
+
+        def place(lst):
+            return next((i for i, m in enumerate(lst.getModifiers()) if m is anchor), -1) if anchor is not None else -1
+
+        def where(lst, mod):
+            return next((i for i, m in enumerate(lst.getModifiers()) if m is mod), -1)
+        names = [m.getDisplayName() or "modifier" for _, _, m in fits]
+        title = names[0] if len(fits) == 1 else "%d modifiers" % len(fits)
+        own = self._begin_macro(("Duplicate %s" if copy else "Move %s") % title)
+        report = []
+        try:
+            for srow, sdim, mod in fits:
+                sp = self._slot_param(srow)
+                slst = sp.getModifiersList(sdim) if sp is not None else None
+                if slst is None or where(slst, mod) < 0:
+                    continue
+                if not copy and sp is dp and sdim == ddim:
+                    # inside its own list the modifier itself moves: nothing is lost
+                    a, b = where(dlst, mod), place(dlst)
+                    to = dlst.getNumModifiers() - 1 if b < 0 else (b - 1 if a < b else b)
+                    if a != to:
+                        dlst.moveModifier(a, to, True)
+                    continue
+                name = mod.getDisplayName()
+                done, miss = self._apply_effect_preset(drow, ddim, {"name": name, "data": self._snap_effect(mod)}, "mod", place(dlst), mod)
+                report.append(({"name": name}, done, miss))
+                if done and not copy:
+                    i = where(slst, mod)
+                    if i >= 0:
+                        slst.removeModifier(i, True)
+        finally:
+            if own:
+                self._end_macro()
+        for preset, done, miss in report:
+            self._report_preset(preset, done, miss)
+        if len(fits) < len(dragged):
+            self.message.emit("%d of the %d modifiers do not fit %s and stayed where they were." % (len(dragged) - len(fits), len(dragged), label))
+        self._structural_edit()
+        self._poll()
+
+    def _copy_animation(self, src, dst):
+        """What a snapshot leaves out of a modifier and a copy should have: the keyframes of
+        its values and whether it is switched on."""
+        try:
+            if bool(dst.enabled) != bool(src.enabled):
+                dst.enabled = bool(src.enabled)
+        except Exception:
+            pass
+        there = dict(self._walk_params(dst))
+        for path, p in self._walk_params(src):
+            q = there.get(path)
+            if q is None or _cls(p) not in VALUE_CLASSES or _cls(q) != _cls(p):
+                continue
+            try:
+                for d in range(p.numDimensions):
+                    if p.hasKeyFrames(d):
+                        q.getCurve(d).copy(p.getCurve(d))
+            except Exception:
+                log("copy modifier: keyframes of %s not copied:%s%s" % ("/".join(path), NL, traceback.format_exc()))
 
     @Slot(int)
     def applyPreset(self, pid):
@@ -4312,7 +4505,7 @@ class Backend(QObject):
             name = m.getDisplayName() or m.getUniqueName()
             row = self._tree_row(rows, "effect", depth, owner, "%s/mod%d" % (key, i), {
                 "label": name, "effKind": "mod", "dim": d, "index": j, "owner": owner.id,
-                "icon": _eff_icon("mod", m), "leaf": True})
+                "icon": _eff_icon("mod", m), "leaf": True}, True)
             row.effects = [m]
             # Image inputs of the modifier (a blur's mask, a merge's foreground) are slots too.
             for c in self._guard("modifier params", m.getParams) or []:
@@ -4379,7 +4572,7 @@ class Backend(QObject):
             "icon": APP_ICONS + SHAPE_ICONS.get(kind, SHAPE_ICONS["item"]),
             "canAddShape": kind == "group", "hasSwitch": _shape_switch(p) is not None,
             "leaf": not items, "shapePath": list(steps), "shapeOwner": owner, "shapeKey": shape_key,
-            "canRemoveShape": label is None}, kind == "shape")
+            "canRemoveShape": label is None}, True)
         row.params = [p]
         row.sig = _shape_sig(p)
         for i, c in enumerate(items):
@@ -4465,14 +4658,9 @@ class Backend(QObject):
                 continue
             if _cls(p) not in TRANSFORM_CLASSES:
                 claimed.add(name)       # a transform's own values still count for "Other"
-            has_mods = False
-            try:
-                has_mods = p.getModifiersList(0).getNumModifiers() > 0
-            except Exception:
-                pass
             shapes = self._shapes_of(p) if _dtype(p) == "Image" else None
-            slot = self._tree_slot(rows, row, 1, "%s/%s" % (key, name), label, icons + icon, p, True,
-                                   default_collapsed=not (name == "source" and (has_mods or shapes)))
+            # every value starts closed: one line per value, its modifiers as tags
+            slot = self._tree_slot(rows, row, 1, "%s/%s" % (key, name), label, icons + icon, p, True)
             if name == "source":
                 row.static["sourceRow"] = slot.id
             if shapes:
@@ -5068,7 +5256,7 @@ class Backend(QObject):
         """Plain snapshot of the layer tree, for the end-to-end tests."""
         return [{"id": r.id, "kind": r.kind, "depth": r.depth, "label": r.static.get("label"),
                  "hidden": r.hidden, "state": r.state, "shape": r.static.get("shapeKind", ""),
-                 "canAdd": bool(r.static.get("canAddShape")), "shapeKey": r.static.get("shapeKey", "")}
+                 "collapsed": bool(r.collapsed), "canAdd": bool(r.static.get("canAddShape")), "shapeKey": r.static.get("shapeKey", "")}
                 for r in self._tree.rows]
 
     @Slot()

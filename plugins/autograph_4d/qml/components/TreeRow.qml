@@ -131,6 +131,29 @@ Item {
     // end.
     property real markX: -1
     property int markIndex: -1
+    property int markDim: 0
+    readonly property bool isTreeRow: true
+
+    // The row a dragged tag is over (the mouse in the window's coordinates): this row, another
+    // value's row that takes the modifier (asked once per row: `known`), or null.
+    function tagTargetAt(wx, wy, tagData, known) {
+        var view = t.ListView.view
+        if (!view)
+            return t
+        var v = view.mapFromItem(null, wx, wy)
+        if (v.y < 0 || v.y > view.height)
+            return null             // beside the tree: rows scrolled out of sight are no target
+        var p = view.contentItem.mapFromItem(null, wx, wy)
+        var other = view.itemAt(Math.max(1, Math.min(view.width - 2, p.x)), p.y)
+        if (other === t)
+            return t
+        if (!other || !other.isTreeRow || !other.row || !other.row.canMod || !other.tagsRow)
+            return null
+        var id = other.row.id
+        if (known[id] === undefined)
+            known[id] = t.backend.tagFits(t.row.id, tagData.dim, tagData.index, id)
+        return known[id] ? other : null
+    }
     readonly property string presetKey: "application/x-ag4d-preset"
 
     // Where something let go at x (this row's coordinates) goes among the tags: before the
@@ -166,9 +189,12 @@ Item {
     }
 
     // Tags: the icons of the applied modifiers. Click one to select it and open it in the
-    // Properties; Ctrl + click adds one; Delete removes the selected. A drag along the row moves
-    // the tag (the modifier moves in its list: the order they are applied in); a drag up or down
-    // draws a selection rectangle.
+    // Properties; Ctrl + click adds one; Delete removes the selected. A drag moves the tag: along
+    // its row the modifier moves in its list (the order they are applied in), onto another
+    // value's row it moves there when that value takes it. With Ctrl held at the release the
+    // modifier is duplicated instead. A selected tag takes the other selected tags with it.
+    // The tree scrolls while the mouse is at its upper or lower edge. (A selection rectangle
+    // starts beside the tags.)
     // The Repeater counts the tags and each one looks its data up, so that a change of state
     // (a tag becoming selected) does not make them anew under the mouse.
     component Tags: Row {
@@ -199,51 +225,80 @@ Item {
                     preventStealing: true
                     property real px: 0
                     property real py: 0
-                    property string mode: ""      // "": not decided yet, "move": the tag moves, "rect": a rectangle
+                    property string mode: ""      // "": not decided yet, "move": the tag moves
+                    property Item over: null      // the row the mark is on
+                    property var known: ({})      // row id -> whether that row takes this modifier
+                    property real wx: 0           // the mouse in the window, for after a scroll step
+                    property real wy: 0
+                    function unmark() {
+                        if (over)
+                            over.markX = -1
+                        over = null
+                        t.markX = -1
+                        t.panel.tagDragEnd()
+                    }
+                    // Put the mark where the mouse is: also called after the tree scrolled
+                    // under a mouse that did not move.
+                    function retarget() {
+                        var target = t.tagTargetAt(wx, wy, tag.tagData, known)
+                        if (over && over !== target)
+                            over.markX = -1
+                        over = target
+                        if (target) {
+                            // along its own row a tag stays among the tags of its dimension
+                            var at = target.insertAt(target.mapFromItem(null, wx, wy).x, target === t ? tag.tagData.dim : -1)
+                            target.markX = at.x
+                            target.markIndex = at.index
+                            target.markDim = at.dim
+                        }
+                    }
                     onPressed: function(mouse) {
                         px = mouse.x
                         py = mouse.y
                         mode = ""
+                        known = ({})
                         t.panel.tagMarqueeBegin(tag, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0)
                     }
                     onPositionChanged: function(mouse) {
                         if (!pressed)
                             return
-                        if (mode === "") {
-                            var dx = Math.abs(mouse.x - px), dy = Math.abs(mouse.y - py)
-                            if (dy > 6 * t.u)
-                                mode = "rect"
-                            else if (dx > 6 * t.u)
-                                mode = "move"
-                        }
-                        if (mode === "move") {
-                            var at = t.insertAt(tag.mapToItem(t, mouse.x, mouse.y).x, tag.tagData.dim)
-                            t.markX = at.x
-                            t.markIndex = at.index
-                        } else if (mode === "rect") {
-                            t.panel.tagMarqueeMove(tag, mouse.x, mouse.y)
-                        }
+                        if (mode === "" && (Math.abs(mouse.x - px) > 6 * t.u || Math.abs(mouse.y - py) > 6 * t.u))
+                            mode = "move"
+                        if (mode !== "move")
+                            return
+                        var w = tag.mapToItem(null, mouse.x, mouse.y)
+                        wx = w.x
+                        wy = w.y
+                        t.panel.tagDragMove(wx, wy, retarget)
+                        retarget()
                     }
                     onReleased: function(mouse) {
+                        var ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0
                         if (mode === "move") {
-                            var from = tag.tagData.index
-                            var to = t.markIndex
-                            t.markX = -1
+                            var target = over
+                            var from = tag.tagData.index, dim = tag.tagData.dim
+                            var to = target ? target.markIndex : -1
+                            var toDim = target ? target.markDim : 0
+                            unmark()
                             mode = ""
                             t.panel.tagMarqueeEnd()
-                            if (to >= 0) {
+                            if (!target)
+                                return
+                            var many = tag.selected && t.backend.tagSelCount > 1
+                            if (target === t && !ctrl && !many) {
                                 var dst = to > from ? to - 1 : to
-                                if (dst !== from)
-                                    t.backend.moveTag(t.row.id, tag.tagData.dim, from, dst)
+                                if (to >= 0 && dst !== from)
+                                    t.backend.moveTag(t.row.id, dim, from, dst)
+                            } else {
+                                t.backend.dropTag(t.row.id, dim, from, target.row.id, toDim, to, ctrl)
                             }
                             return
                         }
                         mode = ""
                         if (!t.panel.tagMarqueeEnd())
-                            t.backend.selectTag(t.row.id, tag.tagData.dim, tag.tagData.index,
-                                                (mouse.modifiers & Qt.ControlModifier) !== 0)
+                            t.backend.selectTag(t.row.id, tag.tagData.dim, tag.tagData.index, ctrl)
                     }
-                    onCanceled: { t.markX = -1; mode = ""; t.panel.tagMarqueeEnd() }
+                    onCanceled: { unmark(); mode = ""; t.panel.tagMarqueeEnd() }
                 }
                 IconImage {
                     anchors.centerIn: parent
@@ -255,7 +310,11 @@ Item {
                 HoverHandler { id: tagHover }
                 UICore.ToolTip {
                     visible: tagHover.hovered && !t.panel.tagMarquee
-                    text: (tag.tagData.name ? tag.tagData.name : "") + "\nClick: select it and show its properties\nCtrl + click or drag a rectangle: select several\nDrag sideways: move it (the order the modifiers are applied in)\nDelete: remove the selected"
+                    // kept short: the tip opens beside the tags, where a selection rectangle starts
+                    text: (tag.tagData.name ? tag.tagData.name : "") + "
+Click: show it (Ctrl: select several)
+Drag: move it, Ctrl + drag: duplicate
+Delete: remove the selected"
                     delay: 400
                 }
             }
@@ -452,10 +511,18 @@ Item {
             SlotButton {
                 id: genBtn
                 shown: !!t.row.canGen
-                iconUrl: t.hasGen ? (t.st.genIcon ? t.st.genIcon : t.appIcons + "Empty_Icon") : t.appIcons + "Params/Link_OFF"
+                // the link icon and the border colours of the Inspector's button (see ParamRow)
+                iconUrl: t.hasGen ? (t.st.glink ? t.appIcons + "Params/Link_From" : (t.st.genIcon ? t.st.genIcon : t.appIcons + "Empty_Icon"))
+                                  : t.appIcons + "Params/Link_OFF"
                 applied: t.hasGen
-                appliedColor: UICore.Style.param_source_button_with_generator_border_color
-                tip: (t.hasGen ? "Generator: " + t.st.gen : "Connect a generator or source") + "\nMiddle click: list what is applied"
+                lit: t.hasGen || !!t.st.shared || !!t.st.dependent
+                ownColors: t.hasGen || !!t.st.shared
+                appliedColor: t.st.shared ? UICore.Style.param_source_button_with_share_border_color
+                            : t.st.dependent ? UICore.Style.param_source_button_with_dependent_border_color
+                            : UICore.Style.param_source_button_with_generator_border_color
+                tip: (t.hasGen ? "Generator: " + t.st.gen : "Connect a generator or source")
+                     + (t.st.shared ? "\nShared with another value" : "") + (t.st.dependent ? "\nOther values are linked to this one" : "")
+                     + "\nMiddle click: list what is applied"
                 onClicked: t.panel.openEffectPopup(genBtn, t.row.id, "gen", "add")
                 onMiddleClicked: t.panel.openEffectPopup(genBtn, t.row.id, "gen", "applied")
                 acceptLayers: true

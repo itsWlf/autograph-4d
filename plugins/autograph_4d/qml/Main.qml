@@ -228,9 +228,19 @@ Rectangle {
                     }
                     RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 6 * root.u
-                        anchors.rightMargin: 2 * root.u
+                        anchors.leftMargin: 2 * root.u
+                        anchors.rightMargin: 6 * root.u
                         spacing: 6 * root.u
+                        // Remove sits on the left, as in the generator / modifier popups.
+                        IconBtn {
+                            objectName: "presetRemove"
+                            iconPath: "Timeline/Remove_Filters"
+                            tip: "Remove this preset"
+                            onClicked: {
+                                root.backend.removePreset(presetRow.modelData.id)
+                                presetPopup.reload()
+                            }
+                        }
                         IconImage {
                             source: presetRow.modelData.icon ? presetRow.modelData.icon : root.appIcons + "Panels/Presets/Apply_Preset"
                             sourceSize: Qt.size(14 * root.u, 14 * root.u)
@@ -242,14 +252,6 @@ Rectangle {
                             text: presetRow.modelData.name
                             elide: Text.ElideRight
                             Layout.fillWidth: true
-                        }
-                        IconBtn {
-                            iconPath: "Timeline/Remove_Filters"
-                            tip: "Remove this preset"
-                            onClicked: {
-                                root.backend.removePreset(presetRow.modelData.id)
-                                presetPopup.reload()
-                            }
                         }
                     }
                 }
@@ -443,6 +445,26 @@ Rectangle {
         list: rowList
         active: root.keyPaintIndex >= 0
         onScrolled: root.keyPaintMove(root.keyPaintWx, root.keyPaintWy)
+    }
+
+    // A tag being dragged (TreeRow): the tree scrolls while the mouse is at its upper or lower
+    // edge, and after each step the tag works out anew which row is under the mouse (`again`).
+    property bool tagDragOn: false
+    property var tagDragAgain: null
+    function tagDragMove(wx, wy, again) {
+        tagDragAgain = again
+        tagScroller.y = treeList.mapFromItem(null, wx, wy).y
+        tagDragOn = true
+    }
+    function tagDragEnd() {
+        tagDragOn = false
+        tagDragAgain = null
+    }
+    AutoScroll {
+        id: tagScroller
+        list: treeList
+        active: root.tagDragOn
+        onScrolled: if (root.tagDragAgain) root.tagDragAgain()
     }
 
     // A press in the layer tree that may become a selection rectangle over tags. The corner is kept
@@ -888,7 +910,7 @@ Rectangle {
                         bottomMargin: 0
                         model: root.backend.treeModel
                         reuseItems: false
-                        cacheBuffer: 300
+                        cacheBuffer: root.tagDragOn ? 200000 : 300      // the dragged tag's row stays alive while the drag scrolls
                         delegate: TreeRow {
                             backend: root.backend
                             panel: root

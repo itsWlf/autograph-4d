@@ -851,6 +851,279 @@ def s_tags_drag():
     check("tag_real_drag", after is before, [m.getUniqueName() for m in lst.getModifiers()])
 
 
+def _tree_slot(label):
+    """The layer's own slot row of that name: the least indented one (a modifier has inputs
+    of the same names)."""
+    hits = [r for r in ab().debugTree() if r["kind"] == "tslot" and r["label"] == label]
+    return min(hits, key=lambda r: r["depth"]) if hits else None
+
+
+def _keyed(mod):
+    """[(Param name, number of keyframes)] of a modifier's own values."""
+    out = []
+    for p in mod.getParams():
+        K.append(p)
+        try:
+            if p.hasKeyFrames(0):
+                out.append((p.getUniqueName(), p.getCurve(0).getKeyFrameCount()))
+        except Exception:
+            pass
+    return out
+
+
+def s_tags_dup():
+    """Ctrl + drag of a tag (a real drag, Ctrl held): the modifier is duplicated where the mark
+    is, with its keyframes."""
+    lst = S["b"].param("source").getModifiersList(0)
+    slot = _tree_slot("Source")
+    t0 = find(object_name="tagArea_%d_0" % slot["id"]) if slot else None
+    t1 = find(object_name="tagArea_%d_1" % slot["id"]) if slot else None
+    if t0 is None or t1 is None:
+        check("tag_ctrl_drag", False, "tags not on screen")
+        return
+    first = lst.getModifierAtIndex(0)
+    K.append(first)
+    for p in first.getParams():        # two keyframes on its first number, to see them copied
+        K.append(p)
+        try:
+            v = float(p.getValues(0.0)[0])
+            p.setValue(v, 0.0, 0, False)
+            p.setValue(v + 1.0, 0.5, 0, False)
+            if p.hasKeyFrames(0):
+                break
+        except Exception:
+            continue
+    S["dup"] = {"n": lst.getNumModifiers(), "names": [m.getDisplayName() for m in lst.getModifiers()], "keyed": _keyed(first)}
+    win = t0.window()
+    a = t0.mapToScene(QPointF(t0.width() / 2, t0.height() / 2))
+    z = t1.mapToScene(QPointF(t1.width() - 1, t1.height() / 2))
+    mouse(win, QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton)
+    for k in range(1, 9):
+        mouse(win, QEvent.MouseMove, QPointF(a.x() + (z.x() - a.x()) * k / 8, a.y()), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier)
+    mouse(win, QEvent.MouseButtonRelease, QPointF(z.x(), a.y()), Qt.LeftButton, Qt.NoButton, Qt.ControlModifier)
+
+
+def s_tags_dup2():
+    """The duplicate sits after the second tag; then a tag is dragged (a real drag) onto the
+    Mask's row, which takes image modifiers too."""
+    b = ab()
+    d = S.get("dup")
+    if d is None:
+        return
+    lst = S["b"].param("source").getModifiersList(0)
+    mods = lst.getModifiers()
+    K.extend(mods)
+    names = [m.getDisplayName() for m in mods]
+    want = d["names"][:2] + [d["names"][0]] + d["names"][2:]
+    check("tag_ctrl_drag", len(mods) == d["n"] + 1 and names == want and bool(d["keyed"]) and _keyed(mods[2]) == d["keyed"] and _keyed(mods[0]) == d["keyed"],
+          "names %s (wanted %s), keyframes of the copy %s, of the original %s" % (names, want, _keyed(mods[2]) if len(mods) > 2 else None, d["keyed"]))
+    b.refreshNow()
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")
+    other = next((r for r in b.debugRows() if r["kind"] == "value" and not b.tagFits(slot["id"], 0, 0, r["id"])), None) if slot else None
+    check("tag_fits", slot is not None and mask is not None and b.tagFits(slot["id"], 0, 0, mask["id"]) is True,
+          "mask row %s; a row that refuses it: %s" % (mask is not None, other["label"] if other else "none on screen"))
+    t0 = find(object_name="tagArea_%d_0" % slot["id"]) if slot else None
+    area = find(object_name="tagDrop_%d" % mask["id"]) if mask else None
+    if t0 is None or area is None:
+        check("tag_to_other_row", False, "tag %s, mask row %s" % (t0, area))
+        return
+    d["moved"] = lst.getModifierAtIndex(0).getDisplayName()
+    d["mask_tags"] = len(mask["state"].get("tags", []))
+    win = t0.window()
+    a = t0.mapToScene(QPointF(t0.width() / 2, t0.height() / 2))
+    z = area.mapToScene(QPointF(area.width() / 2, area.height() / 2))
+    mouse(win, QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton)
+    for k in range(1, 9):
+        mouse(win, QEvent.MouseMove, QPointF(a.x() + (z.x() - a.x()) * k / 8, a.y() + (z.y() - a.y()) * k / 8), Qt.NoButton, Qt.LeftButton)
+    mark = find(object_name="tagMark_%d" % mask["id"])
+    d["mark"] = bool(mark is not None and mark.isVisible())
+    mouse(win, QEvent.MouseButtonRelease, z, Qt.LeftButton, Qt.NoButton)
+
+
+def s_tags_dup3():
+    b = ab()
+    d = S.get("dup")
+    if d is None or "moved" not in d:
+        return
+    lst = S["b"].param("source").getModifiersList(0)
+    b.refreshNow()
+    mask = _tree_slot("Mask")
+    tags = mask["state"].get("tags", []) if mask else []
+    check("tag_to_other_row", d["mark"] and lst.getNumModifiers() == d["n"] and len(tags) == d["mask_tags"] + 1 and tags[-1].get("name") == d["moved"],
+          "mark shown %s, source modifiers %d (wanted %d), mask tags %s" % (d["mark"], lst.getNumModifiers(), d["n"], [t.get("name") for t in tags]))
+    # the scene as the next steps expect it: the mask without the modifier
+    if mask is not None and len(tags) > d["mask_tags"]:
+        b.removeModifier(mask["id"], 0, len(tags) - 1)
+    b.refreshNow()
+
+
+def _spin(seconds):
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+
+
+def _select_two(label):
+    """Select the first two tags of the layer's slot row (its id changes with the selection)."""
+    b = ab()
+    for i, ctrl in ((0, False), (1, True)):
+        b.selectTag(_tree_slot(label)["id"], 0, i, ctrl)
+        b.refreshNow()
+
+
+def s_tags_many():
+    """Two selected tags dragged together with Ctrl (a real drag) onto the Mask's row; on the
+    way the mouse rests at the tree's lower edge, where the tree scrolls when it has more rows
+    than fit."""
+    b = ab()
+    b.refreshNow()
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")
+    lst = S["b"].param("source").getModifiersList(0)
+    if slot is None or mask is None or lst.getNumModifiers() < 2:
+        check("tags_many_found", False, "%s %s" % (slot is not None, mask is not None))
+        return
+    _select_two("Source")
+    _spin(0.3)
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")     # the selection rebuilt the rows
+    t0 = find(object_name="tagArea_%d_0" % slot["id"])
+    tree = find(object_name="treeList")
+    if t0 is None or tree is None:
+        check("tags_many_found", False, "tag %s, tree %s" % (t0, tree))
+        b.clearTagSelection()
+        return
+    S["many"] = {"n": lst.getNumModifiers(), "sel": b.property("tagSelCount")}
+    win = t0.window()
+    a = t0.mapToScene(QPointF(t0.width() / 2, t0.height() / 2))
+    edge = tree.mapToScene(QPointF(tree.width() / 2, tree.height() - 3))
+    mouse(win, QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton)
+    for k in range(1, 9):
+        mouse(win, QEvent.MouseMove, QPointF(a.x(), a.y() + (edge.y() - a.y()) * k / 8), Qt.NoButton, Qt.LeftButton, Qt.ControlModifier)
+    y0 = tree.property("contentY")
+    _spin(0.5)
+    room = tree.property("contentHeight") - tree.property("height")
+    S["many"]["scroll"] = (room, tree.property("contentY") - y0)
+    area = find(object_name="tagDrop_%d" % mask["id"])
+    z = area.mapToScene(QPointF(area.width() / 2, area.height() / 2)) if area is not None else edge
+    S["many"]["target_seen"] = area is not None
+    mouse(win, QEvent.MouseMove, z, Qt.NoButton, Qt.LeftButton, Qt.ControlModifier)
+    mouse(win, QEvent.MouseButtonRelease, z, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier)
+
+
+def s_tags_many2():
+    """Both arrived as copies; then both are moved back with one call and one of them leads."""
+    b = ab()
+    d = S.get("many")
+    if d is None:
+        return
+    b.refreshNow()
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")
+    lst = S["b"].param("source").getModifiersList(0)
+    tags = mask["state"].get("tags", []) if mask else []
+    if len(tags) != 2:
+        b.clearTagSelection()
+    check("tags_many_copied", d["sel"] == 2 and d["target_seen"] and len(tags) == 2 and lst.getNumModifiers() == d["n"],
+          "selected %s, mask tags %s, source modifiers %d (wanted %d)" % (d["sel"], [t.get("name") for t in tags], lst.getNumModifiers(), d["n"]))
+    if len(tags) != 2:
+        return
+    _select_two("Mask")
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")
+    d["first"] = lst.getModifierAtIndex(0)
+    K.append(d["first"])
+    b.dropTag(mask["id"], 0, 0, slot["id"], 0, 0, False)      # both, before the first of Source
+
+
+def s_tags_many3():
+    """Moved: Source has four, the Mask none. Then two selected tags move inside their list."""
+    b = ab()
+    d = S.get("many")
+    if d is None or "first" not in d:
+        return
+    b.refreshNow()
+    slot, mask = _tree_slot("Source"), _tree_slot("Mask")
+    lst = S["b"].param("source").getModifiersList(0)
+    tags = mask["state"].get("tags", []) if mask else []
+    check("tags_many_moved", lst.getNumModifiers() == d["n"] + 2 and not tags and lst.getModifierAtIndex(2) is d["first"],
+          "source modifiers %d (wanted %d), mask tags %d" % (lst.getNumModifiers(), d["n"] + 2, len(tags)))
+    if lst.getNumModifiers() != d["n"] + 2:
+        return
+    d["pair"] = [lst.getModifierAtIndex(0), lst.getModifierAtIndex(1)]
+    K.extend(d["pair"])
+    _select_two("Source")
+    slot = _tree_slot("Source")
+    b.dropTag(slot["id"], 0, 0, slot["id"], 0, -1, False)     # to the end of their own list
+
+
+def s_tags_many4():
+    b = ab()
+    d = S.get("many")
+    if d is None or "pair" not in d:
+        return
+    b.refreshNow()
+    slot = _tree_slot("Source")
+    lst = S["b"].param("source").getModifiersList(0)
+    n = lst.getNumModifiers()
+    check("tags_many_reordered", n == d["n"] + 2 and lst.getModifierAtIndex(n - 2) is d["pair"][0] and lst.getModifierAtIndex(n - 1) is d["pair"][1]
+          and lst.getModifierAtIndex(0) is d["first"], "%d modifiers" % n)
+    # the scene as the next steps expect it: the two copies gone again
+    for _ in range(max(0, n - d["n"])):
+        b.removeModifier(slot["id"], 0, lst.getNumModifiers() - 1)
+    b.clearTagSelection()
+    b.refreshNow()
+
+
+def s_tags_scroll():
+    """With every layer selected the tree is longer than its area: a tag dragged to the lower
+    edge and held there scrolls it. Let go below the tree, where nothing takes it."""
+    tl, comp = S["tl"], S["comp"]
+    b = ab()
+    layers = [comp.getLayerAtIndex(i) for i in range(comp.getNumLayers())]
+    K.extend(layers)
+    tl.setSelectedRows([tl.getRow(x) for x in layers])
+    for _ in range(3):
+        b.refreshNow()
+    for r in b.debugTree():                 # open what is closed, for more rows
+        if r["kind"] == "tslot" and r["label"] == "Source":
+            b.toggleTreeCollapsed(r["id"])
+    b.refreshNow()
+    _spin(0.4)
+    tree = find(object_name="treeList")
+    t0 = None
+    for r in b.debugTree():
+        if r["kind"] == "tslot" and (r["state"] or {}).get("tags"):
+            t0 = find(object_name="tagArea_%d_0" % r["id"])
+            if t0 is not None:
+                break
+    lst = S["b"].param("source").getModifiersList(0)
+    n = lst.getNumModifiers()
+    if t0 is None or tree is None:
+        check("tags_drag_scrolls", False, "tag %s, tree %s" % (t0, tree))
+    else:
+        win = t0.window()
+        a = t0.mapToScene(QPointF(t0.width() / 2, t0.height() / 2))
+        edge = tree.mapToScene(QPointF(tree.width() / 2, tree.height() - 3))
+        mouse(win, QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton)
+        for k in range(1, 9):
+            mouse(win, QEvent.MouseMove, QPointF(a.x(), a.y() + (edge.y() - a.y()) * k / 8), Qt.NoButton, Qt.LeftButton)
+        y0 = tree.property("contentY")
+        room = tree.property("contentHeight") - tree.property("height")
+        _spin(0.6)
+        moved = tree.property("contentY") - y0
+        below = QPointF(edge.x(), edge.y() + 60)
+        mouse(win, QEvent.MouseMove, below, Qt.NoButton, Qt.LeftButton)
+        mouse(win, QEvent.MouseButtonRelease, below, Qt.LeftButton, Qt.NoButton)
+        _spin(0.3)
+        check("tags_drag_scrolls", room > 5 and moved > 0 and lst.getNumModifiers() == n,
+              "rows beyond the tree's height: %s px, scrolled by %s px, modifiers %d (were %d)" % (room, moved, lst.getNumModifiers(), n))
+    for r in b.debugTree():
+        if r["kind"] == "tslot" and r["label"] == "Source" and not r["collapsed"]:
+            b.toggleTreeCollapsed(r["id"])
+    tl.setSelectedRows([tl.getRow(S["b"])])
+    for _ in range(3):
+        b.refreshNow()
+
+
 def s_cap_tags():
     capture("Attributes", "04_attributes_tags.png")
 
@@ -1088,7 +1361,7 @@ def s_finish():
 STEPS = [(4000, s_stores), (300, s_scene), (500, s_open), (3500, s_ready), (300, s_make_presets), (900, s_tree),
          (600, s_cap_tree), (400, s_favorites), (400, s_folders), (400, s_real_drag), (500, s_cap_folder),
          (300, s_filters_nav), (300, s_edit_items), (400, s_render), (900, s_layer), (600, s_outliner_drop),
-         (900, s_outliner_drop2), (400, s_effects), (900, s_effects2), (500, s_cap_dim), (500, s_tags), (600, s_tags_drag),
+         (900, s_outliner_drop2), (400, s_effects), (900, s_effects2), (500, s_cap_dim), (500, s_tags), (600, s_tags_drag), (600, s_tags_dup), (900, s_tags_dup2), (900, s_tags_dup3), (700, s_tags_many), (900, s_tags_many2), (900, s_tags_many3), (900, s_tags_many4), (700, s_tags_scroll),
          (700, s_cap_tags), (600, s_multi), (900, s_marquee), (500, s_marquee2), (600, s_transfer), (500, s_finish)]
 _i = [0]
 

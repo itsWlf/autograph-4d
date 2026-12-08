@@ -1594,7 +1594,12 @@ def s_tags_mouse():
     mouse(win, QEvent.MouseButtonPress, c, Qt.LeftButton, Qt.LeftButton)
     mouse(win, QEvent.MouseButtonRelease, c, Qt.LeftButton, Qt.NoButton)
     check("tag_mouse_click", crumbs() == ["Tags", "Blur"] and tag_flags().get("Source") == [False, True], "%s %s" % (crumbs(), tag_flags()))
-    # the rows are new after the click (the tree is rebuilt): look the tags up again
+    # the rows are new after the click (the tree is rebuilt): look the tags up again, once
+    # the new rows are laid out
+    import time
+    for _ in range(30):
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
     tr = tag_rows()
     rid = tr["Source"]["id"]
     first, second = tag_item(rid, 0), tag_item(rid, 1)
@@ -1828,6 +1833,13 @@ def s_share2():
     m = menu(op["id"])
     check("menu_shared_follows", list(oy.getValues(0.0)) == [0.6] and m["unshare"] is True and crumbs() == ["ShareTo"],
           "value %s, menu %s, crumbs %s" % (list(oy.getValues(0.0)), m, crumbs()))
+    # a shared value is marked on its source button as in the Inspector: a border (in the
+    # colour for shared values) and the icon undimmed, with no generator on it
+    btn = find(object_name="genBtn_%d" % op["id"])
+    check("shared_marked", op["state"].get("shared") is True and not op["state"].get("gen") and btn is not None
+          and btn.property("lit") is True and btn.property("ownColors") is True and btn.property("applied") is False,
+          "state %s, button %s" % (op["state"], btn))
+    S["share_color"] = btn.property("appliedColor").name() if btn is not None else ""
     call("menuAction", op["id"], "unshare")
     S["ox"].setValue(0.2, Autograph.KeyFrame.InvalidTime, 0, False)
     check("menu_unshare", _shared(oy) == 0 and list(oy.getValues(0.0)) == [0.6] and _sel_names() == ["ShareTo"] and not S["share_msgs"],
@@ -1851,6 +1863,41 @@ def s_share3():
           "new tabs %s, parameters %s, driver %s, selection %s, messages %s" % (
               [f.getDisplayName() for f in new], [k.getDisplayName() for k in kids], driver[0], _sel_names(), S["share_msgs"]))
     S["share_new"] = new
+
+
+def s_share5():
+    """A value linked to another one has the link icon; the value it is linked to gets a
+    border of its own colour, found by the scan in the background."""
+    tl, ox, oy = S["tl"], S["ox"], S["oy"]
+    oy.setDriverParam(ox, 0, 0, False)
+    tl.setSelectedRows([tl.getRow(S["sy"])])
+    for _ in range(3):
+        call("refreshNow")
+    call("clickTab", "blend", False)
+    call("refreshNow")
+    op = row("Opacity", "value")
+    btn = find(object_name="genBtn_%d" % op["id"])
+    check("link_marked", op["state"].get("glink") is True and btn is not None and str(btn.property("iconUrl")).endswith("Params/Link_From")
+          and btn.property("lit") is True, "state %s, icon %s" % (op["state"], btn.property("iconUrl") if btn is not None else None))
+    link_color = btn.property("appliedColor").name() if btn is not None else ""
+    tl.setSelectedRows([tl.getRow(S["sx"])])
+    for _ in range(150):         # the scan reads a few Params per tick
+        call("refreshNow")
+    op = row("Opacity", "value")
+    btn = find(object_name="genBtn_%d" % op["id"])
+    dep_color = btn.property("appliedColor").name() if btn is not None else ""
+    check("linked_to_marked", op["state"].get("dependent") is True and not op["state"].get("gen") and btn is not None
+          and btn.property("lit") is True and btn.property("ownColors") is False
+          and len({link_color, dep_color, S.get("share_color", "")}) == 3,
+          "state %s, colours link %s / linked-to %s / shared %s" % (op["state"], link_color, dep_color, S.get("share_color")))
+    oy.setDriverParam(None, -1, -1, False)
+    for _ in range(150):
+        call("refreshNow")
+    op = row("Opacity", "value")
+    check("linked_to_cleared", op["state"].get("dependent") is False, "%s" % op["state"])
+    tl.setSelectedRows([])
+    call("refreshNow")
+    call("refreshNow")
 
 
 def s_share4():
@@ -2130,6 +2177,18 @@ def s_overview4():
         call("setShapeEnabled", fill["id"], True)
         check("properties_shape_on_off", st is False and tree_st is False, "%s %s" % (st, tree_st))
     # the buttons on the rows: on / off on every entry, the plus on folders (Properties and tree)
+    # (the tree starts closed: open the source and the shape folders first)
+    import time
+    for _ in range(6):
+        closed = [r for r in tree() if r["kind"] in ("tslot", "tshape") and r["collapsed"] and not r["hidden"]
+                  and (r["kind"] == "tshape" or r["label"] == "Source")]
+        if not closed:
+            break
+        for r in closed:
+            call("toggleTreeCollapsed", r["id"])
+    for _ in range(30):
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
     root = find(object_name="attributesPanelRoot")
     import ap_native
     names = {c.objectName(): c for c in ap_native.window_items() if c.objectName().startswith(("propShape", "shapeOn_", "shapeAdd_"))}
@@ -2726,7 +2785,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_text_generator), (700, s_cap_text), (300, s_menu), (900, s_cap_menu), (900, s_cap_owner), (300, s_tree), (900, s_cap_tree), (300, s_focus), (900, s_cap_focus), (300, s_custom_tabs), (800, s_cap_custom),
          (300, s_nested_tabs), (900, s_cap_nested), (900, s_cap_nested2),
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
-         (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
+         (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (500, s_share5), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
          (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 

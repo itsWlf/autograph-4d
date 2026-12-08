@@ -31,7 +31,17 @@ Item {
     readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
     readonly property bool hasGen: !!(st && st.gen)
     readonly property bool hasMods: !!(st && (st.nmods > 0 || (st.nmods < 0 && st.driven && !hasGen)))
-    readonly property string genIconUrl: hasGen ? (st.genIcon ? st.genIcon : appIcons + "Empty_Icon") : appIcons + "Params/Link_OFF"
+    // As the Inspector's source button: a link to another value has the link icon; the border
+    // is one colour for a shared value, another for a value that others are linked to, a
+    // third for a generator or link.
+    readonly property bool isShared: !!(st && st.shared)
+    readonly property bool isDependent: !!(st && st.dependent)
+    readonly property string genIconUrl: hasGen ? (st.glink ? appIcons + "Params/Link_From" : (st.genIcon ? st.genIcon : appIcons + "Empty_Icon"))
+                                                : appIcons + "Params/Link_OFF"
+    readonly property color genBorder: isShared ? UICore.Style.param_source_button_with_share_border_color
+                                     : isDependent ? UICore.Style.param_source_button_with_dependent_border_color
+                                     : UICore.Style.param_source_button_with_generator_border_color
+    readonly property string genNote: (isShared ? "\nShared with another value" : "") + (isDependent ? "\nOther values are linked to this one" : "")
 
     width: ListView.view ? ListView.view.width - ListView.view.rightMargin : 200
     // A row that embeds Autograph's own editors (NativeParam) grows by their height.
@@ -87,9 +97,12 @@ Item {
             id: genBtn
             shown: sb.showGen
             iconUrl: d.genIconUrl
+            objectName: "genBtn_" + d.row.id
             applied: d.hasGen
-            appliedColor: UICore.Style.param_source_button_with_generator_border_color
-            tip: (d.hasGen ? "Generator: " + d.st.gen : "Connect a generator or source") + "\nMiddle click: list what is applied"
+            lit: d.hasGen || d.isShared || d.isDependent
+            ownColors: d.hasGen || d.isShared
+            appliedColor: d.genBorder
+            tip: (d.hasGen ? "Generator: " + d.st.gen : "Connect a generator or source") + d.genNote + "\nMiddle click: list what is applied"
             onClicked: d.panel.openEffectPopup(genBtn, d.row.id, "gen", "add")
             onMiddleClicked: d.panel.openEffectPopup(genBtn, d.row.id, "gen", "applied")
             acceptLayers: true

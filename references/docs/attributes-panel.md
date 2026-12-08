@@ -584,3 +584,80 @@ functions; the probe did not reach a modifier's node by the path it guessed, the
 path was not tried for them); materials and tables; a real mouse on the editor, the grip and the
 plus; undo of an add.
 
+
+## The source button of a linked or shared value
+
+The Inspector's source button (`ParamSourceButton.qml`) tells three things besides a generator,
+and the panel's `SlotButton` now shows the same:
+
+| State | Icon | Border (`UICore.Style`) |
+|---|---|---|
+| nothing | `Params/Link_OFF`, tinted `Theme.iconSecondaryBackgroundColor` | none |
+| generator | the generator's icon, untinted | `param_source_button_with_generator_border_color` |
+| linked to another Param | `Params/Link_From` (`Link_From_No_Follow_Time` when Follow Time is off) | the generator colour |
+| other Params are linked to it | as above | `param_source_button_with_dependent_border_color` |
+| shared | `Params/Link_OFF`, untinted | `param_source_button_with_share_border_color` |
+
+Shared wins over linked-to, which wins over generator, as in the Inspector.
+
+What the API gives (measured):
+
+- A link shows up as a nameless generator (`getGeneratorEffect` returns an `Effect` with an empty
+  display name and no Params); `getDriverParam(d)[0]` is the Param it is linked to.
+- **Follow Time cannot be read**: nothing on the Param or on that Effect carries it. The panel
+  always shows `Link_From`.
+- Shared: `getSharedParams(d)` is not empty.
+- **"Other Params are linked to this one" has no call.** The Inspector's controller has
+  `slaveCount`; from Python only the other direction exists. Reading `getDriverParam` of every
+  Param of a composition took about 0.3 s for 40 plain layers (3,360 Params), too long for a
+  tick. `Backend._dependents_tick` therefore reads `DEPENDENT_SCAN_STEP` Params per tick and
+  swaps the result in when a round is done, so a link made elsewhere is marked some seconds
+  later. It covers the layers of the Timeline's composition only: not Params inside generators
+  and modifiers, and not links from other compositions.
+
+## Dragging a tag to duplicate it or to another value
+
+A tag (a modifier's icon in the Selection Overview) can be dragged in any direction. Along its
+own row it reorders (`moveTag`, as before). Onto the tag row of another value it moves there,
+and with Ctrl held at the release it is duplicated instead of moved, also inside its own row
+(`Backend.dropTag`, `tagFits`; QML: the tag's `MouseArea` and `tagTargetAt` in `TreeRow.qml`).
+A rectangle selection therefore no longer starts on a tag, only beside the tags.
+
+- **There is no call that clones an Effect, and an Effect cannot be asked for its class ID.**
+  The copy is made the way a preset is applied: `_snap_effect` of the dragged modifier,
+  `Catalog.make_like` by UI name, `_apply_snap`. That carries values, dimension modes and the
+  generators / modifiers on its inputs, but no keyframes.
+- **Keyframes are copied with `Curve.copy(otherCurve)`**, Param by Param along the same paths
+  (`Backend._copy_animation`), and `enabled` is carried over. Checked: a modifier with two
+  keyframes arrives with both. Not carried: links to other Params, and keyframes of effects
+  nested inside the modifier.
+- A move is "make it there, then remove the dragged one", in one undo macro. When the copy
+  goes into the same list before the dragged modifier, that one has moved one index on.
+- A row takes the modifier when it has a modifier input of the modifier's data type in its
+  current dimension mode (`mod.dataType.name == _row_slot_type(row)`), the test that presets
+  use. The QML asks once per row and drag, and shows the mark only on rows that fit.
+- The row under the mouse is found with the ListView's `itemAt` in content coordinates; a
+  mouse beside the tree has no target (rows scrolled out of sight would be hit otherwise).
+- **Several tags**: a selected tag takes the other selected tags with it
+  (`Backend._dragged_tags`: the selection in the tree's order; an unselected tag goes alone).
+  Those that fit the value go, the others stay and a message says how many. The place is kept
+  as "before this modifier" (an object, not an index), because indexes shift with every
+  insert and removal. A modifier that only changes place inside its own list is moved with
+  `moveModifier`, so it stays the same object and loses nothing.
+- **Scrolling**: the tag's `MouseArea` keeps the mouse in window coordinates and tells the
+  panel (`Main.qml` `tagDragMove`), whose `AutoScroll` scrolls the tree at its upper and lower
+  edge and calls the tag's `retarget` after every step. While a drag runs the tree's
+  `cacheBuffer` is raised so that the row of the pressed tag is not destroyed when it scrolls
+  out of sight; with it the drag would end silently.
+- The tag's tooltip opens beside the tags, where a selection rectangle starts. Keep it short.
+
+## The Selection Overview starts closed
+
+Every value's row, every modifier's row and every shape entry starts folded
+(`default_collapsed` of `_tree_slot`, the modifier rows in `_tree_modifiers`, `_tree_shape`):
+one line per value with its modifiers as tags. Layers and the "Other" / "Parameters" group stay
+open. What the user opens is remembered as before (`Backend._collapse`, by row key).
+
+A test trap that showed with this: right after a click that rebuilds the tree, the new rows'
+items exist but are not laid out (two tags reported the same position). Let the event loop run
+before reading positions.
