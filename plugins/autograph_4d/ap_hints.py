@@ -197,6 +197,9 @@ def numeric_hint(name, parent_class, nd):
 # Checkboxes that are shown as one row of buttons ("Channels: Red Green Blue Alpha") when
 # they follow each other: display names, lower case. At least CHANNEL_RUN_MIN of them in a row.
 CHANNEL_LABELS = ("red", "green", "blue", "alpha")
+# Text values that hold program code: they get a tall editor with a fixed-width font (a text
+# value with line breaks in it gets one too).
+CODE_PARAMS = {"shader_source"}
 CHANNEL_RUN_MIN = 3
 
 

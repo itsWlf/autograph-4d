@@ -58,7 +58,19 @@ Rectangle {
     // ---------------------------------------------------------------- popups shared by all rows
     function openEffectPopup(item, rowId, kind, mode) { effectPopup.openFor(item, rowId, kind, mode) }
     // New Parent: the generator popup's layer list on its own
-    function openParentPopup(item, rowId) { effectPopup.openFor(item, rowId, "gen", "parent") }
+    // The layer list of a New Parent field, and of a link to a layer (`title`: the list's heading
+    // for such a link).
+    function openParentPopup(item, rowId) { openLinkPopup(item, rowId, "") }
+    function openLinkPopup(item, rowId, title) {
+        effectPopup.layerTitle = title ? title : "Follow this layer"
+        effectPopup.openFor(item, rowId, "gen", "parent")
+    }
+
+    // A menu of things to add to a list Param; done(id) gets the chosen entry's arg.
+    function openListMenu(item, entries, done) {
+        menuPopup.action = function(entry) { done(entry.arg) }
+        openMenu(item, entries)
+    }
 
     // Colour picker of a colour row: every change goes to the row's dimensions, and the whole
     // drag is one undo step (beginEdit / endEdit, as for a number field that is dragged).

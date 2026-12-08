@@ -515,3 +515,72 @@ a source changes, Autograph rebuilds rows of its own panels and logs warnings of
 file name as a stack frame and the test counts them as the plugin's QML warnings. It also
 keeps the project edit out of the drop event. **Tested** by script (`test_panel.py`
 `s_source_drop`: the button's signal, the two refusals). **Not tested**: a real drag.
+
+## Code, links to a layer, and lists that can be added to (2026-12-08, **tested**)
+
+The user's list: the Shadertoy's Source code "bigger and able to be resized vertically"; "on the
+switch there is normally a way to add inputs ... make this work in the attributes panel", also
+for "other layer sources like the Shadertoy", "similar ... to how values are added to composition
+custom tabs"; the Transition's before and after layer reference with "the same popup used for the
+layer image ... Dragging and dropping a layer can be an additional way"; and the same for other
+effects with such values.
+
+**What the survey found** (every built-in generator and modifier, 174 effects, was made and
+walked). Besides the classes the panel edits or embeds, the leaf Params of the plain class
+`Param` are of four kinds, which the scripting API cannot tell apart (same class, data type
+"Any" or none):
+
+| Kind | Autograph's class (seen in QML) | Where |
+|---|---|---|
+| a link to a layer | `LinkParam` | Layer Image `layer`, Layer Size / Layer Source Time `layer`, Transition `beforeClipLink` / `afterClipLink`, Distance 2D and Orientation `link0` / `link1`, Speed `source` |
+| a list of image inputs | `ImageParamList` | Switch `Inputs` |
+| a list of user parameters | `UserParamList` | Shadertoy (generator and modifier) `userParams`, `preprocessorParams`; Channel Math `userParams` |
+| other lists and bindings | `PinListParam`, `TriggerEventListParam`, crypto matte list, `Material3D`, `Table` | Spline Warp `PinList`, Replay Animation `events`, the reader's `cryptoMatteList`, the Text generator's materials, the table generators |
+
+**Code.** The Shadertoy's `shader_source` is a `StringParamBase` (natively a `TextFieldParam`):
+a row with `editor: "code"` when the name is in `ap_hints.CODE_PARAMS` or the value holds a line
+break (`Backend._is_multiline`). `ParamRow.qml` `codeEditor` is a `TextEdit` in a `Flickable`
+below the row (the row grows through `extraHeight`, as for embedded native editors); the grip
+changes `boxHeight` and `setCodeHeight(name, px at 100 %)` keeps it (`codeHeights` in the
+workspace state). **A QML font has no `styleHint`**: asking for it makes the whole component
+fail to load ("Cannot assign to non-existent property"); the family is named instead.
+
+**Links.** `p.setGeneratorEffect(layer, 0, True)` sets one, `getGeneratorEffect(0)` reads it back
+as the layer, `setGeneratorEffect(None, ...)` clears it (**tested** on the Transition). The row is
+a value row with `editor: "layerRef"` and `linkCtl`, which reuses the New Parent field and its
+popup (`parentCandidates`, `setNewParent`, `dropNewParent` branch on `linkCtl`; `_set_link`,
+`_link_state`). **`canSetGeneratorEffect(layer)` is not a test for a link**: a `UserParamList`
+answers True as well, and every Param answers False for its own layer. `_is_link` therefore asks
+with another layer of the composition (or a layer kept for the question) and also wants the name
+to hold "link" or the label to hold "layer". Speed's "Source Transform or Position" is left out
+by that rule: it wants a Param, which the layer list cannot give.
+
+**Lists.** The scripting API lists the entries (`getParams()` of the list Param) but cannot make
+one. The Inspector's object of the same Param can, and QML reaches it as NativeParam.qml reaches
+a node (`node.param`):
+
+- `ImageParamList.addImageParam()`: a new `FormGroupParam` of data type Image named "Source 1",
+  "Source 2"... below the list; the panel then draws it as any image input.
+- `UserParamList.paramTypes` (each with `entryID`, `pluginID`, `labelOverride`) and
+  `addParam(entryID)`: the Shadertoy offers Float, Float 2D / 3D / 4D, Integer (1 to 4D), Color,
+  Rect, Transform 2D, Transform 3D; the preprocessor list one type. A Float arrives in Python as
+  a `DoubleParamBase` named "param_1", shown as "Float_1".
+- `PinListParam.addSinglePin()` and four more; an expression list has `addFloatParam()` etc.
+
+`components/NativeList.qml` finds the object and offers `adders` ([{id, label}]: the types of a
+user-parameter list, else every `add...()` function of the object) and `add(id)`. `ParamRow.qml`
+`ListAdd` is the plus; rows carry `listPath` (info rows of class `Param`, and group rows of that
+class once they have entries). After an add, `Backend.listChanged()` rebuilds.
+
+**An add changes the Timeline's selection** to the new entry, and the Inspector then shows that
+entry instead of the layer: its dock for the layer is gone (seen for six seconds, until the layer
+was selected again), so the plus would vanish after its first use. `listChanged` puts the
+selection back at once; the dock is there again on the next look.
+
+**Not done / not tried:** removing an entry (no command found: the scripting API has no list
+functions on these Params, and the QML sources show no remove call); the plus for pins, replay
+events, the other Switch generators and Channel Math (the generic rule should find their add
+functions; the probe did not reach a modifier's node by the path it guessed, the panel's own
+path was not tried for them); materials and tables; a real mouse on the editor, the grip and the
+plus; undo of an add.
+

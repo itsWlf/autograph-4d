@@ -28,6 +28,7 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ap_catalog.py`, `ap_icons.py` | Names and icons of generators and modifiers |
 | `ap_hints.py` | What the API does not tell: tab grouping, units, ranges, dimension labels, tabs per effect |
 | `ap_presets.py`, `rq_presets.py` | The preset files (one shared store each, used by every panel) |
+| `qml/components/NativeList.qml` | What can be added to a list Param (a Switch's inputs, uniform parameters, pins) and adding it, through Autograph's own Param object |
 | `pp_library.py` | The Presets panel's favourites and folders |
 | `pp_transfer.py` | Presets as a file: what the Presets panel exports and imports (the format is in its docstring) |
 | `ap_live.py` | Which panels are open: how one panel reaches another |

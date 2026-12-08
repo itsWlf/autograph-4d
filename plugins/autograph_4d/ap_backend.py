@@ -40,6 +40,8 @@ TRANSFORM_CLASSES = {"Transform2DParam", "Transform3DParam"}
 SLOT_TYPES = {"Numeric", "Image", "Boolean", "String", "Transform2D", "Transform3D"}
 MAX_EFFECT_DEPTH = 12       # how deep modifiers on modifiers are followed (a guard against endless nesting)
 LAYER_IMAGE_ID = "Autograph.GetLayerImageGenerator"
+# the code editor of a text value (the Shadertoy's source code): its height at 100 % UI scale
+CODE_HEIGHT_DEFAULT, CODE_HEIGHT_MIN, CODE_HEIGHT_MAX = 260.0, 80.0, 2000.0
 MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
 # Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
 # on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
@@ -291,6 +293,7 @@ class RowModel(QAbstractListModel):
 
 
 _stack_kept = []
+_link_probe = []        # one layer outside any composition, offered to a Param to ask whether it links to layers
 
 
 def refresh_stack(comp):
@@ -357,6 +360,7 @@ class Backend(QObject):
         self._active = True
         self._macro = False
         self._stack_comp = None     # the composition refresh_stack works on, when it is not the Timeline's
+        self._code_heights = {}     # Param unique name -> height (px at 100 %) of its code editor, when resized
         self._secs = 0.0
         self._tl = None
         self._rebuild_wanted = False
@@ -570,7 +574,8 @@ class Backend(QObject):
         tabs (the layer's own while an effect is focused)."""
         return {"showOverview": self._show_overview, "showProperties": self._show_properties,
                 "activeTabs": list(self._saved_tabs if self._saved_tabs is not None else self._active_tabs),
-                "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split}
+                "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split,
+                "codeHeights": dict(self._code_heights)}
 
     def load_state(self, data):
         """Take back what the workspace kept: which sections show, where the dividers sit, the
@@ -586,6 +591,14 @@ class Backend(QObject):
             self._tree_split = max(60.0, min(2000.0, float(data.get("treeSplit", 170.0))))
         except (TypeError, ValueError):
             self._tree_split = 170.0
+        heights = data.get("codeHeights")
+        if isinstance(heights, dict):
+            self._code_heights = {}
+            for k, v in heights.items():
+                try:
+                    self._code_heights[str(k)] = max(CODE_HEIGHT_MIN, min(CODE_HEIGHT_MAX, float(v)))
+                except (TypeError, ValueError):
+                    pass
         tabs = data.get("activeTabs")
         if isinstance(tabs, list) and tabs:
             self._active_tabs = [str(t) for t in tabs]
@@ -1132,17 +1145,24 @@ class Backend(QObject):
         """The layers that a New Parent can be, for the layer list popup: [{id, name: "003 |
         Grid", color, order}], top first, without the targets; the first entry is "None" (with
         an icon)."""
-        out = [{"id": "", "name": "None (follow no layer)", "color": "", "icon": APP_ICONS + "Params/Link_OFF"}]
+        row = self._rows_by_id.get(rid)
+        link = row is not None and bool(row.static.get("linkCtl"))
+        out = [{"id": "", "name": "None" if link else "None (follow no layer)", "color": "", "icon": APP_ICONS + "Params/Link_OFF"}]
 
         def run():
             comp = self._layers_comp()
             if comp is None:
                 return
-            own = {t.getUniqueName() for t in self._parent_layers()}
+            own = set() if link else {t.getUniqueName() for t in self._parent_layers()}
             layers = list(comp.getLayers())
             for layer in layers:
                 u = layer.getUniqueName()
-                if not u or u in own or layer.param("transform") is None:
+                if not u or u in own:
+                    continue
+                if link:
+                    if not row.params or not _alive(row.params[0]) or not row.params[0].canSetGeneratorEffect(layer, 0):
+                        continue
+                elif layer.param("transform") is None:
                     continue
                 color = "#808080"
                 try:
@@ -1164,16 +1184,137 @@ class Backend(QObject):
         parent = comp.getLayerByUniqueName(layer_id) if (comp is not None and layer_id) else None
         if layer_id and parent is None:
             return
+        row = self._rows_by_id.get(rid)
+        if row is not None and row.static.get("linkCtl"):
+            self._set_link(row, parent)
+            return
         self._parent_edit("New Parent", lambda comp, layer: ap_parent.set_new_parent(comp, layer, parent))
 
     @Slot(int)
     def dropNewParent(self, rid):
         """A layer dragged from the Timeline or the Outliner onto the New Parent field."""
         layer = self._dropped_layer()
+        row = self._rows_by_id.get(rid)
+        if row is not None and row.static.get("linkCtl"):
+            if layer is None:
+                self.message.emit("Select the layer in the Timeline or the Outliner, then drag it here.")
+            else:
+                self._set_link(row, layer)
+            return
         if layer is None:
             self.message.emit("Select the layer to follow in the Timeline or the Outliner, then drag it here.")
             return
         self._parent_edit("New Parent", lambda comp, child: ap_parent.set_new_parent(comp, child, layer))
+
+    # ---- links to a layer, code editors, lists
+
+    def _is_link(self, p):
+        """True for a Param that takes a layer as its value (Autograph's LinkParam). The
+        scripting API has no class for it, and offering it a layer is not enough of a test: a
+        list of user parameters says yes to that as well. So the Param must also be named as a
+        link ("...Link", "link0") or labelled as a layer ("Layer", "Before Layer Reference",
+        "Layer/Path/Transform A")."""
+        try:
+            if "link" not in p.getUniqueName().lower() and "layer" not in (p.getDisplayName() or "").lower():
+                return False
+            # not one of the targets: a layer cannot be linked to itself. With no other layer
+            # in the composition, a layer made for the question (kept referenced) stands in.
+            own = {t.getUniqueName() for t in self._targets if isinstance(t, Autograph.LayerBase) and _alive(t)}
+            comp = self._layers_comp()
+            layer = next((x for x in (comp.getLayers() if comp is not None else ()) if x.getUniqueName() not in own), None)
+            if layer is None:
+                if not _link_probe:
+                    _link_probe.append(Autograph.Layer2D())
+                layer = _link_probe[0]
+            return bool(p.canSetGeneratorEffect(layer, 0))
+        except Exception:
+            return False
+
+    def _link_state(self, row):
+        """What a layer-link field shows: the linked layer as the layer lists write it
+        ("003  |  Grid"), "" for none; with several targets, whether they differ."""
+        names = []
+        for p in row.params:
+            if not _alive(p):
+                continue
+            text = ""
+            try:
+                g = p.getGeneratorEffect(0)
+                if _alive(g):
+                    text = g.getDisplayName()
+                    if isinstance(g, Autograph.LayerBase):
+                        comp = self._layers_comp()
+                        if comp is not None and comp.getLayerByUniqueName(g.getUniqueName()) is not None:
+                            text = "%03d  |  %s" % (comp.getNumLayers() - g.getIndexInComposition(), text)
+            except Exception:
+                text = ""
+            names.append(text)
+        if not names:
+            return None
+        return {"vals": [names[0]], "stored": [names[0]], "text": names[0], "tree": "", "on": True,
+                "mixed": any(n != names[0] for n in names)}
+
+    def _set_link(self, row, layer):
+        """Point a layer-link field at a layer (None: at nothing), in every target. One undo
+        step."""
+        params = [p for p in row.params if _alive(p)]
+        refused = []
+
+        def run():
+            own = len(params) > 1 and self._begin_macro("Link %s" % row.static.get("label", "layer"))
+            try:
+                for p in params:
+                    if layer is not None and not p.canSetGeneratorEffect(layer, 0):
+                        refused.append(p)
+                        continue
+                    p.setGeneratorEffect(layer, 0, True)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("set link", run)
+        if refused:
+            self.message.emit("%s cannot be linked to that layer." % row.static.get("label", "This value"))
+        self._refresh_one(row)
+
+    def _is_multiline(self, p):
+        """True for a text value that holds line breaks now."""
+        try:
+            return "\n" in str(p.getValues(INV)[0])
+        except Exception:
+            return False
+
+    @Slot(str, result=float)
+    def codeHeight(self, key):
+        """The height of a code editor (px at 100 % UI scale): what the user dragged it to, or
+        the default."""
+        return float(self._code_heights.get(str(key), CODE_HEIGHT_DEFAULT))
+
+    @Slot(str, float)
+    def setCodeHeight(self, key, height):
+        """Remember a code editor's height (kept in the workspace)."""
+        self._code_heights[str(key)] = max(CODE_HEIGHT_MIN, min(CODE_HEIGHT_MAX, float(height)))
+
+    @Slot()
+    def listChanged(self):
+        """Something was added to a list Param through Autograph's own object (NativeList.qml):
+        build the rows again, and look the Inspector's items up again, which it rebuilds.
+
+        Autograph selects the new entry in the Timeline, and the Inspector then shows that
+        entry instead of the layer, so the plus (which needs the Inspector's object of the
+        layer) would be gone after the first use. The Timeline's selection is therefore put
+        back to what the panel shows."""
+        sel = [t for t in (self._sel_targets or self._targets) if _alive(t)]
+        tl = self._tl
+        if tl is not None and sel and self._source == "timeline":
+            try:
+                tl.setSelectedRows([tl.getRow(t) for t in sel])
+            except Exception:
+                log("list: could not put the selection back:" + NL + traceback.format_exc())
+        self._rebuild_wanted = True
+        self._native_scans = 4
+        self._native_at = time.monotonic() + 0.25
+        self._structural_edit()
+        self._poll()
 
     def _slot_type(self, param, mode):
         """EffectType name of the generators/modifiers that fit this Param in its current mode."""
@@ -1209,14 +1350,29 @@ class Backend(QObject):
                 "label": label, "text": "Shown when the Inspector shows this layer", "nativePath": steps})
             row.params = [p]
             return
+        if not kids and not slot and cls == "Param" and self._is_link(p):
+            # a reference to a layer (the Transition's Before / After layer, a Layer Image's
+            # layer, the two ends of a Distance): a field with the layer list
+            row = self._new_row(rows, "value", depth, parent, key, {
+                "label": label, "editor": "layerRef", "nd": 1, "linkCtl": True,
+                "canKey": False, "canGen": False, "canMod": False})
+            row.params = [p] + [_resolve(t, path) for t in self._ptargets[1:]]
+            return
         if not kids and not slot:
+            # listPath: for a Param that is a list (a Switch's inputs, uniform parameters, warp
+            # pins) the row gets a plus that adds through Autograph's own object (NativeList.qml)
             row = self._new_row(rows, "info", depth, parent, key, {
-                "label": label, "text": "Edit in the Inspector", "nativePath": steps or []})
+                "label": label, "text": "Edit in the Inspector", "nativePath": steps or [],
+                "listPath": (steps or []) if cls == "Param" else []})
             row.params = [p]
             return
         static = {"label": label, "canGen": slot, "canMod": slot,
                   "slotType": _dtype(p) if slot else "", "nd": 1,
                   "defaultCollapsed": depth > 0}
+        if cls == "Param" and not slot:
+            # a list that has entries: they are the rows below; the plus adds more
+            static["listPath"] = self._native_steps(parent, p) or []
+            static["defaultCollapsed"] = False
         shape = _shape_kind(p)
         if not shape and parent is not None and parent.static.get("shapeKind") == "group" \
                 and name in (parent.static.get("shapeSig") or ()):
@@ -1351,6 +1507,9 @@ class Backend(QObject):
             static["choices"] = self._choices(p)
         else:
             static["editor"] = "string"
+            if cls == "StringParamBase" and (name in hints.CODE_PARAMS or self._is_multiline(p)):
+                static["editor"] = "code"
+                static["codeKey"] = name
         row = self._new_row(rows, "value", depth, parent, key, static)
         row.params = [p] + [_resolve(t, path) for t in self._ptargets[1:]]
         first = len(rows)
@@ -1725,6 +1884,8 @@ class Backend(QObject):
         if row.kind == "value":
             if row.static.get("parentCtl"):
                 return self._parent_state(row)
+            if row.static.get("linkCtl"):
+                return self._link_state(row)
             if row.static.get("editor") == "channels":
                 return self._channels_state(row)
             return self._value_state(row)
@@ -2351,6 +2512,8 @@ class Backend(QObject):
         row = self._rows_by_id.get(rid)
         if row is None or row.kind != "value":
             return
+        if row.static.get("linkCtl"):
+            return                  # a layer link is set through its field (setNewParent)
         if row.static.get("parentCtl") == "reset":
             self._set_reset_parent(bool(value))
             return
@@ -2590,6 +2753,8 @@ class Backend(QObject):
         out = []
         if row is None or not row.params or not _alive(row.params[0]):
             return out
+        if row.static.get("linkCtl"):
+            return out              # a layer link: its field has "None" to clear it
         if row.kind != "value":
             # a custom parameter that is not a plain value (an image, a group): rename / remove
             if row.static.get("customTab") and row.kind in ("group", "info"):
@@ -4894,6 +5059,7 @@ class Backend(QObject):
                  "tabs": [t["label"] for t in r.static.get("tabs", [])], "icon": r.static.get("icon", ""),
                  "isColor": bool(r.static.get("isColor")), "nd": r.static.get("nd", 1), "collapsed": bool(r.collapsed),
                  "nativePath": list(r.static.get("nativePath") or []),
+                 "listPath": list(r.static.get("listPath") or []), "link": bool(r.static.get("linkCtl")),
                  "chans": list(r.static.get("chans") or []), "shape": r.static.get("shapeKind", "")}
                 for r in self._model.rows]
 

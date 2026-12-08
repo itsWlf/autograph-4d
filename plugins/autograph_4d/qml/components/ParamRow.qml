@@ -305,11 +305,59 @@ Item {
                     tip: "Remove"
                     onClicked: d.backend.removeShape(d.row.id)
                 }
+                ListAdd {
+                    listPath: d.row.listPath ? d.row.listPath : []
+                }
                 SlotButtons {
                     visible: !!d.row.canGen || !!d.row.canMod
                     showGen: !!d.row.canGen
                     showMod: !!d.row.canMod
                 }
+            }
+        }
+    }
+
+    // The plus of a list Param (a Switch's inputs, a Shadertoy's uniform parameters, warp
+    // pins...): what can be added comes from Autograph's own object for the Param
+    // (NativeList.qml), so the button only shows while the Inspector shows the same object.
+    component ListAdd: Item {
+        id: la
+        property var listPath: []
+        readonly property int count: nl.adders.length
+        visible: count > 0
+        implicitWidth: 22 * d.u
+        implicitHeight: 22 * d.u
+        NativeList {
+            id: nl
+            path: la.listPath
+            owner: d.backend ? d.backend.targetUnique : ""
+            docks: d.backend ? d.backend.nativeDocks : []
+            serial: d.backend ? d.backend.nativeSerial : 0
+        }
+        // Add one entry (ids as NativeList gives them); the backend then builds the rows again.
+        function run(id) {
+            if (nl.add(id))
+                d.backend.listChanged()
+            else if (d.backend)
+                d.backend.message("This could not be added" + (nl.problem ? ": " + nl.problem : "."))
+        }
+        // Test hook: what the plus offers, as JSON.
+        function addersJson() { return JSON.stringify({ adders: nl.adders, problem: nl.problem }) }
+        IconBtn {
+            id: addBtn
+            objectName: "listAdd_" + (d.row ? d.row.id : "")
+            anchors.fill: parent
+            iconPath: "Params/Add_Element"
+            tip: la.count === 1 ? "Add: " + nl.adders[0].label : "Add to this list"
+            onClicked: {
+                if (la.count === 1) {
+                    la.run(nl.adders[0].id)
+                    return
+                }
+                var entries = []
+                for (var i = 0; i < nl.adders.length; ++i)
+                    entries.push({ label: nl.adders[i].label, arg: nl.adders[i].id, enabled: true, sep: false })
+                d.panel.openListMenu(addBtn, entries, function(id) { la.run(id) })
             }
         }
     }
@@ -387,10 +435,16 @@ Item {
                 }
                 UICore.Text {
                     visible: !(nativeLoader.item && nativeLoader.item.ok)
-                    text: d.row.text ? d.row.text : ""
+                    text: infoAdd.count > 0 ? "Empty: the plus adds to it" : (d.row.text ? d.row.text : "")
                     color: UICore.Theme.disabledTextColor
                     elide: Text.ElideRight
                     Layout.fillWidth: true
+                }
+                Item { visible: nativeLoader.item && nativeLoader.item.ok; Layout.fillWidth: true }
+                ListAdd {
+                    id: infoAdd
+                    listPath: d.row.listPath ? d.row.listPath : []
+                    Layout.rightMargin: 6 * d.u
                 }
             }
             // The Param drawn by Autograph's own editors, when the Inspector can supply them.
@@ -431,8 +485,28 @@ Item {
               acceptedButtons: Qt.RightButton
               onClicked: function(mouse) { d.panel.openValueMenu(menuArea, d.row, mouse.x, mouse.y) }
           }
+          // The code editor of a text value (a Shadertoy's source code) sits below the row.
+          Loader {
+              id: codeLoader
+              objectName: "codeLoader"
+              active: d.row.editor === "code"
+              x: 26 * d.u + d.indent
+              y: 26 * d.u
+              width: parent.width - x - 6 * d.u
+              height: item ? item.boxHeight : 0
+              sourceComponent: codeEditor
+          }
+          Binding {
+              target: d
+              property: "extraHeight"
+              value: codeLoader.item ? codeLoader.item.boxHeight + 4 * d.u : 0
+          }
+          Component.onDestruction: d.extraHeight = 0
           RowLayout {
-            anchors.fill: parent
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            height: 26 * d.u
             spacing: 3 * d.u
 
             KeyButton {
@@ -490,6 +564,7 @@ Item {
                                : d.row.editor === "channels" ? channelsEditor
                                : d.row.editor === "choice" ? choiceEditor
                                : d.row.editor === "layerRef" ? layerRefEditor
+                               : d.row.editor === "code" ? codeSummary
                                : stringEditor
             }
 
@@ -765,7 +840,7 @@ Item {
         Item {
             Rectangle {
                 id: refBox
-                objectName: "newParentField"
+                objectName: d.row.linkCtl ? "linkField_" + d.row.id : "newParentField"
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -789,16 +864,17 @@ Item {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: d.panel.openParentPopup(refBox, d.row.id)
+                    onClicked: d.panel.openLinkPopup(refBox, d.row.id, d.row.linkCtl ? "Link this layer" : "")
                 }
                 IconBtn {
                     id: pickBtn
                     anchors.right: parent.right
                     anchors.rightMargin: 2 * d.u
                     anchors.verticalCenter: parent.verticalCenter
-                    iconPath: "Timeline/Parenting"
-                    tip: "Choose the layer to follow (or drag a layer from the Timeline or the Outliner here)"
-                    onClicked: d.panel.openParentPopup(refBox, d.row.id)
+                    iconPath: d.row.linkCtl ? "Params/Link_OFF" : "Timeline/Parenting"
+                    tip: d.row.linkCtl ? "Choose the layer (or drag a layer from the Timeline or the Outliner here)"
+                                       : "Choose the layer to follow (or drag a layer from the Timeline or the Outliner here)"
+                    onClicked: d.panel.openLinkPopup(refBox, d.row.id, d.row.linkCtl ? "Link this layer" : "")
                 }
                 DropArea {
                     id: refDrop
@@ -822,6 +898,140 @@ Item {
                     border.width: 2
                     border.color: UICore.Theme.highlightColor
                 }
+            }
+        }
+    }
+
+    // A text value that holds code: the row itself only says how long it is.
+    Component {
+        id: codeSummary
+        Item {
+            UICore.Text {
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                elide: Text.ElideRight
+                color: UICore.Theme.disabledTextColor
+                readonly property int lines: d.st && d.st.vals ? String(d.st.vals[0]).split("\n").length : 0
+                text: d.hasGen ? "Driven by " + d.st.gen
+                               : lines + (lines === 1 ? " line" : " lines") + "  ·  Ctrl + Enter applies"
+            }
+        }
+    }
+
+    // The editor of such a value: several lines in a fixed-width font, scrolled, with a grip
+    // along its lower edge that changes its height (the backend keeps the height per Param
+    // name, in the workspace). The text is applied when the editor loses the focus and on
+    // Ctrl + Enter; Tab types four spaces.
+    Component {
+        id: codeEditor
+        Item {
+            id: codeBox
+            objectName: "codeBox"
+            property real boxHeight: d.backend.codeHeight(d.row.codeKey ? d.row.codeKey : "") * d.u
+            readonly property real grip: 7 * d.u
+            readonly property string current: d.st && d.st.stored ? String(d.st.stored[0]) : ""
+            function commit() {
+                if (area.text !== current)
+                    d.backend.setValue(d.row.id, 0, area.text)
+            }
+            Rectangle {
+                id: codeFrame
+                anchors.fill: parent
+                anchors.bottomMargin: codeBox.grip
+                color: d.panel ? d.panel.fieldColor : "#1b1b1b"
+                border.width: 1
+                border.color: area.activeFocus ? UICore.Theme.highlightColor : (d.panel ? d.panel.controlColor : "#3a3a3a")
+                radius: 2 * d.u
+                Flickable {
+                    id: codeFlick
+                    anchors.fill: parent
+                    anchors.margins: 4 * d.u
+                    clip: true
+                    contentWidth: area.contentWidth + 8 * d.u
+                    contentHeight: area.contentHeight + 8 * d.u
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { }
+                    ScrollBar.horizontal: ScrollBar { }
+                    TextEdit {
+                        id: area
+                        objectName: "codeArea"
+                        width: Math.max(codeFlick.width, contentWidth)
+                        height: Math.max(codeFlick.height, contentHeight)
+                        color: UICore.Theme.textColor
+                        selectionColor: UICore.Theme.highlightColor
+                        selectedTextColor: "white"
+                        font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas"
+                        font.pixelSize: Math.round(12 * d.u)
+                        tabStopDistance: 4 * font.pixelSize * 0.6
+                        wrapMode: TextEdit.NoWrap
+                        textFormat: TextEdit.PlainText
+                        selectByMouse: true
+                        readOnly: d.hasGen
+                        Binding {
+                            target: area
+                            property: "text"
+                            when: !area.activeFocus
+                            value: d.st && d.st.vals ? String(d.st.vals[0]) : ""
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onActiveFocusChanged: if (!activeFocus) codeBox.commit()
+                        Keys.onPressed: function(event) {
+                            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) {
+                                codeBox.commit()
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Tab) {
+                                area.insert(area.cursorPosition, "    ")
+                                event.accepted = true
+                            }
+                        }
+                        // keep the cursor in view while typing
+                        onCursorRectangleChanged: {
+                            var r = cursorRectangle
+                            if (r.y < codeFlick.contentY)
+                                codeFlick.contentY = r.y
+                            else if (r.y + r.height > codeFlick.contentY + codeFlick.height)
+                                codeFlick.contentY = r.y + r.height - codeFlick.height
+                            if (r.x < codeFlick.contentX)
+                                codeFlick.contentX = r.x
+                            else if (r.x + r.width > codeFlick.contentX + codeFlick.width)
+                                codeFlick.contentX = r.x + r.width - codeFlick.width
+                        }
+                    }
+                }
+            }
+            // the grip: drag it up or down to change the editor's height
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 2 * d.u
+                width: 36 * d.u
+                height: Math.max(2, Math.round(2 * d.u))
+                radius: height / 2
+                color: gripArea.containsMouse || gripArea.pressed ? UICore.Theme.textColor : (d.panel ? d.panel.controlColor : "#3a3a3a")
+            }
+            MouseArea {
+                id: gripArea
+                objectName: "codeGrip"
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: codeBox.grip
+                hoverEnabled: true
+                preventStealing: true
+                cursorShape: Qt.SizeVerCursor
+                property real startY: 0
+                property real startH: 0
+                onPressed: function(mouse) {
+                    startY = mapToItem(null, mouse.x, mouse.y).y
+                    startH = codeBox.boxHeight
+                }
+                onPositionChanged: function(mouse) {
+                    if (!pressed)
+                        return
+                    var y = mapToItem(null, mouse.x, mouse.y).y
+                    codeBox.boxHeight = Math.max(80 * d.u, Math.min(2000 * d.u, startH + (y - startY)))
+                }
+                onReleased: d.backend.setCodeHeight(d.row.codeKey ? d.row.codeKey : "", codeBox.boxHeight / d.u)
             }
         }
     }

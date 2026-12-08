@@ -10,7 +10,7 @@ import shutil
 import traceback
 
 import Autograph
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, QTimer, Q_ARG
 from PySide6.QtGui import QGuiApplication, QKeyEvent
 from PySide6.QtQuick import QQuickItem  # noqa: F401
 
@@ -2225,6 +2225,270 @@ def s_overview6():
     report["tree_mesh_tags"] = slot["state"].get("tags") if slot else None
 
 
+def _all_tabs():
+    call("setTabs", [t["id"] for t in backend().property("tabs")])
+    call("refreshNow")
+    for r in rows():
+        if r["kind"] in ("effect", "group") and r.get("collapsed"):
+            call("toggleCollapsed", r["id"])
+    call("refreshNow")
+
+
+def _pick(layer):
+    S["tl"].setSelectedRows([S["tl"].getRow(layer)])
+    call("refreshNow")
+    call("refreshNow")
+
+
+def _list_add(row_id):
+    """The plus of a list row (ParamRow's ListAdd): the item that holds it, or None. The list
+    only makes the rows near its visible part, so it is scrolled to the row when the button
+    is not there."""
+    name = "listAdd_%s" % row_id
+    btn = find(object_name=name)
+    if btn is None:
+        lst = find(object_name="rowList")
+        ids = [r["id"] for r in rows() if not r["hidden"]]
+        if lst is not None and row_id in ids:
+            lst.setProperty("contentY", max(0.0, ids.index(row_id) * 26.0 * (lst.property("u") or 1.0) - lst.height() / 2))
+            for _ in range(6):
+                QCoreApplication.processEvents()
+            btn = find(object_name=name)
+    return btn.parentItem() if btn is not None else None
+
+
+def _scroll_to(label):
+    """Scroll the Properties so that the row with this label is near the top; its delegate
+    exists by the next step."""
+    lst = find(object_name="rowList")
+    shown = [r for r in rows() if not r["hidden"]]
+    at = next((i for i, r in enumerate(shown) if r["label"] == label), -1)
+    if lst is not None and at >= 0:
+        lst.setProperty("contentY", max(0.0, (at - 3) * 26.0))
+
+
+def _adders(row_id):
+    import json as _json
+    from PySide6.QtCore import Q_RETURN_ARG
+    it = _list_add(row_id)
+    if it is None:
+        return None
+    text = QMetaObject.invokeMethod(it, "addersJson", Q_RETURN_ARG("QVariant"))
+    text = text.toVariant() if hasattr(text, "toVariant") else text
+    return _json.loads(str(text))
+
+
+def s_inputs1():
+    """2026-12-08: a code editor for the Shadertoy's source, a field with the layer list for links
+    to a layer (the Transition's Before / After), a plus for lists (the Switch's inputs, the
+    Shadertoy's uniform parameters)."""
+    proj, tl = S["proj"], S["tl"]
+    comp = proj.createComposition(None, True)
+    comp.getProjectItem().setDisplayName("Inputs")
+    K.append(comp)
+    made = {}
+    for name, cid in (("Backdrop", "Autograph.ConstantGenerator"), ("Sw", "Autograph.SwitchGenerator"),
+                      ("Shader", "Autograph.ShadertoyGenerator"), ("Trans", "Autograph.TransitionGenerator")):
+        layer = Autograph.Layer2D()
+        comp.addLayer(layer, True)
+        layer.setDisplayName(name)
+        layer.param("source").setGeneratorEffect(Autograph.Effect(cid), 0, True)
+        eff = layer.param("source").getGeneratorEffect(0)
+        K.extend([layer, eff])
+        made[name] = (layer, eff)
+    S["inputs"] = made
+    S["inputs_comp"] = comp
+    tl.activeComposition = comp
+
+
+def s_inputs2():
+    layer, eff = S["inputs"]["Shader"]
+    _pick(layer)
+    _all_tabs()
+    code = row("Source code")
+    check("code_row", code is not None and code["editor"] == "code", str(code and code["editor"]))
+    S["code_id"] = code["id"] if code else -1
+
+
+def s_inputs3():
+    layer, eff = S["inputs"]["Shader"]
+    boxes = [c for c in all_items() if c.objectName() == "codeBox"]
+    h0 = boxes[0].property("boxHeight") if boxes else -1
+    host = boxes[0].parentItem().parentItem().parentItem() if boxes else None
+    report["code_box"] = {"count": len(boxes), "height": h0}
+    check("code_editor_shown", len(boxes) == 1 and 200 <= h0 <= 400, str(report["code_box"]))
+    # the grip, by a real drag: 90 px taller (the list is scrolled so that the grip is on screen)
+    grip = find(object_name="codeGrip")
+    lst = find(object_name="rowList")
+    if grip is not None and lst is not None:
+        from PySide6.QtCore import QPointF
+        at = grip.mapToItem(lst, QPointF(0, grip.height())).y()
+        if at > lst.height() - 120:
+            lst.setProperty("contentY", lst.property("contentY") + at - (lst.height() - 120))
+    if grip is not None:
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+        win = grip.window()
+        p0 = grip.mapToScene(QPointF(grip.width() / 2, grip.height() / 2))
+
+        def send(kind, pt, button, buttons):
+            QCoreApplication.sendEvent(win, QMouseEvent(kind, pt, QPointF(win.mapToGlobal(pt.toPoint())), button, buttons, Qt.NoModifier))
+        send(QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+        for k in (30, 60, 90):
+            send(QEvent.MouseMove, QPointF(p0.x(), p0.y() + k), Qt.NoButton, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, QPointF(p0.x(), p0.y() + 90), Qt.LeftButton, Qt.NoButton)
+        h1 = boxes[0].property("boxHeight")
+        kept = call("codeHeight", "shader_source")
+        check("code_editor_resizes", abs(h1 - h0 - 90) < 3 and abs(kept - h1) < 3 and "codeHeights" in backend().save_state(),
+              "%s -> %s, kept %s" % (h0, h1, kept))
+    else:
+        check("code_editor_resizes", False, "no grip")
+    # several lines go in and come back
+    text = "void mainImage(out vec4 c, in vec2 p)" + chr(10) + "{" + chr(10) + "    c = vec4(1.0, 0.5, 0.0, 1.0);" + chr(10) + "}" + chr(10)
+    call("setValue", S["code_id"], 0, text)
+    call("refreshNow")
+    got = str(eff.param("shader_source").getValues(INV)[0])
+    areas = [c for c in all_items() if c.objectName() == "codeArea"]
+    shown = str(areas[0].property("text")) if areas else ""
+    check("code_roundtrip", got == text and shown == text, "%r | %r" % (got[:50], shown[:50]))
+
+
+def s_cap_inputs():
+    capture("31_code_editor.png")
+    layer, eff = S["inputs"]["Trans"]
+    _pick(layer)
+    _all_tabs()
+
+
+def s_inputs4():
+    layer, eff = S["inputs"]["Trans"]
+    back = S["inputs"]["Backdrop"][0]
+    before = row("Before Layer Reference")
+    after = row("After Layer Reference")
+    check("link_rows", before is not None and after is not None and before["kind"] == "value" and before["editor"] == "layerRef"
+          and before["link"] and after["link"], str((before and before["editor"], after and after["editor"])))
+    if before is None:
+        return
+    cands = [dict(c) for c in call("parentCandidates", before["id"])]
+    names = [c["name"] for c in cands]
+    check("link_candidates", names[0] == "None" and any(n.endswith("Backdrop") for n in names) and any(n.endswith("Sw") for n in names),
+          str(names))
+    call("setNewParent", before["id"], back.getUniqueName())
+    call("refreshNow")
+    g = eff.param("beforeClipLink").getGeneratorEffect(0)
+    st = row("Before Layer Reference")["state"]
+    check("link_set", g is not None and g.getUniqueName() == back.getUniqueName() and str(st.get("text", "")).endswith("Backdrop")
+          and st.get("text", "")[:3].isdigit(), "%s | %s" % (g.getDisplayName() if g is not None else None, st.get("text")))
+    # a layer dropped on the field: the one the Timeline has selected
+    S["tl"].setSelectedRows([S["tl"].getRow(S["inputs"]["Sw"][0])])
+    call("dropNewParent", after["id"])
+    S["tl"].setSelectedRows([S["tl"].getRow(layer)])
+    call("refreshNow")
+    call("refreshNow")
+    g2 = eff.param("afterClipLink").getGeneratorEffect(0)
+    check("link_dropped", g2 is not None and g2.getDisplayName() == "Sw", str(g2.getDisplayName() if g2 is not None else None))
+    field = find(object_name="linkField_%s" % before["id"])
+    check("link_field_shown", field is not None, "")
+
+
+def s_cap_inputs2():
+    capture("32_layer_links.png")
+    before = row("Before Layer Reference")
+    lst = find(object_name="rowList")
+    if lst is not None:
+        lst.setProperty("contentY", 0.0)
+    eff = S["inputs"]["Trans"][1]
+    call("setNewParent", before["id"], "")
+    call("refreshNow")
+    g = eff.param("beforeClipLink").getGeneratorEffect(0)
+    check("link_cleared", g is None and row("Before Layer Reference")["state"].get("text") == "", str(g))
+    _pick(S["inputs"]["Sw"][0])
+    _all_tabs()
+
+
+def s_inputs5():
+    layer, eff = S["inputs"]["Sw"]
+    call("refreshNow")
+    inputs = row("Inputs")
+    report["switch_inputs_row"] = inputs and {k: inputs[k] for k in ("kind", "listPath", "nativePath")}
+    add = _adders(inputs["id"]) if inputs else None
+    report["switch_adders"] = add
+    check("list_plus_offered", inputs is not None and inputs["kind"] == "info" and bool(inputs["listPath"])
+          and add is not None and [a["label"] for a in add["adders"]] == ["Input"], "%s | %s" % (report["switch_inputs_row"], add))
+    btn = find(object_name="listAdd_%s" % inputs["id"]) if inputs else None
+    if btn is not None:
+        QMetaObject.invokeMethod(clickable(btn), "click")
+
+
+def s_inputs6():
+    layer, eff = S["inputs"]["Sw"]
+    call("refreshNow")
+    call("refreshNow")
+    kids = [k.getUniqueName() for k in eff.param("Inputs").getParams()]
+    inputs = row("Inputs")
+    first = row("Source 1")
+    check("list_plus_adds", kids == ["Source 1"] and inputs is not None and inputs["kind"] == "group" and first is not None
+          and first["kind"] == "group" and first["parent"] == inputs["id"], "%s | %s | %s" % (kids, inputs and inputs["kind"], first and first["kind"]))
+    # the new input is an image input like any other: it takes a generator
+    if first is not None:
+        call("setGenerator", first["id"], 0, "Autograph.ConstantGenerator")
+        call("refreshNow")
+        src = next((k for k in eff.param("Inputs").getParams() if k.getUniqueName() == "Source 1"), None)
+        g = src.getGeneratorEffect(0) if src is not None else None
+        check("list_entry_takes_generator", g is not None and g.getDisplayName() == "Constant", str(g.getDisplayName() if g is not None else None))
+    # and the plus is still there, on the row that now has entries
+    inputs = row("Inputs")
+    report["list_buttons"] = {"names": sorted(c.objectName() for c in all_items() if c.objectName().startswith("listAdd_")),
+                              "inputs_id": inputs and inputs["id"],
+                              "rows": [(r["id"], r["kind"], r["label"], r["hidden"]) for r in rows() if r["label"] in ("Inputs", "Source 1", "Switch")]}
+    report["switch_group_row"] = inputs and {"listPath": inputs["listPath"], "adders": _adders(inputs["id"]),
+                                            "docks": len(backend().property("nativeDocks") or [])}
+    btn = find(object_name="listAdd_%s" % inputs["id"]) if inputs else None
+    if btn is not None:
+        QMetaObject.invokeMethod(clickable(btn), "click")
+
+
+def s_inputs7():
+    layer, eff = S["inputs"]["Sw"]
+    call("refreshNow")
+    call("refreshNow")
+    kids = [k.getUniqueName() for k in eff.param("Inputs").getParams()]
+    check("list_plus_adds_again", kids == ["Source 1", "Source 2"] and row("Source 2") is not None, str(kids))
+    _pick(S["inputs"]["Shader"][0])
+    _all_tabs()
+    _scroll_to("Uniform Parameters")
+
+
+def s_cap_inputs3():
+    layer, eff = S["inputs"]["Shader"]
+    call("refreshNow")
+    uni = row("Uniform Parameters")
+    add = _adders(uni["id"]) if uni else None
+    labels = [a["label"] for a in add["adders"]] if add else []
+    report["uniform_adders"] = add
+    check("uniform_types_offered", len(labels) >= 10 and "Float" in labels and "Color" in labels, str(labels))
+    it = _list_add(uni["id"]) if uni else None
+    if it is not None:
+        QMetaObject.invokeMethod(it, "run", Q_ARG("QVariant", "type:Float"))
+
+
+def s_inputs8():
+    layer, eff = S["inputs"]["Shader"]
+    call("refreshNow")
+    call("refreshNow")
+    kids = [(k.getUniqueName(), type(k).__name__) for k in eff.param("userParams").getParams()]
+    uni = row("Uniform Parameters")
+    below = [r for r in rows() if uni is not None and r["parent"] == uni["id"]]
+    report["uniform_kids"] = kids
+    check("uniform_added", len(kids) == 1 and uni is not None and uni["kind"] == "group" and len(below) == 1 and below[0]["kind"] == "value",
+          "%s | %s | %s" % (kids, uni and uni["kind"], [(r["label"], r["kind"], r["editor"]) for r in below]))
+
+
+def s_cap_inputs4():
+    capture("33_lists.png")
+    S["tl"].activeComposition = S["comp"]
+
+
 def s_multi_menu():
     """Round of 2026-12-05: an entry of the value menu chosen on one of several selected values
     runs on all of them."""
@@ -2464,7 +2728,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
          (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
-         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (500, s_docked), (1200, s_cap_docked), (300, s_finish)]
+         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 
 # AG_ONLY: run only the first five steps (scene, panel), the steps whose names start with one of
 # these prefixes (comma separated), and the last one

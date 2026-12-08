@@ -54,6 +54,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click, or press and drag along the bar, shows several at once). Several selected layers are edited together.
 - Keyframe button (press and drag down to set keyframes on several values), unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter. With several values selected, the entry runs on all of them.
+- A resizable code editor for the Shadertoy's source, fields with the layer list for values that point at a layer (the Transition's Before / After, Layer Image, Distance), and a plus that adds inputs to a Switch and uniform parameters to a Shadertoy.
 - Presets for layers and effects (also from a star on each generator's and modifier's own row), a colour picker, and custom tabs and parameters on compositions.
 - Tabs for every kind of object: a camera has Camera, Transform, Time; a light Light, Transform, Shadow, Environment, Time; a mesh Mesh, Transform, Material, Time; a media file Source, Video, Aspect.
 - Parenting: Reset Parent (follow no layer) and New Parent (follow another layer, chosen from a list or dragged onto the field). The layer stays where it is on screen and keeps its place in the Outliner's tree.

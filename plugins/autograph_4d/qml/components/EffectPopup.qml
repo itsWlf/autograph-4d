@@ -21,6 +21,7 @@ UICore.Popup {
     property QtObject backend: null
     property int rowId: -1
     property string kind: "mod"          // "gen" | "mod"
+    property string layerTitle: "Follow this layer"     // heading of the layer list in mode "parent"
     property string mode: "add"          // "add" | "applied" | "parent"
     property var info: ({})
     property var entries: []
@@ -373,7 +374,7 @@ UICore.Popup {
 
         UICore.Text {
             visible: pop.mode === "parent"
-            text: "Follow this layer"
+            text: pop.layerTitle
             font: UICore.Theme.panelTitleFont
         }
 
