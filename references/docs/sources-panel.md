@@ -276,3 +276,31 @@ native panel without a Sources panel). Used by `ol_backend._dragged_items`,
 `ap_backend._dragged_items` and `rq_backend.addProjectDrop` (which keeps its old guess as a
 second try). **Tested**: `externalDrag` leaves both selections alone, `items_for_drag` gives
 the item back (`test_sources.py`). **Not tested**: a real drag.
+
+## Stills into image sequences (2026-12-08, **tested**)
+
+The user: "There needs to be a way to import multiple image sequences more easily ... a right
+click option to convert an image to an image sequence (when possible)", "Also have it work on
+multi select". It rests on the finding above ("Image sequences through the API"): a reader
+whose `inputFile` gets one `#` per digit of the frame number becomes a sequence, in place.
+
+- `Backend._sequence_plan()` decides what qualifies: a source whose `inputFile` has an image
+  extension (`SEQUENCE_EXTENSIONS`) and no `#`, whose file name ends in digits before the
+  extension (`_FRAME_NUMBER`: the last run of digits), and whose folder holds at least one more
+  file of the same length with the same head and tail and digits in that place. The folder is
+  listed once per menu.
+- It takes the selection and the items inside selected folders. Of several stills of one
+  sequence it takes the first; a still whose pattern another project item already reads is left
+  out (otherwise a second go on the same selection turned frame 2 into a copy of the sequence:
+  seen in the test before this rule).
+- `toImageSequences()` sets `inputFile` with undo, in one macro. Layers that use the item keep
+  using it: it is the same project item. The item's name follows only when it was the file's
+  name (with or without extension), because Autograph names an imported sequence
+  "shot.####.png" and a name the user gave should stay.
+- After the change the panel's row shows the duration (3 frames at 24 fps: "00:00:00:03") where
+  it said "Still" (`sequence_named_and_read` in `test_sources.py`).
+- Not handled: frame numbers without padding (1, 2, ... 10: the files differ in length), a
+  number that is not the last thing before the extension (`shot_0001_final.png`), videos.
+- Not tried: a real right click, undo, an item imported through Autograph's own dialog (the
+  test imports with `importFootage`, which names the item "Footage"), very large folders.
+

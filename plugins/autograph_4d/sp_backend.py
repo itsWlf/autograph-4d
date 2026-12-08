@@ -92,6 +92,13 @@ def drag_bytes(pointers):
     return QByteArray(base64.b64encode(raw))
 
 
+# Stills into image sequences: the file types Autograph reads frame by frame, and a file name
+# that ends in a frame number (head, digits, extension).
+SEQUENCE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".tga", ".dpx", ".cin", ".bmp",
+                       ".hdr", ".sgi", ".rgb", ".jp2", ".j2k", ".webp", ".psd")
+_FRAME_NUMBER = re.compile(r"^(.*?)(\d+)(\.[^.]+)$")
+
+
 class _Item:
     """One project item as the panel sees it. ``uid`` is the row id (kept for the session),
     ``u`` the unique name, ``parent`` the unique name of its folder, ``up`` the item of the
@@ -1483,6 +1490,105 @@ class Backend(QObject):
 
     # ------------------------------------------------------------------ composition from EXR passes
 
+    # -- stills into image sequences
+
+    def _read_file(self, it):
+        """(reader, file path) of a source that reads a file; (None, "") for anything else."""
+        if it is None or it.folder or it.comp:
+            return None, ""
+        try:
+            pyitem = self._project_item(it)
+            eff = pyitem.getMainEffectInstance() if pyitem is not None else None
+            param = eff.param("inputFile") if eff is not None else None
+            path = str(param.getValues(Autograph.KeyFrame.InvalidTime)[0]) if param is not None else ""
+        except Exception:
+            return None, ""
+        return (eff, path) if path else (None, "")
+
+    def _still_file(self, it):
+        """(reader, file path) of a source that reads one image file; (None, "") for anything
+        else, a sequence included."""
+        eff, path = self._read_file(it)
+        if eff is None or "#" in path or os.path.splitext(path)[1].lower() not in SEQUENCE_EXTENSIONS:
+            return None, ""
+        return eff, path
+
+    def _sequence_plan(self):
+        """The selected stills that can become image sequences (the stills inside selected
+        folders too): [(item, reader, the sequence's path, how many frames are on the disk)].
+        A still qualifies when its file name ends in a frame number and the folder holds more
+        files that differ in that number only. Of several stills of one sequence only the first
+        is taken, and none when the project already has that sequence: the others would become
+        copies of it."""
+        items = []
+        for k in self._top_most(self._sel):
+            for x in (self._leaves(k.u) if k.folder else [k]):
+                if x not in items:
+                    items.append(x)
+        plan, listed = [], {}
+        seen = {os.path.normcase(os.path.normpath(p)) for p in (self._read_file(k)[1] for k in self._items.values()) if "#" in p}
+        for it in items:
+            eff, path = self._still_file(it)
+            if eff is None:
+                continue
+            folder, name = os.path.split(path)
+            m = _FRAME_NUMBER.match(name)
+            if m is None:
+                continue
+            head, digits, tail = m.group(1), m.group(2), m.group(3)
+            pattern = os.path.join(folder, head + "#" * len(digits) + tail)
+            key = os.path.normcase(os.path.normpath(pattern))
+            if key in seen:
+                continue
+            if folder not in listed:
+                try:
+                    listed[folder] = os.listdir(folder)
+                except OSError:
+                    listed[folder] = []
+            lo_head, lo_tail = head.lower(), tail.lower()
+            frames = sum(1 for n in listed[folder]
+                         if len(n) == len(name) and n.lower().startswith(lo_head) and n.lower().endswith(lo_tail)
+                         and n[len(head):len(head) + len(digits)].isdigit())
+            if frames < 2:
+                continue
+            seen.add(key)
+            plan.append((it, eff, pattern, frames))
+        return plan
+
+    @Slot(result=int)
+    def toImageSequences(self):
+        """Turn the selected stills into image sequences: each reader is pointed at its file
+        name with the frame number replaced by one "#" per digit, which is how Autograph writes
+        a sequence. The item keeps its place; when it was named after its file, the name gets
+        the "#"s too, as Autograph names an imported sequence. One undo step. Returns how many
+        were converted."""
+        plan = self._sequence_plan()
+        if not plan:
+            self.message.emit("None of the selected images is a frame of an image sequence.")
+            return 0
+        project = Autograph.app.getActiveProject()
+        done = []
+
+        def run():
+            for it, eff, pattern, _frames in plan:
+                old = os.path.basename(str(eff.param("inputFile").getValues(Autograph.KeyFrame.InvalidTime)[0]))
+                eff.param("inputFile").setValue(pattern, Autograph.KeyFrame.InvalidTime, 0, True)
+                new = os.path.basename(pattern)
+                pyitem = self._project_item(it)
+                if pyitem is not None:
+                    for was, now in ((old, new), (os.path.splitext(old)[0], os.path.splitext(new)[0])):
+                        if it.name == was:
+                            pyitem.setDisplayName(self._free_name(it.parent, now))
+                            break
+                done.append(it)
+        self._guard("to image sequences", self._macro, project, "Sources: convert to image sequences", run)
+        self._py_sig = None
+        self._poll()
+        if done:
+            self.message.emit("Converted 1 image to an image sequence." if len(done) == 1
+                              else "Converted %d images to image sequences." % len(done))
+        return len(done)
+
     def _passes(self, it):
         """The passes of an EXR source (the entries of its reader's "Output Part": the layers
         of a multi-layer file or the parts of a multi-part one); [] for anything else."""
@@ -1682,6 +1788,9 @@ class Backend(QObject):
                 add("compSel", "Composition from Selection")
             if len(sel) == 1 and len(self._passes(sel[0])) > 1:
                 add("compPasses", "Create Composition from Passes")
+            n_seq = len(self._sequence_plan())
+            if n_seq:
+                add("toSequence", "Convert to Image Sequence" if n_seq == 1 else "Convert to Image Sequences (%d)" % n_seq)
             sep()
             n_comp = len(self._selection_in_order(sources=False))
             if n_comp:
@@ -1723,6 +1832,8 @@ class Backend(QObject):
             self.compFromSelection()
         elif action == "compPasses":
             self.compFromPasses()
+        elif action == "toSequence":
+            self.toImageSequences()
         elif action == "renderQueue":
             self.addToRenderQueue()
         elif action == "duplicate":

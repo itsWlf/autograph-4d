@@ -90,6 +90,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - Make one composition per selected source or composition, one composition from the whole selection, or one from the passes of a multi-layer EXR. Add compositions to the render queue.
 - With several items selected, the composition button makes one composition from them (layers in the order of the rows) and the folder button puts them into a new folder; "Add to New Folder" is also in the right-click menu.
 - Import with the same kinds as the Project panel, image sequences included.
+- Right-click still images to turn them into the image sequences they are frames of, one or many at once.
 - Filters by name and type, and "Show Only This Folder" with back and forward.
 
 ### Presets

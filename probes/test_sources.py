@@ -1033,6 +1033,79 @@ def _hdr(title):
     return find(object_name="spHeader_" + title)
 
 
+def s_sequences1():
+    """Stills into image sequences: two sequences of three frames, one of them in a folder, a
+    lone numbered file and a second frame of the first sequence. Each is imported as one still."""
+    from PySide6.QtGui import QColor, QImage
+    proj = S["proj"]
+    media = os.path.join(OUT, "media", "seq")
+    os.makedirs(media, exist_ok=True)
+    names = ["walk.%04d.png" % i for i in (1, 2, 3)] + ["run_%02d.png" % i for i in (7, 8, 9)] + ["lonely.0001.png"]
+    for n in names:
+        img = QImage(96, 54, QImage.Format_RGB32)
+        img.fill(QColor("#335577"))
+        img.save(os.path.join(media, n))
+    folder = proj.createFolder(None, True)
+    folder.setDisplayName("Shots")
+    K.append(folder)
+    for n, parent, label in (("walk.0001.png", None, "walk.0001.png"), ("walk.0002.png", None, "walk.0002.png"),
+                             ("run_07.png", folder, "My Run"), ("lonely.0001.png", None, "lonely.0001.png")):
+        eff = proj.importFootage(os.path.join(media, n), False, parent, True)
+        eff.getProjectItem().setDisplayName(label)
+        K.append(eff)
+        S.setdefault("seq_effs", {})[label] = eff
+    S["seq_media"] = media
+
+
+def _input_file(label):
+    return str(S["seq_effs"][label].param("inputFile").getValues(INV)[0]).replace(os.sep, "/")
+
+
+def s_sequences2():
+    refresh(2)
+    b = backend()
+    media = S["seq_media"].replace(os.sep, "/")
+
+    def label_for(*picked):
+        call("clearSelection")
+        for i, n in enumerate(picked):
+            call("select", uid(n), i > 0, False)
+        entry = [dict(e) for e in call("itemMenu", uid(picked[0])) if dict(e)["id"] == "toSequence"]
+        return entry[0]["label"] if entry else ""
+    seen = {"one": label_for("walk.0001.png"), "lonely": label_for("lonely.0001.png"), "plain": label_for("Plate A.png"),
+            "comp": label_for("Main"), "many": label_for("walk.0001.png", "walk.0002.png", "Shots", "lonely.0001.png")}
+    check("sequence_menu", seen == {"one": "Convert to Image Sequence", "lonely": "", "plain": "", "comp": "",
+                                    "many": "Convert to Image Sequences (2)"}, str(seen))
+    # the whole selection at once: two frames of one sequence, a folder with another, a lone file
+    S["seq_messages"] = []
+    b.message.connect(S["seq_messages"].append)
+    n = call("toImageSequences")
+    files = {k: _input_file(k) for k in ("walk.0001.png", "walk.0002.png", "My Run", "lonely.0001.png")}
+    check("sequence_files", n == 2 and files == {"walk.0001.png": media + "/walk.####.png", "walk.0002.png": media + "/walk.0002.png",
+                                                 "My Run": media + "/run_##.png", "lonely.0001.png": media + "/lonely.0001.png"},
+          "%s %s" % (n, files))
+
+
+def s_sequences3():
+    if not (by_name("Shots") or {}).get("state", {}).get("expanded"):
+        call("toggleExpanded", uid("Shots"))
+    refresh(3)
+    b = backend()
+    names = [r["state"]["name"] for r in rows()]
+    cells = {r["state"]["name"]: dict(r["state"].get("cells") or {}) for r in rows()}
+    info = {k: (by_name(k) or {}).get("state", {}).get("info", "") for k in ("walk.####.png", "My Run", "walk.0002.png")}
+    check("sequence_named_and_read", "walk.####.png" in names and "walk.0001.png" not in names and "My Run" in names
+          and "00:00:00:03" in info["walk.####.png"] and "00:00:00:03" in info["My Run"] and "00:00:00:03" not in info["walk.0002.png"],
+          "%s | %s" % ([n for n in names if "walk" in n or "Run" in n], info))
+    check("sequence_message", any("2 images" in m for m in S.get("seq_messages", [])), str(S.get("seq_messages")))
+    # nothing left to convert in that selection (the second frame's sequence is in the project
+    # already); a second go changes nothing
+    again = call("toImageSequences")
+    check("sequence_only_once", again == 0 and _input_file("walk.0002.png").endswith("walk.0002.png"), str(again))
+    report["sequence_cells"] = {k: cells.get(k) for k in ("walk.####.png", "My Run")}
+    call("clearSelection")
+
+
 def s_columns1():
     """2026-12-05: the column titles are reordered by dragging; a right click opens a list
     with check marks that stays open."""
@@ -1155,7 +1228,7 @@ def s_scroll3():
 
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2500, s_ready), (500, s_tree), (1200, s_copy), (600, s_edit),
-         (900, s_cap), (600, s_mouse), (900, s_cap2), (1200, s_dropped), (900, s_removed), (900, s_exr_scene), (1500, s_menus), (1500, s_passes), (700, s_menu_click), (900, s_menu_sub), (700, s_menu_button), (500, s_ownership), (900, s_multi), (900, s_cap3), (500, s_columns1), (700, s_columns2), (700, s_columns3), (500, s_scroll1), (900, s_scroll2), (1500, s_scroll3), (1200, s_cap_docked), (400, s_finish)]
+         (900, s_cap), (600, s_mouse), (900, s_cap2), (1200, s_dropped), (900, s_removed), (900, s_exr_scene), (1500, s_menus), (1500, s_passes), (700, s_menu_click), (900, s_menu_sub), (700, s_menu_button), (500, s_ownership), (900, s_multi), (900, s_cap3), (500, s_sequences1), (1200, s_sequences2), (1500, s_sequences3), (500, s_columns1), (700, s_columns2), (700, s_columns3), (500, s_scroll1), (900, s_scroll2), (1500, s_scroll3), (1200, s_cap_docked), (400, s_finish)]
 
 
 # Optional: AG_REAL_EXR=<first frame of a real multi-layer EXR sequence> also runs "Create
