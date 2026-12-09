@@ -10,12 +10,13 @@ Design notes:
   read fixes the list's arity for the Param's current dimension mode.
 """
 import os
+import re
 import time
 import traceback
 
 import Autograph
-from PySide6.QtCore import (QAbstractListModel, QByteArray, QMetaObject, QModelIndex, QObject, Property, Qt,
-                            QTimer, QUrl, Q_ARG, Q_RETURN_ARG, Signal, Slot)
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QCoreApplication, QMetaObject, QModelIndex, QObject,
+                            Property, Qt, QTimer, QUrl, Q_ARG, Q_RETURN_ARG, Signal, Slot)
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlComponent
 
@@ -295,7 +296,53 @@ class RowModel(QAbstractListModel):
 
 
 _stack_kept = []
+_fresh_kept = {}        # kind of object -> one fresh instance, to read default values from
 _link_probe = []        # one layer outside any composition, offered to a Param to ask whether it links to layers
+
+# Autograph 2027.1 gave the list Params classes of their own, each with a call that adds an
+# entry. In 2027.0 they are plain Params and the panel adds through the Inspector's object
+# (NativeList.qml).
+LIST_CLASSES = {"ImageParamList", "UserParamList", "PinListParam"}
+# Built-in footage of Autograph 2027.1 that can feed an image input, by file extension.
+ASSET_IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".mp4", ".mov")
+ASSET_PREFIX = "asset:"     # id of a built-in asset in the generator popup's source list
+_SPACED = re.compile(r"(?<=[a-z])(?=[A-Z0-9])")
+
+
+def _list_adders(p):
+    """What can be added to a list Param through the scripting API (Autograph 2027.1):
+    [{id, label}], empty for anything else. The ids are read by Backend.listAdd."""
+    cls = _cls(p)
+    try:
+        if cls == "ImageParamList":
+            return [{"id": "api:image", "label": "Input"}]
+        if cls == "UserParamList":
+            return [{"id": "api:type:" + t, "label": _SPACED.sub(" ", t)} for t in p.getParamTypes()]
+        if cls == "PinListParam":
+            return [{"id": "api:pin:" + n, "label": n + " Pin"} for n in Autograph.PinParam.Type.__members__]
+    except Exception:
+        log("list: what can be added could not be read:" + NL + traceback.format_exc())
+    return []
+
+
+def _with_undo(fn, *args):
+    """Call a Curve edit with its undo step where Autograph has the flag (2027.1), else
+    without (2027.0, where these calls cannot be undone)."""
+    try:
+        return fn(*args, True)
+    except TypeError:
+        return fn(*args)
+
+
+def assets_dir():
+    """The folder of Autograph's built-in assets (2027.1), or "" when there is none."""
+    path = os.path.normpath(os.path.join(QCoreApplication.applicationDirPath(), "..", "resources", "BuiltinAssets"))
+    return path if os.path.isdir(path) else ""
+
+
+def _same_file(a, b):
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
 
 
 def refresh_stack(comp):
@@ -1222,6 +1269,13 @@ class Backend(QObject):
         link ("...Link", "link0") or labelled as a layer ("Layer", "Before Layer Reference",
         "Layer/Path/Transform A")."""
         try:
+            p.getLinkedLayer()      # 2027.1: a Param that is no link raises TypeError
+            return True
+        except TypeError:
+            return False
+        except AttributeError:
+            pass                    # 2027.0: no such call, so by name and by asking
+        try:
             if "link" not in p.getUniqueName().lower() and "layer" not in (p.getDisplayName() or "").lower():
                 return False
             # not one of the targets: a layer cannot be linked to itself. With no other layer
@@ -1246,7 +1300,7 @@ class Backend(QObject):
                 continue
             text = ""
             try:
-                g = p.getGeneratorEffect(0)
+                g = p.getLinkedLayer() if hasattr(p, "getLinkedLayer") else p.getGeneratorEffect(0)
                 if _alive(g):
                     text = g.getDisplayName()
                     if isinstance(g, Autograph.LayerBase):
@@ -1271,6 +1325,12 @@ class Backend(QObject):
             own = len(params) > 1 and self._begin_macro("Link %s" % row.static.get("label", "layer"))
             try:
                 for p in params:
+                    if hasattr(p, "setLinkedLayer"):
+                        try:
+                            p.setLinkedLayer(layer, True)
+                        except ValueError:      # a layer this link does not take
+                            refused.append(p)
+                        continue
                     if layer is not None and not p.canSetGeneratorEffect(layer, 0):
                         refused.append(p)
                         continue
@@ -1301,10 +1361,41 @@ class Backend(QObject):
         """Remember a code editor's height (kept in the workspace)."""
         self._code_heights[str(key)] = max(CODE_HEIGHT_MIN, min(CODE_HEIGHT_MAX, float(height)))
 
+    @Slot(int, str, result=bool)
+    def listAdd(self, rid, what):
+        """The plus of a list row: add an entry through the scripting API (Autograph 2027.1;
+        ``what`` is an id of _list_adders). One undo step. Returns whether it was added."""
+        row = self._rows_by_id.get(int(rid))
+        params = [p for p in (row.params if row is not None else []) if _alive(p)]
+        what = str(what)
+        done = [0]
+
+        def run():
+            own = self._begin_macro("Add to %s" % row.static.get("label", "list"))
+            try:
+                for p in params:
+                    if what == "api:image":
+                        p.createAndAddParam("", True)
+                    elif what.startswith("api:type:"):
+                        p.createAndAddParam(what[len("api:type:"):], "", True)
+                    elif what.startswith("api:pin:"):
+                        p.addPin(getattr(Autograph.PinParam.Type, what[len("api:pin:"):]), -1, True)
+                    else:
+                        continue
+                    done[0] += 1
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard("listAdd", run)
+        if done[0]:
+            self.listChanged()
+        return bool(done[0])
+
     @Slot()
     def listChanged(self):
-        """Something was added to a list Param through Autograph's own object (NativeList.qml):
-        build the rows again, and look the Inspector's items up again, which it rebuilds.
+        """Something was added to a list Param (listAdd, or NativeList.qml through Autograph's
+        own object): build the rows again, and look the Inspector's items up again, which it
+        rebuilds.
 
         Autograph selects the new entry in the Timeline, and the Inspector then shows that
         entry instead of the layer, so the plus (which needs the Inspector's object of the
@@ -1322,6 +1413,19 @@ class Backend(QObject):
         self._native_at = time.monotonic() + 0.25
         self._structural_edit()
         self._poll()
+
+    def _dim_labels(self, p, name, label, nd, parent_class):
+        """The letters in front of a Param's fields. Autograph 2027.1 tells its own labels
+        ("x" "y", "Width" "Height", "R" "G" "B" "A"): they are used as one capital each, which
+        is what the fields have room for. Otherwise, and in 2027.0, the guess of ap_hints."""
+        if nd > 1:
+            try:
+                got = [str(x).strip() for x in p.getDimensionLabels()]
+                if len(got) == nd and all(got):
+                    return [g[:1].upper() for g in got]
+            except Exception:
+                pass
+        return hints.dim_labels(name, label, nd, parent_class)
 
     def _slot_type(self, param, mode):
         """EffectType name of the generators/modifiers that fit this Param in its current mode."""
@@ -1368,15 +1472,20 @@ class Backend(QObject):
         if not kids and not slot:
             # listPath: for a Param that is a list (a Switch's inputs, uniform parameters, warp
             # pins) the row gets a plus that adds through Autograph's own object (NativeList.qml)
+            adders = _list_adders(p)
             row = self._new_row(rows, "info", depth, parent, key, {
-                "label": label, "text": "Edit in the Inspector", "nativePath": steps or [],
+                "label": label, "text": "Empty: add with the plus" if adders else "Edit in the Inspector",
+                "nativePath": steps or [], "listApi": adders,
                 "listPath": (steps or []) if cls == "Param" else []})
             row.params = [p]
             return
         static = {"label": label, "canGen": slot, "canMod": slot,
                   "slotType": _dtype(p) if slot else "", "nd": 1,
                   "defaultCollapsed": depth > 0}
-        if cls == "Param" and not slot:
+        if cls in LIST_CLASSES:
+            static["listApi"] = _list_adders(p)
+            static["defaultCollapsed"] = False
+        elif cls == "Param" and not slot:
             # a list that has entries: they are the rows below; the plus adds more
             static["listPath"] = self._native_steps(parent, p) or []
             static["defaultCollapsed"] = False
@@ -1505,7 +1614,7 @@ class Backend(QObject):
         if cls in NUMERIC_CLASSES:
             static["editor"] = "num"
             static.update(hints.numeric_hint(name, parent_class, nd))
-            static["dimLabels"] = hints.dim_labels(name, label, nd, parent_class)
+            static["dimLabels"] = self._dim_labels(p, name, label, nd, parent_class)
             static["isColor"] = hints.is_color(name, label, nd)
         elif cls == "BoolParamBase":
             static["editor"] = "bool"
@@ -2685,7 +2794,7 @@ class Backend(QObject):
                         curve = p.getCurve(d)
                         if on_key:
                             if curve.hasKeyFrameAtTime(t):
-                                curve.removeKeyFrame(t)   # the Curve API has no undo flag
+                                _with_undo(curve.removeKeyFrame, t)
                         elif not curve.hasKeyFrameAtTime(t):
                             p.setValue(curve.getValueAtTime(t), t, d, True)
             finally:
@@ -2771,15 +2880,19 @@ class Backend(QObject):
             key = (kind, path)
             if key in self._defaults:
                 return self._defaults[key]
-            fresh = None
-            if is_item:
+            # One fresh object per kind, kept for the session: an object made here and let go
+            # at once has crashed Autograph 2027.1.
+            fresh = _fresh_kept.get(kind)
+            if fresh is None and is_item:
                 fresh = type(eff)()
-            else:
-                for cid in self._catalog.ids_named(eff.getDisplayName()):
+            elif fresh is None:
+                for cid in self._class_ids(eff):
                     cand = make_effect(cid)
                     if cand is not None and cand.dataType == eff.dataType and cand.dataTypeArity == eff.dataTypeArity:
                         fresh = cand
                         break
+            if fresh is not None:
+                _fresh_kept[kind] = fresh
             vals = None
             if fresh is not None:
                 q = _resolve(fresh, path)
@@ -2968,14 +3081,14 @@ class Backend(QObject):
             elif arg in ("prevkey", "nextkey"):
                 self.gotoKey(rid, -1 if arg == "prevkey" else 1)
             elif arg == "clearanim":
-                # Curve.clear has no undo flag; the value at the current time is kept.
+                # The value at the current time is kept.
                 for q in self._each_slot_param(row):
                     t = self._ptime(q)
                     for d in self._dims(row, q):
                         curve = q.getCurve(d)
                         if curve.getKeyFrameCount() > 0:
                             v = curve.getValueAtTime(t)
-                            curve.clear()
+                            _with_undo(curve.clear)
                             q.setValue(v, INV, d, True)
             elif arg == "copy":
                 stored = list(row.state.get("stored") or [])
@@ -3414,8 +3527,47 @@ class Backend(QObject):
                 out.append({"id": item.getUniqueName(), "name": item.getDisplayName(),
                             "icon": icons + ("Composition" if is_comp else "Video")})
             out.sort(key=lambda e: e["name"].lower())
+            out.extend(self._asset_sources())
         self._guard("projectSources", run)
         return out
+
+    def _asset_sources(self):
+        """Autograph's built-in footage (2027.1) for the generator popup's source list: the
+        files of its assets folder that are pictures or films, marked ``asset`` so that the
+        popup lists them below the project's own sources, under a heading that folds."""
+        base = assets_dir()
+        out = []
+        if base:
+            for name in sorted(os.listdir(base), key=str.lower):
+                stem, ext = os.path.splitext(name)
+                if ext.lower() in ASSET_IMAGE_TYPES:
+                    film = ext.lower() in (".mp4", ".mov")
+                    out.append({"id": ASSET_PREFIX + name, "name": stem.replace("_", " "), "asset": True,
+                                "icon": MEDIA_ICONS + ("Video" if film else "Raster_Still_Image")})
+        return out
+
+    def _asset_item(self, name):
+        """The project item of a built-in asset: the one that already reads that file, else
+        the file is imported (into the project's root, as one undo step with what follows)."""
+        base = assets_dir()
+        path = os.path.join(base, os.path.basename(name)) if base else ""
+        if not path or not os.path.isfile(path):
+            return None
+        project = self._project()
+        for item in project.getAllProjectItems():
+            try:
+                if item.getFilePath() and _same_file(item.getFilePath(), path):
+                    return item
+            except Exception:
+                continue
+        eff = project.importFootage(path, False, None, True)
+        item = eff.getProjectItem() if eff is not None else None
+        if item is not None:
+            try:
+                item.setDisplayName(os.path.splitext(os.path.basename(path))[0].replace("_", " "))
+            except Exception:
+                pass
+        return item
 
     def _dropped_layer(self):
         """The layer a drop on a slot button brings: what the Outliner said it drags, else
@@ -3636,6 +3788,16 @@ class Backend(QObject):
             return {"item": item.getUniqueName() if item is not None else "", "name": g.getDisplayName()}
         return self._snap_effect(g, depth + 1)
 
+    def _class_ids(self, eff):
+        """The class IDs to make an effect like this one again: its own (Autograph 2027.1 tells
+        it), then, as before, the classes that carry its name."""
+        ids = []
+        try:
+            ids.append(eff.getClassID())
+        except Exception:
+            pass
+        return ids + [c for c in self._catalog.ids_named(eff.getDisplayName()) if c not in ids]
+
     def _snap_effect(self, eff, depth=0):
         """A snapshot of an object for a preset: for each of its Params the values at the
         current time, the dimension mode, and what sits on its slots (a generator and the
@@ -3643,7 +3805,7 @@ class Backend(QObject):
         kept."""
         snap = {"name": eff.getDisplayName(), "cls": _cls(eff), "params": []}
         if not isinstance(eff, (Autograph.LayerBase, Autograph.Composition)):
-            snap.update(dtype=eff.dataType.name, arity=int(eff.dataTypeArity), classIds=self._catalog.ids_named(eff.getDisplayName()))
+            snap.update(dtype=eff.dataType.name, arity=int(eff.dataTypeArity), classIds=self._class_ids(eff))
         if depth > MAX_EFFECT_DEPTH:
             return snap
         for path, p in self._walk_params(eff):
@@ -4310,18 +4472,22 @@ class Backend(QObject):
     @Slot(int, int, str)
     def setGeneratorFromItem(self, rid, dim, item_name):
         """Make a project item (footage, a composition) the source of the row's value, in every
-        target."""
+        target. A name that starts with ASSET_PREFIX is one of Autograph's built-in assets: it
+        is imported first when the project does not have it yet."""
         row = self._rows_by_id.get(rid)
         if self._slot_param(row) is None:
             return
         dim = self._dim(row, dim)
 
         def run():
-            item = self._project().getItemByName(item_name)
-            if item is None:
-                return
             own = self._begin_macro("Set source")
             try:
+                if str(item_name).startswith(ASSET_PREFIX):
+                    item = self._asset_item(str(item_name)[len(ASSET_PREFIX):])
+                else:
+                    item = self._project().getItemByName(item_name)
+                if item is None:
+                    return
                 for p in self._each_slot_param(row):
                     p.setGeneratorEffect(item, dim, True)
             finally:
@@ -4533,7 +4699,7 @@ class Backend(QObject):
             "label": p.getDisplayName() or p.getUniqueName(),
             "icon": APP_ICONS + icon,
             "canGen": True, "canMod": True, "nd": nd, "leaf": nd > 1,
-            "dimLabels": hints.dim_labels(p.getUniqueName(), p.getDisplayName(), nd, "")}, True)
+            "dimLabels": self._dim_labels(p, p.getUniqueName(), p.getDisplayName(), nd, "")}, True)
         row.params = [p]
         row.sig = self._slot_signature(p, nd)
         self._tree_modifiers(rows, row, p, depth + 1, key)

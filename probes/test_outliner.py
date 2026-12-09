@@ -24,7 +24,7 @@ INV = Autograph.KeyFrame.InvalidTime
 
 report = {"steps": [], "errors": [], "checks": {}}
 K = []
-S = {}
+S = {"v2027_1": Autograph.VERSION >= 20270100}
 
 
 def flush():
@@ -867,7 +867,8 @@ def s_mouse():
     subs = {e["label"]: [x["label"] for x in e["sub"]] for e in entries if e.get("sub")}
     check("add_menu_order", tops == ["Null (Empty Layer)", "Adjustment Layer", "Adjustment Layer (Infinite)", "Shapes", "Shape", "Text", "Generator",
                                      "Layer Image", "Utility", "Camera", "3D Asset", "Material", "Light", "Mesh"], str(tops))
-    check("add_menu_groups", subs.get("Shape") == ["Constant", "Gradient", "Circle", "Polygon", "Grid", "Noise"]
+    check("add_menu_groups", subs.get("Shape") in (["Constant", "Gradient", "Circle", "Polygon", "Grid", "Noise"],      # Autograph 2027.0
+                                              ["Constant", "Gradient", "Mesh Gradient", "Circle", "Polygon", "Grid", "Checkerboard", "Noise"])
           and subs.get("Generator") == ["Cloner", "Shadertoy", "Audio Spectrum Height-Map"]
           and subs.get("Utility") == ["Switch", "Image/Video Reader", "Transform To Vectors", "Transition"]
           and subs.get("Light") == ["Point", "Directional", "Dome Light", "Sun", "Spot"]
@@ -1361,7 +1362,9 @@ def s_scroll3():
     hidden = [r["name"] for r in layers() if r["visible"] is False]
     fit = int(lst.height() / max(1.0, lst.property("contentHeight") / max(1, len(layers()))))
     check("scroll_overflow", lst.property("contentHeight") > lst.height() + 100, str(report["scroll_list"]))
-    check("switch_drag_scrolls", y1 > S["scroll_y0"] + 50, "contentY %s -> %s" % (S["scroll_y0"], y1))
+    # (how far it gets in the time of this step depends on how fast Autograph hides the layers
+    # passed: 2027.1 is slower at that than 2027.0, so only that it scrolls is asked)
+    check("switch_drag_scrolls", y1 > S["scroll_y0"] + 20, "contentY %s -> %s" % (S["scroll_y0"], y1))
     check("switch_drag_reaches_scrolled_rows", len(hidden) > fit + 2 and hidden == S["scroll_names"][:len(hidden)],
           "%d hidden, %d fit in the list; %s" % (len(hidden), fit, hidden[-3:]))
     for r in layers():
@@ -1442,8 +1445,11 @@ def s_layer_menu():
     entries = qml("layerMenuJson", uid(name))
     report["layer_menu"] = [(e["id"], e["label"], [x["label"] for x in e.get("sub") or []]) for e in entries]
     tops = [e["label"] for e in entries if not e["sep"]]
-    check("layer_menu_order", tops == ["Edit", "Sub-Composition From Selection", "Actions", "Switches", "Timeline", "Toggles", "Filter", "Supersampling",
-                                       "Retiming", "Motion-Blur", "Mode", "Add Tracker", "Save as Layer Preset…", "Rename"], str(tops))
+    # (Markers: a list of Autograph 2027.1, which the Outliner passes on as it is)
+    check("layer_menu_order", [t for t in tops if t != "Markers"] == ["Edit", "Sub-Composition From Selection", "Actions", "Switches", "Timeline", "Toggles",
+                                                                     "Filter", "Supersampling", "Retiming", "Motion-Blur", "Mode", "Add Tracker",
+                                                                     "Save as Layer Preset…", "Rename"]
+          and (S["v2027_1"] is False or tops.index("Markers") == tops.index("Add Tracker") + 1), str(tops))
     labels = lambda g: [x["label"] for x in sub_of(entries, g) if not x["sep"]]     # noqa: E731
     check("layer_menu_edit", labels("Edit") == ["Copy", "Paste", "Paste (Shared)", "Duplicate", "Duplicate (Shared)", "Unshare", "Reset To Default", "Remove"]
           and entry_of(entries, "Edit", "Remove")["id"] == "remove", str(sub_of(entries, "Edit")))

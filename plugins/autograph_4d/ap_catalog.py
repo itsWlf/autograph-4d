@@ -113,27 +113,36 @@ class Catalog(QObject):
         return [cid for cid, n in self._names.items() if n and n == name]
 
     def make_like(self, kind, name, et_name, arity, hints=()):
-        """A new effect with this UI name, data type and arity, or None. An instance does not
-        tell its class ID, so the class is found by name: among ``hints`` and the names
-        resolved so far, else by constructing the classes of that data type until one fits
-        (slow once; what it learns stays in the name cache)."""
-        def fits(cid):
+        """A new effect with this UI name, data type and arity, or None. ``hints`` are class
+        IDs to try first: since Autograph 2027.1 an instance tells its own (Effect.getClassID),
+        which is then the first of them. Before that the class is found by name: among the
+        names resolved so far, else by constructing the classes of that data type until one
+        fits (slow once; what it learns stays in the name cache)."""
+        def fits(cid, renamed=False):
             """The effect of class cid when it is the wanted one (same name, data type and
-            arity), else None."""
+            arity), else None. ``renamed``: the class is known to be the right one, so an
+            instance the user gave a name of its own counts too, and the new one gets that
+            name."""
             eff = make_effect(cid)
             try:
-                if (eff is not None and eff.getDisplayName() == name and eff.dataType.name == et_name
-                        and int(eff.dataTypeArity) == int(arity)):
+                if eff is None or eff.dataType.name != et_name or int(eff.dataTypeArity) != int(arity):
+                    return None
+                if eff.getDisplayName() == name:
+                    return eff
+                if renamed and name:
+                    eff.setDisplayName(name)
                     return eff
             except Exception:
                 pass
             return None
 
         tried = set()
-        for cid in list(hints) + self.ids_named(name):
+        hints = list(hints)
+        for cid in hints + self.ids_named(name):
             if cid not in tried:
                 tried.add(cid)
-                eff = fits(cid)
+                # the first hint is the instance's own class ID where Autograph tells it (2027.1)
+                eff = fits(cid, renamed=bool(hints) and cid == hints[0])
                 if eff is not None:
                     return eff
         _key, ids = self._ids(kind, et_name)

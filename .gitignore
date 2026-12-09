@@ -40,6 +40,7 @@
 !/tools/run-all-factory.ps1
 !/tools/set-test-env.ps1
 !/tools/test-*.ps1
+!/tools/read-minidump.py
 
 # never, wherever they turn up
 __pycache__/

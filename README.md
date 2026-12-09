@@ -18,7 +18,7 @@ It is in active development: the panels are usable, but expect rough edges, and 
 
 ## Requirements
 
-- Maxon Autograph 2027. It was built and tested with 2027.0.0 on Windows 11. Later versions and macOS have not been tried.
+- Maxon Autograph 2027. It was built with 2027.0 and is tested with 2027.0 and 2027.1 on Windows 11 (on 2027.1 it uses that version's newer scripting calls, and lists its built-in footage). macOS has not been tried.
 - Autograph 2026 is not supported: it lacks parts of the scripting API the panels are built on. Installed there, the plugin adds no panels and says so in its log.
 - Nothing else to install: the plugin uses the Python and PySide6 that ship with Autograph.
 

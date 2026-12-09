@@ -1923,6 +1923,40 @@ def s_share4():
           "%s: %s %s" % (b.property("targetKind"), val["label"] if val else None, m))
 
 
+def s_assets():
+    """Autograph 2027.1's built-in footage in the generator popup's source list: below the
+    project's own sources; choosing one imports it once and makes it the source."""
+    layer = S["inputs"]["Shader"][0]
+    src = row("Source", "group")
+    srcs = [dict(x) for x in call("projectSources", src["id"])] if src else []
+    assets = [s for s in srcs if s.get("asset")]
+    report["default_footage"] = [s["name"] for s in assets]
+    if Autograph.VERSION < 20270100:
+        check("default_footage", not assets, str(assets))
+        return
+    if not assets:
+        check("default_footage", False, "none listed")
+        return
+    at = srcs.index(assets[0])
+    below = at > 0 and not any(s.get("asset") for s in srcs[:at]) and all(s.get("asset") for s in srcs[at:])
+    proj = Autograph.app.getActiveProject()
+    count = lambda: len(proj.getAllProjectItems())      # noqa: E731
+    n0 = count()
+    call("setGeneratorFromItem", src["id"], 0, assets[0]["id"])
+    call("refreshNow")
+    n1 = count()
+    call("setGeneratorFromItem", src["id"], 0, assets[0]["id"])
+    call("refreshNow")
+    n2 = count()
+    items = proj.getAllProjectItems()
+    K.extend(items)
+    made = [i for i in items if i.getDisplayName() == assets[0]["name"] and os.path.basename(i.getFilePath()) == assets[0]["id"].split(":", 1)[1]]
+    g = layer.param("source").getGeneratorEffect(0)
+    K.append(g)
+    check("default_footage", len(assets) >= 5 and below and n1 == n0 + 1 and n2 == n1 and len(made) == 1 and g is not None,
+          "%d assets, below the project's %s, items %d -> %d -> %d, item %s, source %s" % (len(assets), below, n0, n1, n2, [i.getDisplayName() for i in made], g))
+
+
 def s_docked():
     root = find(object_name="attributesPanelRoot")
     for child in root.findChildren(QObject):
@@ -2472,7 +2506,9 @@ def s_inputs5():
     report["switch_inputs_row"] = inputs and {k: inputs[k] for k in ("kind", "listPath", "nativePath")}
     add = _adders(inputs["id"]) if inputs else None
     report["switch_adders"] = add
-    check("list_plus_offered", inputs is not None and inputs["kind"] == "info" and bool(inputs["listPath"])
+    # (Autograph 2027.1 adds through the scripting API; before that through the Inspector, by listPath)
+    by_api = bool(add and add["adders"] and add["adders"][0]["id"].startswith("api:"))
+    check("list_plus_offered", inputs is not None and inputs["kind"] == "info" and (bool(inputs["listPath"]) or by_api)
           and add is not None and [a["label"] for a in add["adders"]] == ["Input"], "%s | %s" % (report["switch_inputs_row"], add))
     btn = find(object_name="listAdd_%s" % inputs["id"]) if inputs else None
     if btn is not None:
@@ -2528,7 +2564,7 @@ def s_cap_inputs3():
     check("uniform_types_offered", len(labels) >= 10 and "Float" in labels and "Color" in labels, str(labels))
     it = _list_add(uni["id"]) if uni else None
     if it is not None:
-        QMetaObject.invokeMethod(it, "run", Q_ARG("QVariant", "type:Float"))
+        QMetaObject.invokeMethod(it, "run", Q_ARG("QVariant", next((a["id"] for a in add["adders"] if a["label"] == "Float"), "type:Float")))
 
 
 def s_inputs8():
@@ -2787,7 +2823,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
          (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (500, s_share5), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
-         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
+         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 
 # AG_ONLY: run only the first five steps (scene, panel), the steps whose names start with one of
 # these prefixes (comma separated), and the last one

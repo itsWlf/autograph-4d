@@ -227,7 +227,7 @@ Rectangle {
     readonly property var addPlan: [
         "newEmptyLayer", ["newAdjustmentLayer", 0], ["newAdjustmentLayer", 1], "-",
         addGenPrefix + "ShapeLayerRenderEffect",
-        { label: "Shape", items: ["ConstantGenerator", "GradientGenerator", "CircleGenerator", "PolygonGenerator", "GridGenerator", "NoiseGenerator"] },
+        { label: "Shape", items: ["ConstantGenerator", "GradientGenerator", "MeshGradientGenerator", "CircleGenerator", "PolygonGenerator", "GridGenerator", "CheckerboardGenerator", "NoiseGenerator"] },
         addGenPrefix + "Designer",
         { label: "Generator", items: ["Instancer", "ShadertoyGenerator", "SpectrumToImageGenerator"] },
         addGenPrefix + "GetLayerImageGenerator",

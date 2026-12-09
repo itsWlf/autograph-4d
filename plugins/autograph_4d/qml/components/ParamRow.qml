@@ -320,6 +320,7 @@ Item {
                 }
                 ListAdd {
                     listPath: d.row.listPath ? d.row.listPath : []
+                    api: d.row.listApi ? d.row.listApi : []
                 }
                 SlotButtons {
                     visible: !!d.row.canGen || !!d.row.canMod
@@ -336,7 +337,11 @@ Item {
     component ListAdd: Item {
         id: la
         property var listPath: []
-        readonly property int count: nl.adders.length
+        // What the scripting API can add to this list (Autograph 2027.1): then the Inspector
+        // is not needed. Otherwise what NativeList finds on the Inspector's object.
+        property var api: []
+        readonly property var adders: api.length > 0 ? api : nl.adders
+        readonly property int count: adders.length
         visible: count > 0
         implicitWidth: 22 * d.u
         implicitHeight: 22 * d.u
@@ -349,27 +354,31 @@ Item {
         }
         // Add one entry (ids as NativeList gives them); the backend then builds the rows again.
         function run(id) {
-            if (nl.add(id))
+            if (("" + id).indexOf("api:") === 0) {
+                if (!d.backend.listAdd(d.row.id, id))
+                    d.backend.message("This could not be added.")
+            } else if (nl.add(id)) {
                 d.backend.listChanged()
-            else if (d.backend)
+            } else if (d.backend) {
                 d.backend.message("This could not be added" + (nl.problem ? ": " + nl.problem : "."))
+            }
         }
         // Test hook: what the plus offers, as JSON.
-        function addersJson() { return JSON.stringify({ adders: nl.adders, problem: nl.problem }) }
+        function addersJson() { return JSON.stringify({ adders: la.adders, problem: la.api.length > 0 ? "" : nl.problem }) }
         IconBtn {
             id: addBtn
             objectName: "listAdd_" + (d.row ? d.row.id : "")
             anchors.fill: parent
             iconPath: "Params/Add_Element"
-            tip: la.count === 1 ? "Add: " + nl.adders[0].label : "Add to this list"
+            tip: la.count === 1 ? "Add: " + la.adders[0].label : "Add to this list"
             onClicked: {
                 if (la.count === 1) {
-                    la.run(nl.adders[0].id)
+                    la.run(la.adders[0].id)
                     return
                 }
                 var entries = []
-                for (var i = 0; i < nl.adders.length; ++i)
-                    entries.push({ label: nl.adders[i].label, arg: nl.adders[i].id, enabled: true, sep: false })
+                for (var i = 0; i < la.adders.length; ++i)
+                    entries.push({ label: la.adders[i].label, arg: la.adders[i].id, enabled: true, sep: false })
                 d.panel.openListMenu(addBtn, entries, function(id) { la.run(id) })
             }
         }
@@ -457,6 +466,7 @@ Item {
                 ListAdd {
                     id: infoAdd
                     listPath: d.row.listPath ? d.row.listPath : []
+                    api: d.row.listApi ? d.row.listApi : []
                     Layout.rightMargin: 6 * d.u
                 }
             }

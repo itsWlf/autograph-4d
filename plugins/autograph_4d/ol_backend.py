@@ -49,6 +49,14 @@ FLAGS = {"visible": "visible", "solo": "solo", "locked": "locked", "threeD": "en
 # names are entryIDs of the Timeline's own layer menu, which components/OlNativeMenu.qml reads:
 # its sub-menus are edit, actions, switches ("Options"), retimingMenu, modesMenu, motionBlur,
 # filterMenu, superSamplingMenu, addTrackerMenu. Backend.layerMenuNative lays them out.
+def _move_key(curve, old, new):
+    """Move a keyframe, as an undo step where Autograph has the flag for it (2027.1)."""
+    try:
+        return curve.moveKeyFrame(old, new, True)
+    except TypeError:
+        return curve.moveKeyFrame(old, new)
+
+
 LM_EDIT = ["copy", "paste", "pasteShared", "duplicate", "duplicateShared", "unshare", "reset", "remove"]
 LM_ACTIONS = ["resetTimeOffset", "moveLayersUp", "moveLayersDown", "reverseLayers", "createLayerGroupFromSelection",
               "removeMask", "maskFromActive", "parentFromActive", "followActiveTrack"]
@@ -191,6 +199,7 @@ class Backend(QObject):
         self._keep = []             # layers made from layer presets, kept referenced: a collected wrapper of an object Autograph still uses crashes it
         self._timeline_item = None  # the Timeline's QML item (drops from the Project panel)
         self._history = []          # composition ids to go back to (double click on a composition layer)
+        self._menu_unknown = ()     # entries of Autograph's layer menu the plan did not name, as last logged
         self._snap_time = NO_SNAP   # comp time a Shift-drag of a strip is snapped to (NO_SNAP: none)
         self._ext_drop = None       # (layer names before, target uid, where, last poll tick) of a
         #                             drop from the Project panel whose new layers are still to be placed
@@ -2144,6 +2153,10 @@ class Backend(QObject):
         label, icon = info("actions")
         items = some("actions", LM_ACTIONS)
         line(items)
+        # Autograph 2027.1 has an Unparent of its own here; the Outliner's keeps the tree places
+        native_unparent = kids("actions").get("unparent")
+        if native_unparent is not None:
+            used.add(native_unparent["path"])
         if L.parent is not None or many:
             items.append(entry("unparent", "Unparent", ICONS + "Timeline/Parenting"))
         if L.kids:
@@ -2162,20 +2175,29 @@ class Backend(QObject):
         group("toggles", "Toggles", "", items)
         for gid in LM_WHOLE:
             native_group(gid)
-        # what Autograph offers and this plan does not name (a later version)
+        # What Autograph offers and this plan does not name (a later version): a list of its
+        # own stays a list (2027.1: Markers), single entries go to "More".
         rest = []
+        unknown = []
         for e in native:
             if e["path"] in used or not e.get("eid") or e["eid"] == "rename":
                 continue
-            if not e.get("kids"):
+            unknown.append(e["eid"])
+            if e.get("kids"):
+                native_group(e["eid"])
+            else:
                 rest.append(leaf(e))
         for e in native:
             for k in e.get("kids") or []:
                 if k["path"] not in used and k.get("eid"):
+                    unknown.append("%s/%s" % (e.get("eid"), k["eid"]))
                     x = leaf(k)
                     x["label"] = "%s: %s" % (e["label"], x["label"])
                     rest.append(x)
         group("more", "More", "", rest)
+        if unknown and tuple(unknown) != self._menu_unknown:
+            self._menu_unknown = tuple(unknown)     # said once, not at every right click
+            log("layer menu: entries of Autograph that the Outliner's plan does not name: %s" % ", ".join(unknown))
         line(out)
         out.append(entry("savePreset", "Save as Layer Preset…", ICONS + "Panels/Presets/Add_Presets"))
         rename = top.get("rename") or {}
@@ -2356,7 +2378,7 @@ class Backend(QObject):
         new_local = (new - it["a"]) / scale
         cur = it[key + "_now"]
         if abs(new_local - cur) > 1e-9:
-            if curve.moveKeyFrame(cur, new_local):
+            if _move_key(curve, cur, new_local):
                 it[key + "_now"] = new_local
 
     @Slot()
@@ -2386,6 +2408,12 @@ class Backend(QObject):
         rows = {r.id: r for r in self._rows.rows if r.kind == "key"}
         locked = False
         moved = set()
+        macro = False
+        try:
+            self._project.beginUndoMacro("Outliner: move keyframes")
+            macro = True
+        except Exception:
+            pass
         # the far end first, so that a keyframe never lands on one that has yet to move
         for krid, t in sorted(targets, key=lambda k: k[1], reverse=dt > 0):
             row = rows.get(krid)
@@ -2407,9 +2435,11 @@ class Backend(QObject):
                         break
                     for k in list(curve.getKeyFrames()):
                         if abs(L.a + scale * float(k.time) - t) < 2e-5:
-                            curve.moveKeyFrame(float(k.time), (t + dt - L.a) / scale)
+                            _move_key(curve, float(k.time), (t + dt - L.a) / scale)
             self._guard("moveKey", run)
             moved.add((krid, round(t + dt, 5)))
+        if macro:
+            self._guard("moveKey", self._project.endUndoMacro)
         if locked:
             self.message.emit("Keyframes of locked layers cannot be moved. Unlock them first.")
         if dragged in self._key_sel:

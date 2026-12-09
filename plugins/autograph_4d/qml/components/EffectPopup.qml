@@ -33,6 +33,9 @@ UICore.Popup {
     property int slotDim: 0
     property string filter: ""
     property string sourceFilter: ""
+    // Autograph's built-in footage sits below the project's sources, under a heading that folds.
+    property bool assetsOpen: true
+    readonly property string assetsHeading: "Default Footage"
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
 
     readonly property bool isGen: kind === "gen"
@@ -50,6 +53,23 @@ UICore.Popup {
         if (f === "")
             return list
         return list.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
+    }
+
+    // The source list: the project's own sources, then the heading of the built-in footage
+    // and, while it is open or a search runs, the footage itself.
+    function sourceItems() {
+        var own = [], assets = []
+        for (var i = 0; i < sources.length; ++i)
+            (sources[i].asset ? assets : own).push(sources[i])
+        var searching = sourceFilter.trim() !== ""
+        var out = matches(own, sourceFilter)
+        var found = matches(assets, sourceFilter)
+        if (found.length > 0) {
+            out.push({ id: "", name: assetsHeading, heading: true, open: assetsOpen || searching })
+            if (assetsOpen || searching)
+                out = out.concat(found)
+        }
+        return out
     }
 
     // The label of dimension `dim` in info.dims (looked up by .dim; by position when not found).
@@ -198,8 +218,14 @@ UICore.Popup {
                     anchors.leftMargin: 6 * pop.u
                     anchors.rightMargin: 12 * pop.u
                     spacing: 6 * pop.u
+                    // a heading that folds what is listed below it
+                    Chevron {
+                        visible: !!entry.modelData.heading
+                        collapsed: !entry.modelData.open
+                        enabled: false
+                    }
                     IconImage {
-                        visible: !entry.modelData.color
+                        visible: !entry.modelData.color && !entry.modelData.heading
                         source: entry.modelData.icon ? entry.modelData.icon : "image://plugin-res/com.leftangle.AppLib/Icons/Empty_Icon"
                         sourceSize: Qt.size(16, 16)
                         color: "transparent"
@@ -216,8 +242,10 @@ UICore.Popup {
                     }
                     UICore.Text {
                         text: entry.modelData.name
+                        color: entry.modelData.heading ? UICore.Theme.disabledTextColor : UICore.Theme.textColor
                         elide: Text.ElideRight
                         Layout.fillWidth: true
+                        Layout.leftMargin: entry.modelData.asset ? 10 * pop.u : 0
                     }
                     Item {
                         visible: entry.hasSide
@@ -404,11 +432,17 @@ UICore.Popup {
                 }
             }
             ListBox {
+                id: sourceBox
+                objectName: "sourceBox"
                 visible: pop.isGen && pop.sources.length > 0
                 placeholder: "Type existing source name"
-                items: pop.matches(pop.sources, pop.sourceFilter)
+                items: pop.sourceItems()
                 onFilterEdited: function(text) { pop.sourceFilter = text }
                 onChosen: function(entry) {
+                    if (entry.heading) {
+                        pop.assetsOpen = !pop.assetsOpen
+                        return
+                    }
                     pop.backend.setGeneratorFromItem(pop.rowId, pop.slotDim, entry.id)
                     pop.close()
                 }
