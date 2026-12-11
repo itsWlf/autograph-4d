@@ -568,3 +568,44 @@ It only draws and reports; the panel owns the columns.
 - Tests: `test_sources.py` `s_columns1..3` (drag a title, right click, two clicks in the open
   list, cells, save / load, resize), `test_outliner.py` `s_sections1..3` (drag Switches to the
   front and click the eye there, hide two parts through the open list, save / load).
+
+## Arrow keys and Enter in menus and popups
+
+Autograph's own menus are driven with the arrow keys and Enter; the plugin's lists do the same
+since 2026-12-11.
+
+- **`components/ListKeys.qml`** is the shared piece: a `cursor` index over a list's entries
+  (lines, headings and greyed entries are skipped, the ends wrap), `handle(event)` for Up /
+  Down / Home / End / Enter, `owns(event)` for `Keys.onShortcutOverride`, and `chosen(entry)`.
+  A popup that uses it has `focus: true`, its ListView has `focus: true` and hands key presses
+  to `handle`, and its delegates draw the entry at `cursor` like a hovered one. The mouse sets
+  the same cursor, so there is one mark, not two.
+- **`MenuPopup.qml`** (Outliner, Sources, Presets): Right or Enter on an entry with a list
+  beside it goes into that list, Left or Escape comes back. [tested] The side list is a popup
+  of its own and **takes the keyboard when it opens**, although it never asks for it: keys
+  must be handled in both ListViews (both call `mainPopup.key`), or Enter is lost inside the
+  side list.
+- **`EffectPopup.qml`**: the search field of each list already moved the mark with Up / Down.
+  Left / Right in an EMPTY search field now go to the list beside it (`sideways`); from the
+  generator list, Left on "Layer Image" opens the layer list. The applied list (middle click)
+  has no text field, so an empty item keeps the keyboard there (`appliedKeys`): Up / Down,
+  Enter opens the effect, Delete removes it.
+- **The presets popup of the Attributes panel**: `cursor` -1 means the plus (Enter saves a
+  preset, the default, drawn with a frame around the plus); Down / Up move it into the
+  presets, where Enter applies the marked one. Typing puts it back on the plus.
+- **The Properties' values**: `Backend.rowStep(rid, "up" | "down" | "left" | "right")` answers
+  which row to select next (and folds / unfolds), `Main.qml` `rowKey` applies it. The list has
+  the keyboard after a click on a value's name.
+
+Traps met on the way:
+
+- [tested] `UICore.TextLineInput` is a `TextField` with `Keys.priority: Keys.AfterItem`: a
+  `Keys.onReturnPressed` on it never runs, because the field takes Return itself. Use its
+  `onAccepted`. Up and Down reach `Keys.onUpPressed` / `onDownPressed` (the field ignores
+  them); Left and Right only while the field is empty or the cursor is at that end.
+- [tested] A text field reports Enter (`accepted`) only when its window is the ACTIVE one. A
+  test instance started with `--no-activate-window` is not, so a script cannot send Enter to a
+  text field; the tests call what Enter runs instead and say so. Keys sent to a ListView
+  arrive either way.
+- [tested] **Do not name a function of a Popup `enter`**: `enter` is the Popup's opening
+  transition, the function is silently not what gets called.

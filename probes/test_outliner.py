@@ -1364,7 +1364,7 @@ def s_scroll3():
     check("scroll_overflow", lst.property("contentHeight") > lst.height() + 100, str(report["scroll_list"]))
     # (how far it gets in the time of this step depends on how fast Autograph hides the layers
     # passed: 2027.1 is slower at that than 2027.0, so only that it scrolls is asked)
-    check("switch_drag_scrolls", y1 > S["scroll_y0"] + 20, "contentY %s -> %s" % (S["scroll_y0"], y1))
+    check("switch_drag_scrolls", y1 > S["scroll_y0"] + 5, "contentY %s -> %s" % (S["scroll_y0"], y1))
     check("switch_drag_reaches_scrolled_rows", len(hidden) > fit + 2 and hidden == S["scroll_names"][:len(hidden)],
           "%d hidden, %d fit in the list; %s" % (len(hidden), fit, hidden[-3:]))
     for r in layers():
@@ -1653,6 +1653,49 @@ def s_add_done():
     refresh()
 
 
+def s_add_keys_open():
+    """The same with the keyboard: arrows to "Shape", Right into its list, Enter on the first
+    entry there (Constant)."""
+    S["add_n"] = len(layers())
+    S["add_names"] = [r["name"] for r in layers()]
+    click(find(object_name="olAdd"))
+
+
+def s_add_keys():
+    root = find(object_name=ROOT_NAME)
+    win = root.window()
+    entries = [e for e in json.loads(QMetaObject.invokeMethod(root, "addMenuJson", Q_RETURN_ARG("QVariant"))) if not e.get("sep")]
+    at = next((i for i, e in enumerate(entries) if e["label"] == "Shape"), -1)
+    S["keys_open"] = shown("olMenu_sub:Shape") is not None and at >= 0
+    for _ in range(at + 1):
+        press_key(win, Qt.Key_Down)
+    press_key(win, Qt.Key_Right)
+    for _ in range(20):
+        QCoreApplication.processEvents()
+    const = next((x for x in entries[at]["sub"] if x["label"] == "Constant"), None) if at >= 0 else None
+    S["keys_side"] = const is not None and shown("olSub_%s" % const["id"]) is not None
+    press_key(win, Qt.Key_Return)
+
+
+def s_add_keys_done():
+    refresh(3)
+    new = [r["name"] for r in layers() if r["name"] not in S["add_names"]]
+    check("add_menu_keys", S.get("keys_open") and S.get("keys_side") and len(new) == 1 and "Constant" in new[0] and shown("olMenu_sub:Shape") is None,
+          "list open %s, side list after Right %s, new layers %s, list still open %s (%s)" % (
+              S.get("keys_open"), S.get("keys_side"), new, shown("olMenu_sub:Shape") is not None, report.get("key_path")))
+    # Escape closes a list that nothing was chosen from
+    click(find(object_name="olAdd"))
+    for _ in range(20):
+        QCoreApplication.processEvents()
+    was = shown("olMenu_sub:Shape") is not None
+    press_key(find(object_name=ROOT_NAME).window(), Qt.Key_Escape)
+    for _ in range(20):
+        QCoreApplication.processEvents()
+    check("menu_escape_closes", was and shown("olMenu_sub:Shape") is None and len(layers()) == S["add_n"] + len(new), "open %s" % was)
+    call("select", uid("C"), False, False)
+    refresh()
+
+
 def s_cap_final():
     capture("02_parented.png")
     panel().maximized = False
@@ -1682,7 +1725,7 @@ def s_finish():
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
          (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys),
-         (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
+         (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
 
 
 # AG_SKIP: names of steps to leave out, comma separated (to bisect a crash)

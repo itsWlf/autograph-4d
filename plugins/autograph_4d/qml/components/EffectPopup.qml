@@ -143,13 +143,59 @@ UICore.Popup {
     y: parent ? parent.height + 2 : 0
     padding: 6 * pop.u
     modal: false
+    focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     onOpened: {
+        appliedCursor = -1
         if (mode === "add")
             mainBox.filterInput.forceActiveFocus()
         else if (mode === "parent")
             layerBox.filterInput.forceActiveFocus()
+        else
+            appliedKeys.forceActiveFocus()
+    }
+
+    // Left / Right in a list's search field (while it is empty) go to the list beside it. From
+    // the generator list, Left on the "Layer Image" entry opens the layer list.
+    function sideways(box, dir) {
+        var order = [layerBox, sourceBox, mainBox].filter(function(b) { return b.visible })
+        var to = order[order.indexOf(box) + dir]
+        if (to) {
+            to.filterInput.forceActiveFocus()
+        } else if (dir < 0 && box === mainBox && mainBox.sideId !== "" && !showLayers
+                   && mainBox.currentEntry && mainBox.currentEntry.id === mainBox.sideId) {
+            showLayers = true           // the layer list takes the keyboard when it appears
+        }
+    }
+
+    // The applied list (middle click): Up / Down mark an entry, Enter opens it in the
+    // Properties, Delete removes it.
+    property int appliedCursor: -1
+    function appliedKey(event) {
+        var n = applied.length
+        if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+            if (n > 0)
+                appliedCursor = appliedCursor < 0 ? (event.key === Qt.Key_Down ? 0 : n - 1)
+                                                  : (appliedCursor + (event.key === Qt.Key_Down ? 1 : n - 1)) % n
+        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && appliedCursor >= 0 && appliedCursor < n) {
+            var e = applied[appliedCursor]
+            close()
+            backend.focusSlot(rowId, kind, e.dim, e.index)
+        } else if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && appliedCursor >= 0 && appliedCursor < n) {
+            removeApplied(applied[appliedCursor])
+            appliedCursor = Math.min(appliedCursor, n - 2)
+        } else {
+            return
+        }
+        event.accepted = true
+    }
+    function removeApplied(e) {
+        if (isGen)
+            backend.setGenerator(rowId, e.dim, "")
+        else
+            backend.removeModifier(rowId, e.dim, e.index)
+        Qt.callLater(reload)
     }
 
     Connections {
@@ -167,9 +213,12 @@ UICore.Popup {
         property int visibleItems: 10
         property string sideId: ""           // the entry with this id gets the side button
         property bool sideOn: false
+        readonly property bool hasKeys: boxFilter.activeFocus       // this list has the keyboard
+        readonly property var currentEntry: boxList.currentIndex >= 0 && boxList.currentIndex < items.length ? items[boxList.currentIndex] : null
         signal chosen(var entry)
         signal filterEdited(string text)
         signal sideClicked()
+        signal sideways(int dir)             // Left (-1) / Right (1) in the empty search field
 
         implicitWidth: 210 * pop.u
         implicitHeight: boxFilter.implicitHeight + boxList.height + 10
@@ -189,9 +238,16 @@ UICore.Popup {
                 border.color: boxFilter.activeFocus ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
             }
             onTextEdited: box.filterEdited(text)
+            // the keys of the list are claimed before a shortcut of Autograph on the same key
+            Keys.onShortcutOverride: function(event) {
+                event.accepted = event.key === Qt.Key_Up || event.key === Qt.Key_Down || event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                 || ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && boxFilter.text === "")
+            }
             Keys.onDownPressed: boxList.currentIndex = Math.min(boxList.count - 1, boxList.currentIndex + 1)
             Keys.onUpPressed: boxList.currentIndex = Math.max(0, boxList.currentIndex - 1)
-            onAccepted: if (boxList.currentIndex >= 0 && boxList.currentIndex < box.items.length) box.chosen(box.items[boxList.currentIndex])
+            Keys.onLeftPressed: function(event) { if (boxFilter.text === "") box.sideways(-1); else event.accepted = false }
+            Keys.onRightPressed: function(event) { if (boxFilter.text === "") box.sideways(1); else event.accepted = false }
+            onAccepted: if (box.currentEntry) box.chosen(box.currentEntry)
             UICore.MouseDefocuser.enabled: false
         }
 
@@ -212,7 +268,8 @@ UICore.Popup {
                 required property int index
                 width: boxList.width
                 height: 24 * pop.u
-                color: ListView.isCurrentItem ? UICore.Theme.hoverColor : "transparent"
+                // the marked entry: brighter in the list that has the keyboard
+                color: ListView.isCurrentItem ? (boxFilter.activeFocus ? UICore.Theme.hoverColor : UICore.Theme.lightBackgroundColor) : "transparent"
                 RowLayout {
                     anchors.fill: parent
                     anchors.leftMargin: 6 * pop.u
@@ -311,15 +368,29 @@ UICore.Popup {
             Layout.minimumWidth: 200 * pop.u
         }
 
+        // keeps the keyboard while the applied list shows
+        Item {
+            id: appliedKeys
+            objectName: "appliedKeys"
+            visible: pop.mode === "applied"
+            Layout.preferredHeight: 0
+            Keys.onShortcutOverride: function(event) {
+                event.accepted = event.key === Qt.Key_Up || event.key === Qt.Key_Down || event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                 || event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
+            }
+            Keys.onPressed: function(event) { pop.appliedKey(event) }
+        }
+
         Repeater {
             model: pop.mode === "applied" ? pop.applied : []
             Rectangle {
                 id: appliedRow
                 required property var modelData
+                required property int index
                 Layout.fillWidth: true
                 Layout.preferredHeight: 26 * pop.u
                 radius: 3 * pop.u
-                color: appliedHover.hovered ? UICore.Theme.hoverColor : "transparent"
+                color: appliedHover.hovered || pop.appliedCursor === index ? UICore.Theme.hoverColor : "transparent"
                 HoverHandler { id: appliedHover }
                 MouseArea {
                     anchors.fill: parent
@@ -338,13 +409,7 @@ UICore.Popup {
                     IconBtn {
                         iconPath: "Timeline/Remove_Filters"
                         tip: "Remove"
-                        onClicked: {
-                            if (pop.isGen)
-                                pop.backend.setGenerator(pop.rowId, appliedRow.modelData.dim, "")
-                            else
-                                pop.backend.removeModifier(pop.rowId, appliedRow.modelData.dim, appliedRow.modelData.index)
-                            Qt.callLater(pop.reload)
-                        }
+                        onClicked: pop.removeApplied(appliedRow.modelData)
                     }
                     IconImage {
                         source: appliedRow.modelData.icon ? appliedRow.modelData.icon
@@ -416,6 +481,7 @@ UICore.Popup {
                 visible: (pop.isGen && pop.showLayers) || pop.mode === "parent"
                 placeholder: "Type existing layer number"
                 items: pop.matches(pop.layers, pop.layerFilter)
+                onSideways: function(dir) { pop.sideways(layerBox, dir) }
                 onFilterEdited: function(text) { pop.layerFilter = text }
                 onChosen: function(entry) {
                     if (pop.mode === "parent")
@@ -437,6 +503,7 @@ UICore.Popup {
                 visible: pop.isGen && pop.sources.length > 0
                 placeholder: "Type existing source name"
                 items: pop.sourceItems()
+                onSideways: function(dir) { pop.sideways(sourceBox, dir) }
                 onFilterEdited: function(text) { pop.sourceFilter = text }
                 onChosen: function(entry) {
                     if (entry.heading) {
@@ -450,6 +517,7 @@ UICore.Popup {
             }
             ListBox {
                 id: mainBox
+                objectName: "mainBox"
                 visible: pop.mode === "add"
                 placeholder: pop.isGen ? "Type generator name" : "Type modifier name"
                 visibleItems: pop.isGen ? 10 : 14
@@ -462,6 +530,7 @@ UICore.Popup {
                 sideId: pop.isGen && pop.layers.length > 0 && pop.info.layerImageId ? pop.info.layerImageId : ""
                 sideOn: pop.showLayers
                 onSideClicked: pop.showLayers = !pop.showLayers
+                onSideways: function(dir) { pop.sideways(mainBox, dir) }
                 onFilterEdited: function(text) { pop.filter = text }
                 onChosen: function(entry) { pop.apply(entry.id) }
             }

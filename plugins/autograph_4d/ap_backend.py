@@ -2245,6 +2245,50 @@ class Backend(QObject):
                     self._refresh_row(r)
         self._apply_visibility()
 
+    @Slot(int, str, result=int)
+    def rowStep(self, rid, what):
+        """Arrow keys in the Properties: the id of the row to select next, from row ``rid``
+        (-1: none selected). "up" / "down": the value, group or other named row above / below;
+        "right": unfold the row, or when it is open go to its first row; "left": fold it, or go
+        to the row it hangs below. -1 when there is nowhere to go; the same id when the key
+        only folded or unfolded."""
+        rows = [r for r in self._model.rows if not r.hidden and r.kind in ("value", "group", "info")]
+        row = self._rows_by_id.get(int(rid))
+        if row not in rows:
+            row = None
+        if not rows:
+            return -1
+        if what in ("up", "down"):
+            if row is None:
+                return (rows[0] if what == "down" else rows[-1]).id
+            i = rows.index(row) + (1 if what == "down" else -1)
+            return rows[i].id if 0 <= i < len(rows) else row.id
+        if row is None:
+            return -1
+        kids = bool(row.static.get("hasKids")) or row.kind == "group"
+        if what == "right":
+            if kids and row.collapsed:
+                self.toggleCollapsed(row.id)
+                return row.id
+            below = [r for r in self._model.rows if r.parent is row and not r.hidden and r.kind in ("value", "group", "info")]
+            return below[0].id if below else row.id
+        if kids and not row.collapsed:
+            self.toggleCollapsed(row.id)
+            return row.id
+        up = row.parent
+        while up is not None and (up.hidden or up.kind not in ("value", "group", "info")):
+            up = up.parent
+        return up.id if up is not None else row.id
+
+    @Slot(int, result=int)
+    def rowIndex(self, rid):
+        """The place of a row in the Properties' list, -1 when it is not there."""
+        row = self._rows_by_id.get(int(rid))
+        try:
+            return self._model.rows.index(row)
+        except ValueError:
+            return -1
+
     @Slot(int)
     def setPrimary(self, index):
         """A click on a layer's strip: the Properties show that layer first (edits still reach

@@ -1923,6 +1923,148 @@ def s_share4():
           "%s: %s %s" % (b.property("targetKind"), val["label"] if val else None, m))
 
 
+def _key(key, mods=Qt.NoModifier):
+    """A key press and release, sent to the window: it goes to the item that has the keyboard."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    win = find(object_name="attributesPanelRoot").window()
+    for t in (QEvent.KeyPress, QEvent.KeyRelease):
+        QCoreApplication.sendEvent(win, QKeyEvent(t, key, mods))
+    for _ in range(10):
+        QCoreApplication.processEvents()
+
+
+def _sel_rows(root):
+    v = root.property("selRows")
+    return [int(x) for x in (v.toVariant() if hasattr(v, "toVariant") else v)]
+
+
+def _popup(name):
+    root = find(object_name="attributesPanelRoot")
+    return next((c for c in root.findChildren(QObject) if c.objectName() == name), None)
+
+
+def s_keys1():
+    """Arrow keys, as in the Inspector and Autograph's menus. First the values of the
+    Properties: Up / Down select, Left / Right fold and go to the parent / first child."""
+    from PySide6.QtCore import Q_ARG
+    tl = S["tl"]
+    tl.setSelectedRows([tl.getRow(S["c"])])
+    call("refreshNow")
+    call("refreshNow")
+    call("clickTab", "position", False)
+    call("refreshNow")
+    root = find(object_name="attributesPanelRoot")
+    named = [r for r in rows() if r["kind"] in ("value", "group", "info") and not r["hidden"]]
+    group, pos = row("Transform", "group"), row("Position", "value")
+    first = call("rowStep", -1, "down")
+    up = call("rowStep", pos["id"], "left")              # to the group it hangs below
+    fold = call("rowStep", group["id"], "left")          # folds the open group
+    folded = next(r for r in rows() if r["id"] == group["id"])["collapsed"]
+    unfold = call("rowStep", group["id"], "right")
+    open_again = not next(r for r in rows() if r["id"] == group["id"])["collapsed"]
+    into = call("rowStep", group["id"], "right")         # open: to its first row
+    check("row_keys_backend", first == named[0]["id"] and up == group["id"] and fold == group["id"] and folded and unfold == group["id"]
+          and open_again and into == pos["id"] and call("rowIndex", pos["id"]) >= 0,
+          "first %s (%s), left of Position %s (group %s), folded %s, unfolded %s, into %s (Position %s)" % (
+              first, named[0]["id"], up, group["id"], folded, open_again, into, pos["id"]))
+    # real keys: the name of Position is clicked (the list then has the keyboard), then Down, Shift + Down, Up
+    QMetaObject.invokeMethod(root, "selectRow", Q_ARG("QVariant", pos["id"]), Q_ARG("QVariant", False))
+    at = [r["id"] for r in named].index(pos["id"])
+    _key(Qt.Key_Down)
+    one = _sel_rows(root)
+    _key(Qt.Key_Down, Qt.ShiftModifier)
+    two = _sel_rows(root)
+    _key(Qt.Key_Up)
+    back = _sel_rows(root)
+    ids = [r["id"] for r in named]
+    check("row_keys_real", one == [ids[at + 1]] and two == [ids[at + 1], ids[at + 2]] and back == [ids[at + 1]],
+          "Down %s, Shift + Down %s, Up %s; rows %s" % (one, two, back, ids[at:at + 3]))
+    # the right-click menu of a value, for the next step
+    QMetaObject.invokeMethod(root, "openValueMenu", Q_ARG("QVariant", root), Q_ARG("QVariant", {"id": pos["id"], "label": "Position"}),
+                             Q_ARG("QVariant", 40), Q_ARG("QVariant", 40))
+
+
+def s_keys2():
+    """The value menu: Down marks the first entry (Copy), Enter runs it and closes the menu."""
+    b = backend()
+    b._clip = None
+    pop = _popup("valueMenuPopup")
+    was = bool(pop is not None and pop.property("opened"))
+    _key(Qt.Key_Down)
+    _key(Qt.Key_Return)
+    check("menu_keys", was and b._clip is not None and not pop.property("opened"),
+          "menu open %s, copied %s, open after Enter %s" % (was, b._clip is not None, pop.property("opened") if pop is not None else None))
+    # the presets popup, for the next step
+    call("setSelectedRows", [])
+    S["keys_presets"] = [dict(x)["name"] for x in call("presets")]
+    QMetaObject.invokeMethod(find(object_name="attributesPanelRoot"), "openPresetPopup")
+
+
+def s_keys3():
+    """The presets popup: the plus is marked, so Enter saves a preset; Down goes to the
+    presets, and Enter then uses the marked one (nothing is saved)."""
+    pop = _popup("presetPopup")
+    mark = _popup("presetAddMark")
+    was = bool(pop is not None and pop.property("opened"))
+    start = (pop.property("cursor"), bool(mark is not None and mark.property("visible")))
+    _key(Qt.Key_Down)
+    down = (pop.property("cursor"), bool(mark.property("visible")))
+    _key(Qt.Key_Up)
+    up = pop.property("cursor")
+    _key(Qt.Key_Down)
+    # Enter in the name field: Qt only reports it from a text field of the ACTIVE window, which
+    # a test instance is not, so what Enter runs is called here
+    QMetaObject.invokeMethod(pop, "enterKey")
+    used = not pop.property("opened")
+    # the preset was applied; in this scene that drops the Timeline's selection: put it back
+    S["tl"].setSelectedRows([S["tl"].getRow(S["c"])])
+    for _ in range(4):
+        call("refreshNow")
+    after_use = [dict(x)["name"] for x in call("presets")]
+    closed = used
+    check("preset_popup_arrows", was and start == (-1, True) and down == (0, False) and up == -1 and closed and after_use == S["keys_presets"],
+          "open %s, start %s, after Down %s, after Up %s, closed by Enter %s, presets %s -> %s" % (
+              was, start, down, up, closed, S["keys_presets"], after_use))
+    QMetaObject.invokeMethod(find(object_name="attributesPanelRoot"), "openPresetPopup")
+
+
+def s_keys4():
+    """Enter with the plus marked (the default) saves a preset."""
+    from PySide6.QtCore import Q_ARG
+    pop = _popup("presetPopup")
+    was = bool(pop is not None and pop.property("opened"))
+    QMetaObject.invokeMethod(pop, "enterKey")
+    now = [dict(x) for x in call("presets")]
+    check("preset_popup_enter_saves", pop.property("cursor") == -1 and len(now) == len(S["keys_presets"]) + 1,
+          "open %s, presets %s -> %s" % (was, S["keys_presets"], [p["name"] for p in now]))
+    for p in now:
+        if p["name"] not in S["keys_presets"]:
+            call("removePreset", p["id"])
+    _close_popups()
+    # the generator popup of the layer's Source, for the next step
+    call("clickTab", "source", False)
+    call("refreshNow")
+    step("openEffectPopup for the keys: %s" % _open_popup("gen", "add", "Source"))
+
+
+def s_keys5():
+    """The generator popup: Left in the empty search field goes to the source list, Right
+    comes back; Down then Enter in the generator list sets that generator."""
+    main = _popup("mainBox")
+    src = _popup("sourceBox")
+    focus = lambda box: bool(box is not None and box.property("hasKeys"))    # noqa: E731
+    start = (focus(main), focus(src))
+    _key(Qt.Key_Left)
+    left = (focus(main), focus(src))
+    _key(Qt.Key_Right)
+    right = (focus(main), focus(src))
+    check("effect_popup_sideways", start == (True, False) and left == (False, True) and right == (True, False),
+          "start %s, after Left %s, after Right %s" % (start, left, right))
+    _close_popups()
+    _all_tabs()
+
+
 def s_assets():
     """Autograph 2027.1's built-in footage in the generator popup's source list: below the
     project's own sources; choosing one imports it once and makes it the source."""
@@ -2788,6 +2930,12 @@ def s_cap_paint():
 
 def s_overview7():
     tl = S["tl"]
+    # Nothing selected before the Timeline goes back to the first composition: with the mesh
+    # layer of the step before still selected, Autograph 2027.1 crashed in that switch in
+    # about half the runs (inside its own call).
+    tl.setSelectedRows([])
+    call("refreshNow")
+    call("refreshNow")
     tl.activeComposition = S["comp"]
     tl.setSelectedRows([tl.getRow(S["c"])])
     call("refreshNow")
@@ -2823,7 +2971,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
          (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (500, s_share5), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
-         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
+         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (500, s_keys1), (700, s_keys2), (700, s_keys3), (700, s_keys4), (900, s_keys5), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 
 # AG_ONLY: run only the first five steps (scene, panel), the steps whose names start with one of
 # these prefixes (comma separated), and the last one

@@ -231,6 +231,7 @@ Rectangle {
         menuPopup.atMouse = px !== undefined
         menuPopup.px = px !== undefined ? px : 0
         menuPopup.py = py !== undefined ? py : 0
+        menuKeys.reset()
         menuPopup.open()
     }
 
@@ -350,10 +351,28 @@ Rectangle {
         width: parent ? Math.max(170 * root.u, parent.width) : 170 * root.u
         padding: 4 * root.u
         modal: false
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onAboutToShow: listKeys.reset(listPopup.current)
+        function choose(id) {
+            var fn = listPopup.done
+            listPopup.close()
+            if (fn)
+                fn(id)
+        }
+        // Arrow keys and Enter, as in Autograph's own lists
+        ListKeys {
+            id: listKeys
+            view: listView
+            entries: listPopup.entries
+            onChosen: function(entry) { listPopup.choose(entry.id) }
+        }
         contentItem: ListView {
             id: listView
             clip: true
+            focus: true
+            Keys.onShortcutOverride: function(event) { event.accepted = listKeys.owns(event) }
+            Keys.onPressed: function(event) { listKeys.handle(event) }
             implicitHeight: Math.min(340 * root.u, contentHeight)
             model: listPopup.entries
             boundsBehavior: Flickable.StopAtBounds
@@ -361,10 +380,11 @@ Rectangle {
             delegate: Rectangle {
                 id: listEntry
                 required property var modelData
+                required property int index
                 readonly property bool isSep: !!modelData.sep
                 width: listView.width
                 height: 22 * root.u
-                color: !isSep && listHover.hovered ? UICore.Theme.hoverColor
+                color: !isSep && (listHover.hovered || listKeys.cursor === index) ? UICore.Theme.hoverColor
                        : (!isSep && String(modelData.id) === listPopup.current ? UICore.Theme.lightBackgroundColor : "transparent")
                 HoverHandler { id: listHover }
                 UICore.Text {
@@ -379,13 +399,7 @@ Rectangle {
                 MouseArea {
                     anchors.fill: parent
                     enabled: !listEntry.isSep
-                    onClicked: {
-                        var fn = listPopup.done
-                        var id = listEntry.modelData.id
-                        listPopup.close()
-                        if (fn)
-                            fn(id)
-                    }
+                    onClicked: listPopup.choose(listEntry.modelData.id)
                 }
             }
         }
@@ -404,10 +418,26 @@ Rectangle {
         y: atMouse ? py : (parent ? parent.height + 2 : 0)
         padding: 4 * root.u
         modal: false
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        function choose(entry) {
+            var fn = menuPopup.done
+            menuPopup.close()
+            if (fn)
+                fn(entry)
+        }
+        ListKeys {
+            id: menuKeys
+            view: menuList
+            entries: menuPopup.entries
+            onChosen: function(entry) { menuPopup.choose(entry) }
+        }
         contentItem: ListView {
             id: menuList
             clip: true
+            focus: true
+            Keys.onShortcutOverride: function(event) { event.accepted = menuKeys.owns(event) }
+            Keys.onPressed: function(event) { menuKeys.handle(event) }
             implicitWidth: 190 * root.u
             implicitHeight: Math.min(340 * root.u, contentHeight)
             model: menuPopup.entries
@@ -415,9 +445,10 @@ Rectangle {
             delegate: Rectangle {
                 id: menuEntry
                 required property var modelData
+                required property int index
                 width: menuList.width
                 height: 22 * root.u
-                color: menuHover.hovered ? UICore.Theme.hoverColor : "transparent"
+                color: menuHover.hovered || menuKeys.cursor === index ? UICore.Theme.hoverColor : "transparent"
                 HoverHandler { id: menuHover }
                 UICore.Text {
                     anchors.verticalCenter: parent.verticalCenter
@@ -428,13 +459,7 @@ Rectangle {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: {
-                        var fn = menuPopup.done
-                        var entry = menuEntry.modelData
-                        menuPopup.close()
-                        if (fn)
-                            fn(entry)
-                    }
+                    onClicked: menuPopup.choose(menuEntry.modelData)
                 }
             }
         }

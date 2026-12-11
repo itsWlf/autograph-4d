@@ -13,6 +13,10 @@
 // `done(id)` is called with the id of the chosen entry, after everything has closed.
 // showSticky() opens a list of switches that stays open while its entries are clicked.
 //
+// Keys, as in Autograph's own menus: Up / Down move a mark over the entries, Enter chooses the
+// marked one, Right (or Enter) on an entry with a list beside it goes into that list, Left comes
+// back out, Escape closes. Whichever of the two lists has the keyboard, the keys go to key().
+//
 // The side list is a popup of its own. A press inside it is "outside" for the list it belongs
 // to, which therefore closes on that press, before the click has arrived: the side list must
 // not close with it. It closes when one of its entries is chosen, on a press elsewhere, or when
@@ -45,6 +49,8 @@ Item {
         mainPopup.current = current === undefined || current === null ? "" : String(current)
         mainPopup.done = done
         mainPopup.sticky = false
+        mainPopup.inSide = false
+        mainKeys.reset(mainPopup.current)
         mainPopup.open()
     }
 
@@ -91,6 +97,7 @@ Item {
         required property var modelData
         required property int index
         property bool marked: false         // the current choice of a dropdown, or the open side list
+        property bool cursor: false         // the entry the arrow keys are on
         property bool icons: false          // the list has icons: keep their column free
         readonly property bool isSep: !!modelData.sep
         readonly property bool isOff: !!modelData.off
@@ -100,7 +107,7 @@ Item {
         signal chosen()
         signal released()
         height: isSep ? (modelData.label ? 20 : 7) * menu.u : 22 * menu.u
-        color: !isSep && !isOff && leHover.hovered ? UICore.Theme.hoverColor
+        color: !isSep && !isOff && (leHover.hovered || cursor) ? UICore.Theme.hoverColor
                : (!isSep && marked ? UICore.Theme.lightBackgroundColor : "transparent")
         HoverHandler { id: leHover }
         Rectangle {
@@ -185,7 +192,9 @@ Item {
         property var done: null
         property bool above: false
         property bool sticky: false
+        property bool inSide: false         // the arrow keys are in the side list
         readonly property bool icons: menu.hasIcons(entries)
+        focus: true
         x: above && parent ? Math.min(0, parent.width - width) : 0
         y: !parent ? 0 : (above ? -height - 2 : parent.height + 2)
         width: Math.max(menu.minWidth, menu.matchParentWidth && parent ? parent.width : 0, menu.fitWidth(entries, padding))
@@ -194,15 +203,18 @@ Item {
         font: fontProbe.font        // not the font of whatever it hangs on (a toolbar's is larger)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         onAboutToShow: sidePopup.close()
-        onClosed: { sideOpenTimer.stop(); sideCloseTimer.stop() }
+        onClosed: { sideOpenTimer.stop(); sideCloseTimer.stop(); inSide = false }
 
         // An entry was chosen: close both lists, then tell whoever opened the popup.
         function choose(id) {
             var fn = mainPopup.done
             if (mainPopup.sticky) {
                 var now = fn ? fn(id) : null
-                if (now)
+                if (now) {
+                    var at = mainKeys.cursor
                     mainPopup.entries = now
+                    mainKeys.cursor = at        // the same entry stays marked
+                }
                 return
             }
             sidePopup.close()
@@ -246,9 +258,44 @@ Item {
             }
         }
 
+        // A key press in the open list (see the top of the file).
+        function key(event) {
+            if (inSide && sidePopup.visible) {
+                if (event.key === Qt.Key_Left || event.key === Qt.Key_Escape) {
+                    inSide = false
+                    sidePopup.close()
+                    event.accepted = true
+                } else {
+                    sideKeys.handle(event)
+                }
+                return
+            }
+            inSide = false
+            var e = mainKeys.current
+            var opens = e && e.sub && e.sub.length > 0
+            if (opens && (event.key === Qt.Key_Right || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                var item = mainView.itemAtIndex(mainKeys.cursor)
+                if (item) {
+                    openSide(item)
+                    inSide = true
+                    sideKeys.cursor = -1
+                    sideKeys.step(1)
+                }
+                event.accepted = true
+                return
+            }
+            if (mainKeys.handle(event) && sidePopup.visible && !(mainKeys.current && sidePopup.owner === mainKeys.cursor))
+                sidePopup.close()       // the mark moved on: the list beside the old entry goes
+        }
+
         contentItem: ListView {
             id: mainView
             clip: true
+            focus: true
+            Keys.onShortcutOverride: function(event) {
+                event.accepted = mainKeys.owns(event) || event.key === Qt.Key_Left || event.key === Qt.Key_Right
+            }
+            Keys.onPressed: function(event) { mainPopup.key(event) }
             implicitHeight: Math.min(420 * menu.u, contentHeight)
             model: mainPopup.entries
             boundsBehavior: Flickable.StopAtBounds
@@ -260,7 +307,16 @@ Item {
                 icons: mainPopup.icons
                 marked: (String(modelData.id) === mainPopup.current && mainPopup.current !== "")
                         || (hasSub && sidePopup.visible && sidePopup.owner === index)
-                onHoveredChanged: if (hovered) mainPopup.pointedAt(mainEntry)
+                cursor: mainKeys.cursor === index && !mainPopup.inSide
+                onHoveredChanged: {
+                    if (!hovered)
+                        return
+                    mainPopup.pointedAt(mainEntry)
+                    if (!isSep && !isOff) {     // the mouse and the keys move the same mark
+                        mainKeys.cursor = index
+                        mainPopup.inSide = false
+                    }
+                }
                 onChosen: {
                     if (hasSub)
                         mainPopup.openSide(mainEntry)
@@ -287,6 +343,12 @@ Item {
         contentItem: ListView {
             id: sideView
             clip: true
+            // the side list gets the keyboard when it opens: its keys go the same way
+            focus: true
+            Keys.onShortcutOverride: function(event) {
+                event.accepted = sideKeys.owns(event) || event.key === Qt.Key_Left || event.key === Qt.Key_Right
+            }
+            Keys.onPressed: function(event) { mainPopup.key(event) }
             implicitHeight: Math.min(420 * menu.u, contentHeight)
             model: sidePopup.entries
             boundsBehavior: Flickable.StopAtBounds
@@ -295,12 +357,33 @@ Item {
                 objectName: menu.namePrefix + "Sub_" + modelData.id
                 width: sideView.width
                 icons: sidePopup.icons
-                onHoveredChanged: if (hovered) sideCloseTimer.stop()
+                cursor: sideKeys.cursor === index && mainPopup.inSide
+                onHoveredChanged: {
+                    if (!hovered)
+                        return
+                    sideCloseTimer.stop()
+                    if (!isSep && !isOff) {
+                        sideKeys.cursor = index
+                        mainPopup.inSide = true
+                    }
+                }
                 onChosen: mainPopup.choose(modelData.id)
                 // pressed here and let go elsewhere: the list is gone by now, go as well
                 onReleased: if (!hovered && !mainPopup.visible) sidePopup.close()
             }
         }
+    }
+    ListKeys {
+        id: mainKeys
+        view: mainView
+        entries: mainPopup.entries
+        onChosen: function(entry) { mainPopup.choose(entry.id) }
+    }
+    ListKeys {
+        id: sideKeys
+        view: sideView
+        entries: sidePopup.entries
+        onChosen: function(entry) { mainPopup.choose(entry.id) }
     }
     Timer { id: sideOpenTimer; interval: 200; property var entry: null; onTriggered: if (entry) mainPopup.openSide(entry) }
     Timer { id: sideCloseTimer; interval: 350; onTriggered: sidePopup.close() }

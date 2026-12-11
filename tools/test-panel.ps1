@@ -7,7 +7,7 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-& (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_panel.py -Install autograph_4d -TimeoutSec 260
+& (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_panel.py -Install autograph_4d -TimeoutSec 400
 "--- plugin log"
 Get-Content "$env:LOCALAPPDATA\Maxon\Autograph-autograph_4d.log" -ErrorAction SilentlyContinue | Select-Object -First 80
 "--- QML warnings from the plugin"

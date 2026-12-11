@@ -123,6 +123,7 @@ Rectangle {
         choicePopup.rowId = row.id
         choicePopup.choices = row.choices ? row.choices : []
         choicePopup.current = current
+        choiceKeys.reset(current)
         choicePopup.open()
     }
 
@@ -149,6 +150,30 @@ Rectangle {
             return items.filter(function(e) { return e.name.toLowerCase().indexOf(f) >= 0 })
         }
         function reload() { items = rowId >= 0 ? root.backend.presetsFor(rowId) : root.backend.presets() }
+        // What Enter acts on: -1 the plus (save a preset, the default), else that preset of the
+        // list. Up / Down move it; typing in the field puts it back on the plus.
+        property int cursor: -1
+        function step(d) {
+            var n = shown.length
+            var to = cursor + d
+            cursor = to < -1 ? n - 1 : (to >= n ? -1 : to)
+            if (cursor >= 0)
+                presetList.positionViewAtIndex(cursor, ListView.Contain)
+        }
+        function use(preset) {
+            var rid = rowId
+            close()
+            if (rid >= 0)
+                root.backend.applyPresetTo(rid, preset.id)
+            else
+                root.backend.applyPreset(preset.id)
+        }
+        function enterKey() {
+            if (cursor >= 0 && cursor < shown.length)
+                use(shown[cursor])
+            else
+                save()
+        }
         // Save what the Properties show (or the row's effect) as a preset. The text in the
         // field is its name (empty: a name is made up).
         function save() {
@@ -169,6 +194,7 @@ Rectangle {
         onAboutToShow: {
             presetName.text = ""
             filter = ""
+            cursor = -1
             reload()
         }
         onOpened: presetName.forceActiveFocus()
@@ -183,6 +209,17 @@ Rectangle {
                     tip: "Save the current settings as a preset.\nThe text in the field is its name."
                     implicitHeight: presetName.height
                     onClicked: presetPopup.save()
+                    // marked while Enter would save a preset
+                    Rectangle {
+                        objectName: "presetAddMark"
+                        anchors.fill: parent
+                        anchors.margins: 1
+                        visible: presetPopup.cursor < 0
+                        color: "transparent"
+                        radius: 3 * root.u
+                        border.width: 1
+                        border.color: UICore.Theme.highlightColor
+                    }
                 }
                 UICore.TextLineInput {
                     id: presetName
@@ -195,8 +232,15 @@ Rectangle {
                         border.width: 1
                         border.color: presetName.activeFocus ? UICore.Theme.highlightColor : UICore.Theme.outlineColor
                     }
-                    onTextEdited: presetPopup.filter = text
-                    onAccepted: presetPopup.save()
+                    onTextEdited: {
+                        presetPopup.filter = text
+                        presetPopup.cursor = -1
+                    }
+                    onAccepted: presetPopup.enterKey()
+                    Keys.onShortcutOverride: function(event) { event.accepted = event.key === Qt.Key_Up || event.key === Qt.Key_Down
+                                                                                         || event.key === Qt.Key_Return || event.key === Qt.Key_Enter }
+                    Keys.onDownPressed: presetPopup.step(1)
+                    Keys.onUpPressed: presetPopup.step(-1)
                     UICore.MouseDefocuser.enabled: false
                 }
             }
@@ -211,20 +255,14 @@ Rectangle {
                 delegate: Rectangle {
                     id: presetRow
                     required property var modelData
+                    required property int index
                     width: presetList.width
                     height: 24 * root.u
-                    color: presetHover.hovered ? UICore.Theme.hoverColor : root.fieldColor
+                    color: presetHover.hovered || presetPopup.cursor === index ? UICore.Theme.hoverColor : root.fieldColor
                     HoverHandler { id: presetHover }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: {
-                            var rid = presetPopup.rowId
-                            presetPopup.close()
-                            if (rid >= 0)
-                                root.backend.applyPresetTo(rid, presetRow.modelData.id)
-                            else
-                                root.backend.applyPreset(presetRow.modelData.id)
-                        }
+                        onClicked: presetPopup.use(presetRow.modelData)
                     }
                     RowLayout {
                         anchors.fill: parent
@@ -322,10 +360,24 @@ Rectangle {
         width: parent ? Math.max(150 * root.u, parent.width) : 150 * root.u
         padding: 4 * root.u
         modal: false
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        function choose(entry) {
+            root.backend.setValue(choicePopup.rowId, 0, entry.id)
+            choicePopup.close()
+        }
+        ListKeys {
+            id: choiceKeys
+            view: choiceList
+            entries: choicePopup.choices
+            onChosen: function(entry) { choicePopup.choose(entry) }
+        }
         contentItem: ListView {
             id: choiceList
             clip: true
+            focus: true
+            Keys.onShortcutOverride: function(event) { event.accepted = choiceKeys.owns(event) }
+            Keys.onPressed: function(event) { choiceKeys.handle(event) }
             implicitHeight: Math.min(320 * root.u, contentHeight)
             model: choicePopup.choices
             boundsBehavior: Flickable.StopAtBounds
@@ -333,9 +385,10 @@ Rectangle {
             delegate: Rectangle {
                 id: choiceEntry
                 required property var modelData
+                required property int index
                 width: choiceList.width
                 height: 22 * root.u
-                color: !modelData.sep && choiceHover.hovered ? UICore.Theme.hoverColor
+                color: !modelData.sep && (choiceHover.hovered || choiceKeys.cursor === index) ? UICore.Theme.hoverColor
                        : (modelData.id === choicePopup.current && !modelData.sep ? UICore.Theme.lightBackgroundColor : "transparent")
                 HoverHandler { id: choiceHover }
                 UICore.Text {
@@ -350,10 +403,7 @@ Rectangle {
                 MouseArea {
                     anchors.fill: parent
                     enabled: !choiceEntry.modelData.sep
-                    onClicked: {
-                        root.backend.setValue(choicePopup.rowId, 0, choiceEntry.modelData.id)
-                        choicePopup.close()
-                    }
+                    onClicked: choicePopup.choose(choiceEntry.modelData)
                 }
             }
         }
@@ -514,6 +564,7 @@ Rectangle {
         menuPopup.atMouse = px !== undefined
         menuPopup.px = px !== undefined ? px : 0
         menuPopup.py = py !== undefined ? py : 0
+        menuKeys.reset()
         menuPopup.open()
     }
 
@@ -537,6 +588,29 @@ Rectangle {
             list = []
         selRows = list
         rowList.forceActiveFocus()
+    }
+
+    // Arrow keys in the Properties, as in the Inspector: Up / Down select the value above / below
+    // the one selected last (Shift keeps the others selected), Right unfolds a value or group
+    // (then goes to its first row), Left folds it (then goes to the row it hangs below).
+    function rowArrow(key) {
+        return key === Qt.Key_Up || key === Qt.Key_Down || ((key === Qt.Key_Left || key === Qt.Key_Right) && selRows.length > 0)
+    }
+    function rowKey(key, shift) {
+        var from = selRows.length > 0 ? selRows[selRows.length - 1] : -1
+        var what = key === Qt.Key_Up ? "up" : (key === Qt.Key_Down ? "down" : (key === Qt.Key_Left ? "left" : "right"))
+        var to = backend.rowStep(from, what)
+        if (to < 0 || to === from)
+            return
+        var list = shift && (what === "up" || what === "down") ? selRows.slice() : []
+        var at = list.indexOf(to)
+        if (at >= 0)
+            list.splice(at, 1)
+        list.push(to)
+        selRows = list
+        var index = backend.rowIndex(to)
+        if (index >= 0)
+            rowList.positionViewAtIndex(index, ListView.Contain)
     }
 
     // Right-click menu of a value: what the Inspector's own menu offers, as far as the API goes.
@@ -659,6 +733,7 @@ Rectangle {
 
     UICore.Popup {
         id: menuPopup
+        objectName: "valueMenuPopup"
         property var entries: []
         property var action: null
         property bool atMouse: false
@@ -668,10 +743,27 @@ Rectangle {
         y: atMouse ? py : (parent ? parent.height + 2 : 0)
         padding: 4 * root.u
         modal: false
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        // An entry was chosen, by a click or with Enter.
+        function choose(entry) {
+            var fn = menuPopup.action
+            menuPopup.close()
+            if (fn)
+                fn(entry)
+        }
+        ListKeys {
+            id: menuKeys
+            view: menuList
+            entries: menuPopup.entries
+            onChosen: function(entry) { menuPopup.choose(entry) }
+        }
         contentItem: ListView {
             id: menuList
             clip: true
+            focus: true
+            Keys.onShortcutOverride: function(event) { event.accepted = menuKeys.owns(event) }
+            Keys.onPressed: function(event) { menuKeys.handle(event) }
             implicitWidth: 170 * root.u
             implicitHeight: Math.min(420 * root.u, contentHeight)
             model: menuPopup.entries
@@ -680,12 +772,13 @@ Rectangle {
             delegate: Rectangle {
                 id: menuEntry
                 required property var modelData
+                required property int index
                 readonly property bool isSep: !!modelData.sep
                 readonly property bool usable: !isSep && modelData.enabled !== false
                 width: menuList.width
                 height: (isSep ? 7 : 22) * root.u
-                color: usable && menuHover.hovered ? UICore.Theme.hoverColor : "transparent"
-                HoverHandler { id: menuHover }
+                color: usable && (menuHover.hovered || menuKeys.cursor === index) ? UICore.Theme.hoverColor : "transparent"
+                HoverHandler { id: menuHover; onHoveredChanged: if (hovered && menuEntry.usable) menuKeys.cursor = menuEntry.index }
                 Rectangle {
                     visible: menuEntry.isSep
                     anchors.verticalCenter: parent.verticalCenter
@@ -706,13 +799,7 @@ Rectangle {
                 MouseArea {
                     anchors.fill: parent
                     enabled: menuEntry.usable
-                    onClicked: {
-                        var fn = menuPopup.action
-                        var entry = menuEntry.modelData
-                        menuPopup.close()
-                        if (fn)
-                            fn(entry)
-                    }
+                    onClicked: menuPopup.choose(menuEntry.modelData)
                 }
             }
         }
@@ -1304,9 +1391,15 @@ Rectangle {
                         panel: root
                     }
                     Keys.onShortcutOverride: function(event) {
-                        event.accepted = (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0
+                        event.accepted = ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0)
+                                         || root.rowArrow(event.key)
                     }
                     Keys.onPressed: function(event) {
+                        if (root.rowArrow(event.key)) {
+                            root.rowKey(event.key, (event.modifiers & Qt.ShiftModifier) !== 0)
+                            event.accepted = true
+                            return
+                        }
                         if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0) {
                             var ids = root.selRows
                             root.selRows = []
