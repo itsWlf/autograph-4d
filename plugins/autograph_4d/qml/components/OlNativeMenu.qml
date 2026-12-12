@@ -228,6 +228,12 @@ Item {
         return why
     }
 
+    // Put the Timeline panel into its curve editor (CompositionPanel.CurveEditorModuleType = 1),
+    // for the Attributes panel's curve button when no Outliner shows the editor.
+    function showCurves() {
+        try { if (panel) panel.activeModuleType = 1 } catch (e) { error = "" + e }
+    }
+
     // Run one entry: `path` as read() gave it, `eid` its entryID (checked, the menu may have
     // changed since it was read). True when it was run.
     function trigger(onLayer, path, eid) {

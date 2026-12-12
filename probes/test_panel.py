@@ -2065,6 +2065,79 @@ def s_keys5():
     _all_tabs()
 
 
+def s_curve1():
+    """A curve value (a Color Curves channel) has a button that opens its curve in Autograph's
+    curve editor."""
+    tl = S["tl"]
+    layer, _eff = S["inputs"]["Backdrop"]
+    tl.setSelectedRows([])
+    tl.activeComposition = S["inputs_comp"]
+    mod = Autograph.Effect("Autograph.ColorLookupModifier")
+    K.append(mod)
+    layer.param("source").getModifiersList(0).addModifier(mod, True)
+    _pick(layer)
+    _all_tabs()
+
+
+def s_curve2():
+    r = row("Master")
+    S["curve_row"] = r
+    check("curve_row_marked", r is not None and r.get("curve") is True, str(r and {k: r.get(k) for k in ("kind", "curve", "nativePath")}))
+    _scroll_to("Master")
+
+
+CURVE_HELPER = b"""
+import QtQuick
+QtObject {
+    property Item content: null
+    function type() { try { return content.compositionPanel.activeModuleType } catch (e) { return -1 } }
+    function strips() { try { content.compositionPanel.activeModuleType = 0 } catch (e) {} }
+}
+"""
+
+
+def _module_type(reset=False):
+    """The Timeline panel's mode: 0 = strips, 1 = curve editor (-1: not found)."""
+    from PySide6.QtCore import QByteArray, QUrl, Q_RETURN_ARG
+    from PySide6.QtQml import QQmlComponent
+    h = S.get("curve_helper")
+    if h is None:
+        c = QQmlComponent(Autograph.app.getQmlEngine())
+        c.setData(QByteArray(CURVE_HELPER), QUrl("test_panel_curve_helper.qml"))
+        h = c.create()
+        K.extend([c, h])
+        S["curve_helper"] = h
+        h.setProperty("content", next((it for it in all_items() if it.metaObject().className().startswith("CompositionPanelContent")), None))
+    if reset:
+        QMetaObject.invokeMethod(h, "strips")
+    return int(QMetaObject.invokeMethod(h, "type", Q_RETURN_ARG("QVariant")))
+
+
+def s_curve3():
+    r = S.get("curve_row")
+    btn = find(object_name="curveBtn_%s" % r["id"]) if r else None
+    S["curve_msgs"] = []
+    backend().message.connect(lambda text: S["curve_msgs"].append(text))
+    S["curve_before"] = _module_type()
+    if btn is not None:
+        QMetaObject.invokeMethod(btn, "clicked")
+    for _ in range(6):
+        QCoreApplication.processEvents()
+    S["curve_btn"] = btn is not None
+
+
+def s_curve4():
+    after = _module_type()
+    sel = S["tl"].getSelectedRows()
+    par = sel[0].model[1] if len(sel) == 1 else None
+    check("curve_button_opens_editor", S.get("curve_btn") and S.get("curve_before") == 0 and after == 1 and not S.get("curve_msgs")
+          and par is not None and par.getUniqueName() == "master",
+          "button %s, Timeline mode before %s, after %s, messages %s, %d rows selected (%s)" % (
+              S.get("curve_btn"), S.get("curve_before"), after, S.get("curve_msgs"), len(sel), par and par.getUniqueName()))
+    capture("35_curve_value.png")
+    _module_type(reset=True)
+
+
 def s_label_split():
     """The line between names and values: dragging it sets the width of the names (kept in the
     workspace); 0 is the automatic width again."""
@@ -2991,7 +3064,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
          (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (500, s_share5), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
-         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (500, s_keys1), (700, s_keys2), (700, s_keys3), (700, s_keys4), (900, s_keys5), (500, s_label_split), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
+         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (500, s_keys1), (700, s_keys2), (700, s_keys3), (700, s_keys4), (900, s_keys5), (500, s_label_split), (600, s_assets), (500, s_curve1), (1500, s_curve2), (800, s_curve3), (1000, s_curve4), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 
 # AG_ONLY: run only the first five steps (scene, panel), the steps whose names start with one of
 # these prefixes (comma separated), and the last one

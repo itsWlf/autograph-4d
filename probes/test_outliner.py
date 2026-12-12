@@ -788,6 +788,112 @@ def s_cap_keys():
     check("remove_layer", S["comp"].getNumLayers() == n and len(layers()) == 4, str(tree()))
 
 
+def curve_state():
+    pane = find(object_name="olCurvePane")
+    raw = QMetaObject.invokeMethod(pane, "debugState", Q_RETURN_ARG("QVariant")) if pane is not None else None
+    state = json.loads(str(raw)) if raw else {}
+    state["paneWidth"] = pane.width() if pane is not None else -1
+    state["paneVisible"] = bool(pane.isVisible()) if pane is not None else False
+    return state
+
+
+def s_curves1():
+    """Curve mode: Autograph's curve editor is borrowed from the Timeline and shown in place of
+    the strips; the keyframed values of the selected layers are selected in the Timeline."""
+    S["curves_sel"] = [r["name"] for r in layers() if r["selected"]]
+    call("select", uid("A"), False, False)
+    call("toggleKeys", uid("A"))
+    refresh()
+    call("setCurveMode", True)
+    refresh()
+
+
+def s_curves2():
+    b = backend()
+    st = curve_state()
+    sel = S["tl"].getSelectedRows()
+    names = sorted(set(r.model[0].getDisplayName() for r in sel if r.model[0] is not None))
+    check("curve_editor_shown", b.property("curveMode") is True and st.get("shown") and st.get("inPane") and st.get("visible")
+          and st.get("paneVisible") and abs(st.get("width", 0) - st["paneWidth"]) < 1 and st.get("type") == st.get("curveType")
+          and not st.get("error"), str(st))
+    check("curve_rows_selected", len(sel) >= 2 and by_name("A")["selected"], "%d rows of %s" % (len(sel), names))
+    capture("04_curves.png")
+    key = next((r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]), None)
+    other = [r for r in rows() if r["kind"] == "key" and r is not key]
+    if key is None:
+        check("curve_pick", False, "no Opacity key row")
+        return
+    n_all = len(sel)
+    call("curvePick", key["id"], False)
+    refresh()
+    key = next(r for r in rows() if r["id"] == key["id"])
+    n_one = len(S["tl"].getSelectedRows())
+    call("curvePick", key["id"], False)     # the same again: all curves
+    refresh()
+    n_back = len(S["tl"].getSelectedRows())
+    # the tools above the editor work Autograph's own curve toolbar
+    pane = find(object_name="olCurvePane")
+
+    def tool(fn, *args):
+        QMetaObject.invokeMethod(pane, fn, *[Q_ARG("QVariant", a) for a in args])
+        for _ in range(4):
+            QCoreApplication.processEvents()
+        refresh()
+        return curve_state()
+    st0 = curve_state()
+    call("setTime", 0.0)
+    refresh()
+    t0 = b.property("time")
+    tool("tool", "goToNext")
+    t1 = b.property("time")
+    g1 = tool("setGraph", "retimeGraph")["graph"]
+    g2 = tool("setGraph", "valueGraph")["graph"]
+    c1 = tool("setConstrain", not st0["constrain"])["constrain"]
+    c2 = tool("setConstrain", st0["constrain"])["constrain"]
+    bar = find(object_name="olCurveTools")
+    check("curve_tools", st0.get("hasTools") and st0.get("hasGraphBox") and st0.get("prev") and st0.get("next")
+          and bar is not None and bar.isVisible() and find(object_name="olUp") is None
+          and t1 > t0 and (g1, g2) == ("retimeGraph", "valueGraph") and c1 != st0["constrain"] and c2 == st0["constrain"],
+          "tools %s, time %s -> %s, graph %s %s, constrain %s %s %s, error %r" % (
+              {k: st0.get(k) for k in ("hasTools", "hasGraphBox", "prev", "next")}, t0, t1, g1, g2, st0["constrain"], c1, c2, curve_state().get("error")))
+    # a curve put into the editor by another panel stays: the Outliner does not select its own rows over it
+    mod = Autograph.Effect("Autograph.ColorLookupModifier")     # Color Curves: its channels are curve values
+    K.append(mod)
+    S["L"]["D"].param("source").getModifiersList(0).addModifier(mod, True)
+    master = mod.param("master")
+    K.append(master)
+    call("showCurveEditor")
+    S["tl"].setSelectedRows([S["tl"].getRow(master, 0)])
+    refresh(8)
+    for _ in range(6):
+        QCoreApplication.processEvents()
+    capture("05_curve_value.png")
+    held = len(S["tl"].getSelectedRows())
+    call("select", uid("A"), False, False)
+    refresh()
+    check("curve_hold", held == 1 and b.property("curveMode") is True and len(S["tl"].getSelectedRows()) == n_all,
+          "held %d rows, then %d" % (held, len(S["tl"].getSelectedRows())))
+    check("curve_pick", key.get("picked") is True and n_one == 2 and n_back == n_all,
+          "all %d, picked %d, back %d, picked flag %s" % (n_all, n_one, n_back, key.get("picked")))
+
+
+def s_curves3():
+    b = backend()
+    call("setCurveMode", False)
+    refresh()
+    for _ in range(5):
+        QCoreApplication.processEvents()
+    st = curve_state()
+    sel = S["tl"].getSelectedRows()
+    check("curve_editor_given_back", b.property("curveMode") is False and not st.get("shown") and not st.get("paneVisible")
+          and st.get("type") != st.get("curveType") and len(sel) == 1, "%s, %d rows selected" % (st, len(sel)))
+    call("toggleKeys", uid("A"))
+    call("clearSelection")
+    for k, name in enumerate(S["curves_sel"]):
+        call("select", uid(name), k > 0, False)
+    refresh()
+
+
 def s_link():
     b = backend()
     viewers = [dict(v)["id"] for v in b.property("viewers")]
@@ -1793,7 +1899,7 @@ def s_finish():
 
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
-         (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys),
+         (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys), (400, s_curves1), (1200, s_curves2), (600, s_curves3),
          (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (600, s_group), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
 
 

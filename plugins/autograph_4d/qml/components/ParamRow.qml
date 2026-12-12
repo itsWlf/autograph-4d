@@ -461,15 +461,49 @@ Item {
                     CutTip {}
                     Layout.preferredWidth: Math.max(40 * d.u, d.labelWidth - d.indent)
                 }
+                // A curve value: open its curve in Autograph's curve editor (in the Outliner,
+                // when that is open; else in the Timeline). Right of the names | values line,
+                // in the colour of the generator and modifier buttons.
+                Rectangle {
+                    id: curveBtn
+                    objectName: "curveBtn_" + d.row.id
+                    signal clicked()
+                    visible: !!d.row.curve
+                    implicitWidth: curveRow.implicitWidth + 16 * d.u
+                    implicitHeight: 22 * d.u
+                    radius: 3 * d.u
+                    readonly property color baseColor: Qt.lighter(UICore.Theme.lightBackgroundColor, 1.45)
+                    color: curveArea.pressed ? Qt.lighter(baseColor, 1.5) : (curveArea.containsMouse ? Qt.lighter(baseColor, 1.25) : baseColor)
+                    onClicked: d.backend.openCurveEditor(d.row.id)
+                    Row {
+                        id: curveRow
+                        anchors.centerIn: parent
+                        spacing: 6 * d.u
+                        IconImage {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 16 * d.u
+                            height: 16 * d.u
+                            sourceSize: Qt.size(width, height)
+                            source: "image://plugin-res/com.leftangle.AppLib/Icons/Timeline/Graph_Editor"
+                            color: UICore.Theme.textColor
+                        }
+                        UICore.Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Curve editor"
+                        }
+                    }
+                    MouseArea { id: curveArea; anchors.fill: parent; hoverEnabled: true; onClicked: curveBtn.clicked() }
+                    UICore.ToolTip { visible: curveArea.containsMouse; delay: 800; text: "Edit this curve in the curve editor" }
+                }
                 UICore.Text {
-                    visible: !(nativeLoader.item && nativeLoader.item.ok)
+                    visible: !(nativeLoader.item && nativeLoader.item.ok) && !d.row.curve
                     text: infoAdd.count > 0 ? "Empty: the plus adds to it" : (d.row.text ? d.row.text : "")
                     color: UICore.Theme.disabledTextColor
                     elide: Text.ElideRight
                     CutTip {}
                     Layout.fillWidth: true
                 }
-                Item { visible: nativeLoader.item && nativeLoader.item.ok; Layout.fillWidth: true }
+                Item { visible: (nativeLoader.item && nativeLoader.item.ok) || !!d.row.curve; Layout.fillWidth: true }
                 ListAdd {
                     id: infoAdd
                     listPath: d.row.listPath ? d.row.listPath : []

@@ -32,6 +32,7 @@ Rectangle {
 
     readonly property color barColor: "#181818"
     readonly property color buttonColor: "#444444"
+    readonly property color onColor: "#2c4158"          // a button that is on (OpacityBox's fill)
     readonly property color listColor: "#151515"
     readonly property color stripeColor: "#1c1c1c"
     readonly property color keyRowColor: "#101010"
@@ -633,12 +634,13 @@ Rectangle {
         id: bb
         property alias iconPath: bbBtn.iconPath
         property alias tip: bbBtn.tip
-        property alias lit: bbBtn.lit
+        // "on": the background turns blue (the opacity box's shade); the icon keeps its colour
+        property bool lit: false
         signal clicked()
         implicitWidth: 26 * root.u
         implicitHeight: 22 * root.u
         radius: 2 * root.u
-        color: root.buttonColor
+        color: lit ? root.onColor : root.buttonColor
         IconBtn { id: bbBtn; anchors.fill: parent; onClicked: bb.clicked() }
     }
 
@@ -747,20 +749,6 @@ Rectangle {
                     onActivated: root.openList(compChoice, root.backend.compositions, root.backend.compId,
                                                function(id) { root.backend.setComposition(id) })
                 }
-                BarButton {
-                    objectName: "olUp"
-                    iconPath: Qt.resolvedUrl("icons/ol_order_up.svg")
-                    tip: "Selected layers one place up in the render order"
-                    enabled: root.backend.selectionCount > 0
-                    onClicked: root.backend.moveInRender(1)
-                }
-                BarButton {
-                    objectName: "olDown"
-                    iconPath: Qt.resolvedUrl("icons/ol_order_down.svg")
-                    tip: "Selected layers one place down in the render order"
-                    enabled: root.backend.selectionCount > 0
-                    onClicked: root.backend.moveInRender(-1)
-                }
                 ChoiceBox {
                     id: linkChoice
                     objectName: "olLink"
@@ -776,6 +764,15 @@ Rectangle {
                         text: "Follow a viewer: the Outliner shows the composition that viewer shows"
                     }
                     HoverHandler { id: linkHover }
+                }
+                BarButton {
+                    objectName: "olCurves"
+                    iconPath: "Timeline/Graph_Editor"
+                    lit: root.backend.curveMode
+                    tip: root.backend.curveMode ? "Back to the strips" : "Curve editor: the curves of the selected layers' keyframed values, in place of the strips"
+                    enabled: root.backend.hasTimeline
+                    opacity: enabled ? 1 : 0.5
+                    onClicked: root.backend.setCurveMode(!root.backend.curveMode)
                 }
                 Item { Layout.fillWidth: true }
             }
@@ -810,6 +807,79 @@ Rectangle {
                         onClicked: root.openInput(frameText, String(root.backend.frame),
                                                   function(text) { var v = parseInt(text); if (!isNaN(v)) root.backend.setTime(v / root.backend.fps) })
                     }
+                }
+            }
+
+            // The curve editor's tools, above it and in line with the buttons on the left. They
+            // are Autograph's own (the Timeline's curve toolbar), worked through OlCurvePane.
+            Row {
+                objectName: "olCurveTools"
+                visible: root.backend.curveMode
+                x: root.stripX + 4 * root.u
+                y: 3 * root.u
+                height: 24 * root.u
+                spacing: 4 * root.u
+                // Value graph | Retime graph: one switch, the chosen side in the "on" colour
+                Rectangle {
+                    objectName: "olCurveGraph"
+                    width: graphSwitch.width + 2 * Math.round(root.u)
+                    height: 22 * root.u
+                    radius: 3 * root.u
+                    color: root.fieldColor
+                    border.width: 1
+                    border.color: root.fieldBorderColor
+                    Row {
+                        id: graphSwitch
+                        anchors.centerIn: parent
+                        spacing: 0
+                        BarButton {
+                            objectName: "olCurveValue"
+                            implicitWidth: 30 * root.u
+                            implicitHeight: 20 * root.u
+                            color: lit ? root.onColor : "transparent"
+                            iconPath: "Timeline/Value_Graph"
+                            lit: curvePane.graph === "valueGraph"
+                            tip: "Value graph: the values over time"
+                            onClicked: curvePane.setGraph("valueGraph")
+                        }
+                        BarButton {
+                            objectName: "olCurveRetime"
+                            implicitWidth: 30 * root.u
+                            implicitHeight: 20 * root.u
+                            color: lit ? root.onColor : "transparent"
+                            iconPath: "Timeline/Retime_Graph"
+                            lit: curvePane.graph === "retimeGraph"
+                            tip: "Retime graph: the speed along the values"
+                            onClicked: curvePane.setGraph("retimeGraph")
+                        }
+                    }
+                }
+                Item { width: 8 * root.u; height: 1 }
+                BarButton {
+                    objectName: "olCurvePrev"
+                    iconPath: "Timeline/Jump_to_Previous_Keyframes_Duo"
+                    tip: "Go to the previous keyframe"
+                    onClicked: curvePane.tool("goToPrev")
+                }
+                BarButton {
+                    objectName: "olCurveNext"
+                    iconPath: "Timeline/Jump_to_Next_Keyframes_Duo"
+                    tip: "Go to the next keyframe"
+                    onClicked: curvePane.tool("goToNext")
+                }
+                BarButton {
+                    objectName: "olCurveConstrain"
+                    iconPath: "Timeline/Constrain_XY"
+                    lit: curvePane.constrain
+                    tip: "Constrain a dragged keyframe to one direction (time or value)"
+                    onClicked: curvePane.setConstrain(!curvePane.constrain)
+                }
+                Item { width: 6 * root.u; height: 1 }
+                BarButton {
+                    objectName: "olCurveFit"
+                    iconPath: "Viewer/Frame_Selected_Objects"
+                    tip: "Frame the curves (F with the mouse over them)"
+                    onClicked: curvePane.fit()
                 }
             }
 
@@ -1029,7 +1099,7 @@ Rectangle {
             id: playhead
             objectName: "olPlayhead"
             readonly property real px: root.tx(root.backend.time)
-            visible: px >= 0 && px <= root.stripWidth
+            visible: px >= 0 && px <= root.stripWidth && !root.backend.curveMode
             x: root.stripX + px
             y: root.barHeight
             width: Math.max(1, Math.round(root.u))
@@ -1066,6 +1136,23 @@ Rectangle {
                 }
                 onDoubleClicked: root.backend.split = 0.36
             }
+        }
+
+        // ------------------------------------------------------------ curve editor
+        // Autograph's own, borrowed from the Timeline panel while the mode is on; it covers the
+        // strip side from the ruler to the zoom bar and has both of its own.
+        OlCurvePane {
+            id: curvePane
+            objectName: "olCurvePane"
+            z: 5
+            x: root.stripX
+            y: 30 * root.u          // below the band of its tools
+            width: root.stripWidth
+            height: parent.height - y
+            visible: root.backend.curveMode
+            timelineItem: root.backend.nativeTimelineItem
+            on: root.backend.curveMode
+            onLost: root.backend.setCurveMode(false)
         }
 
         // ------------------------------------------------------------ footer: filters | zoom bar
@@ -1359,8 +1446,18 @@ Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     text: r.isLayer ? (r.st.name ? r.st.name : "") : r.row.label
                     elide: Text.ElideRight
-                    color: r.isLayer ? UICore.Theme.textColor : UICore.Theme.disabledTextColor
+                    color: r.isLayer || r.st.picked ? UICore.Theme.textColor : UICore.Theme.disabledTextColor
                     opacity: r.isLayer && r.st.visible === false ? 0.5 : 1
+                }
+                // Curve mode: a click on a keyframed value's name draws only its curve (Ctrl
+                // adds or takes away; a second click shows all again).
+                MouseArea {
+                    objectName: "olCurvePick_" + r.row.id
+                    visible: !r.isLayer && root.backend.curveMode
+                    x: nameText.x - 6 * root.u
+                    width: Math.min(nameText.implicitWidth, nameText.width) + 12 * root.u
+                    height: parent.height
+                    onClicked: function(mouse) { root.backend.curvePick(r.row.id, (mouse.modifiers & Qt.ControlModifier) !== 0) }
                 }
 
                 // The dot and the name, padded to the row's height and a little to the sides:

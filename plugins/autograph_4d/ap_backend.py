@@ -1476,7 +1476,8 @@ class Backend(QObject):
         if cls in NATIVE_CLASSES and steps and self._native_host is not None:
             # drawn by Autograph's own editors; our rows for its children would only repeat them
             row = self._new_row(rows, "info", depth, parent, key, {
-                "label": label, "text": "Shown when the Inspector shows this layer", "nativePath": steps})
+                "label": label, "nativePath": steps, "curve": cls == "FCurveParam",
+                "text": "A curve: the button opens it in the curve editor" if cls == "FCurveParam" else "Shown when the Inspector shows this layer"})
             row.params = [p]
             return
         if not kids and not slot and cls == "Param" and self._is_link(p):
@@ -1492,8 +1493,9 @@ class Backend(QObject):
             # pins) the row gets a plus that adds through Autograph's own object (NativeList.qml)
             adders = _list_adders(p)
             row = self._new_row(rows, "info", depth, parent, key, {
-                "label": label, "text": "Empty: add with the plus" if adders else "Edit in the Inspector",
-                "nativePath": steps or [], "listApi": adders,
+                "label": label, "text": "Empty: add with the plus" if adders else (
+                    "A curve: the button opens it in the curve editor" if cls == "FCurveParam" else "Edit in the Inspector"),
+                "nativePath": steps or [], "listApi": adders, "curve": cls == "FCurveParam",
                 "listPath": (steps or []) if cls == "Param" else []})
             row.params = [p]
             return
@@ -3428,6 +3430,40 @@ class Backend(QObject):
                 self.message.emit("The generator does not fit %s in its current dimension mode." % row.static["label"])
         self._guard("setGenerator", run)
         self._structural_edit()
+
+    @Slot(int)
+    def openCurveEditor(self, rid):
+        """The curve button of a curve value (a Color Curves channel, a Remap Curve): show its
+        curve in Autograph's curve editor. The editor draws the rows selected in the Timeline,
+        so the value's row is selected there; an Outliner that is showing switches to its curve
+        editor, otherwise the Timeline panel itself does."""
+        import ap_live
+        row = self._rows_by_id.get(rid)
+        p = row.params[0] if row is not None and row.params else None
+        tl = self._tl
+        if p is None or not _alive(p) or tl is None:
+            self.message.emit("Autograph's Timeline panel is needed for this (a hidden tab is enough).")
+            return
+        ol = ap_live.get("outliner")
+        shown = ol is not None and getattr(ol, "_active", False) and hasattr(ol, "showCurveEditor")
+        if shown:
+            self._guard("curve editor", ol.showCurveEditor)
+
+        def select():
+            r = tl.getRow(p, 0)
+            self._keep_rows = [r]
+            tl.revealItem(r)
+            tl.setSelectedRows([r])
+            return True
+        if not self._guard("curve row", select):
+            self.message.emit("The Timeline does not list this value.")
+            return
+        if not shown:
+            b = self._timeline_menu()
+            if b is None:
+                self.message.emit("Autograph's Timeline panel is needed for this (a hidden tab is enough).")
+            else:
+                QMetaObject.invokeMethod(b, "showCurves")
 
     @Slot(int, int, str)
     def addModifier(self, rid, dim, class_id):
@@ -5476,7 +5512,8 @@ class Backend(QObject):
                  "isColor": bool(r.static.get("isColor")), "nd": r.static.get("nd", 1), "collapsed": bool(r.collapsed),
                  "nativePath": list(r.static.get("nativePath") or []),
                  "listPath": list(r.static.get("listPath") or []), "link": bool(r.static.get("linkCtl")),
-                 "chans": list(r.static.get("chans") or []), "shape": r.static.get("shapeKind", "")}
+                 "chans": list(r.static.get("chans") or []), "shape": r.static.get("shapeKind", ""),
+                 "curve": bool(r.static.get("curve"))}
                 for r in self._model.rows]
 
     @Slot(result="QVariantList")

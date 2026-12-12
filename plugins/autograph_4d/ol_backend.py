@@ -75,6 +75,7 @@ LM_SUBCOMP = "createSubCompositionFromSelection"
 # its own bookkeeping (the tree places, the ghost parents after a 2D / 3D switch).
 LM_OWN = {"remove": "remove", "toggle3D": "threeD"}
 KEY_SCAN_PER_POLL = 4       # layers whose params are searched for keyframes per poll
+CURVE_PUSH_GAP = 4          # polls between two pushes of the curve rows (curve mode)
 MAX_KEY_ROWS = 60
 # Row ids: a layer row is uid * ROW_ID_STRIDE, its key rows follow it (+ 1 + index), so
 # MAX_KEY_ROWS must stay below the stride.
@@ -217,6 +218,11 @@ class Backend(QObject):
         self._next_add_search = 0.0
         self._paint = None          # (flag, value, with children) of a switch drag (flagPaintBegin)
         self._paint_macro = False   # that drag opened an undo macro
+        self._curve_mode = False    # the strip side shows Autograph's curve editor (OlCurvePane.qml)
+        self._curve_pick = set()    # ids of the key rows chosen to be the only curves shown
+        self._curve_seen = -1       # how many rows the Timeline had selected right after our last push
+        self._curve_pushed = 0      # poll tick of that push
+        self._curve_hold = False    # another panel put a curve into the editor: leave the Timeline's selection alone
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -235,6 +241,7 @@ class Backend(QObject):
     selectionCount = Property(int, lambda self: len(self._sel), notify=changed)
     nativeAddButton = Property(QObject, lambda self: self._add_button, notify=changed)
     canGoBack = Property(bool, lambda self: bool(self._history), notify=changed)
+    curveMode = Property(bool, lambda self: self._curve_mode, notify=changed)
     snapTime = Property(float, lambda self: self._snap_time, notify=snapChanged)
 
     def _set_snap(self, t):
@@ -514,6 +521,8 @@ class Backend(QObject):
         self._guard("dimensions", ap_parent.sync_dimensions, self._comp)    # Inherit Dimension
         self._place_external_drop()
         self._refresh_selection()
+        if self._curve_mode:
+            self._curve_upkeep()
         self._scan_keys()
         self._refresh_rows()
 
@@ -871,6 +880,7 @@ class Backend(QObject):
         tl = self._tl
         if tl is None:
             return
+        self._curve_hold = False
         rows = []
         for uid in self._sel:
             L = self._by_uid.get(uid)
@@ -878,7 +888,103 @@ class Backend(QObject):
                 row = self._guard("row", tl.getRow, L.layer)
                 if row is not None:
                     rows.append(row)
+        if self._curve_mode:
+            rows.extend(self._guard("curve rows", self._curve_rows, tl) or [])
         self._guard("select", tl.setSelectedRows, rows)
+        self._curve_seen = self._selected_count(tl)
+        self._curve_pushed = self._tick
+
+    # ------------------------------------------------------------------ curve editor
+
+    def _selected_count(self, tl):
+        try:
+            return len(tl.getSelectedRows())
+        except Exception:
+            return -1
+
+    def _curve_rows(self, tl):
+        """The Timeline rows of the curves to draw: the keyframed values of the selected layers,
+        or of those only the key rows picked by a click on their name (curvePick). The curve
+        editor draws what is selected in the Timeline, and a layer row alone draws nothing."""
+        self._curve_pick = {rid for rid in self._curve_pick if rid // ROW_ID_STRIDE in self._sel}
+        out = []
+        for uid in self._sel:
+            L = self._by_uid.get(uid)
+            if L is None:
+                continue
+            if L.layer.getUniqueName() not in self._keys_open:
+                # closed key rows are only rescanned now and then
+                L.keyed_params = self._guard("keyed params", self._keyed_params, L.layer) or []
+                L.keyed = bool(L.keyed_params)
+            for k, (_label, p) in enumerate(L.keyed_params[:MAX_KEY_ROWS]):
+                if self._curve_pick and L.uid * ROW_ID_STRIDE + 1 + k not in self._curve_pick:
+                    continue
+                if p.getUniqueName() == "animatedVisibility":
+                    continue    # on / off: nothing to draw
+                try:
+                    dims = int(getattr(p, "numDimensions", 1) or 1)
+                except Exception:
+                    dims = 1
+                for d in range(dims):
+                    try:
+                        if p.getCurve(d).getKeyFrameCount() == 0:
+                            continue
+                        row = tl.getRow(p, d)
+                    except Exception:
+                        continue
+                    if row is not None:
+                        out.append(row)
+        return out
+
+    def _curve_upkeep(self):
+        """In curve mode: when the Timeline's selection is no longer what we made it (a layer
+        picked in the viewer, a new keyframed value), select the curves' rows again."""
+        tl = self._tl
+        if tl is None or self._drag is not None or self._curve_hold or self._tick - self._curve_pushed < CURVE_PUSH_GAP:
+            return
+        if self._selected_count(tl) != self._curve_seen:
+            self._push_selection()
+
+    @Slot(bool)
+    def setCurveMode(self, on):
+        """Show Autograph's curve editor in place of the strips, or the strips again."""
+        on = bool(on)
+        if on == self._curve_mode:
+            return
+        self._curve_mode = on
+        self._curve_pick = set()
+        self._push_selection()
+        self.changed.emit()
+        self._row_sig = None
+        self._refresh_rows()
+
+    @Slot()
+    def showCurveEditor(self):
+        """Another panel is about to put a curve into Autograph's curve editor (the Attributes
+        panel's button on a curve value such as a Color Curves channel): show the editor here,
+        and keep the Timeline's selection as that panel makes it until a layer or a key row is
+        chosen in the Outliner again."""
+        self.setCurveMode(True)
+        self._curve_hold = True
+
+    @Slot(int, bool)
+    def curvePick(self, rid, ctrl):
+        """A click on a key row's name in curve mode: draw only this value's curve (with Ctrl:
+        add it to, or take it from, the ones drawn). No key row picked = all of them."""
+        uid = rid // ROW_ID_STRIDE
+        if uid not in self._by_uid:
+            return
+        if uid not in self._sel:
+            self._sel = [uid]
+            self._anchor = uid
+            self._curve_pick = set()
+        if ctrl:
+            self._curve_pick.symmetric_difference_update({rid})
+        else:
+            self._curve_pick = set() if self._curve_pick == {rid} else {rid}
+        self._push_selection()
+        self.changed.emit()
+        self._refresh_rows()
 
     # ------------------------------------------------------------------ keyframes
 
@@ -1152,7 +1258,7 @@ class Backend(QObject):
         if row.kind == "layer":
             return self._guard("layer state", self._layer_state, L) or {}
         times = self._guard("key times", self._key_times, L, p) or []
-        return {"times": times, "selected": L.uid in self._sel,
+        return {"times": times, "selected": L.uid in self._sel, "picked": row.id in self._curve_pick,
                 "sel": [t for t in times if (row.id, round(t, 5)) in self._key_sel]}
 
     # ------------------------------------------------------------------ slots: composition, time, view
