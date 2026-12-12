@@ -661,3 +661,18 @@ open. What the user opens is remembered as before (`Backend._collapse`, by row k
 A test trap that showed with this: right after a click that rebuilds the tree, the new rows'
 items exist but are not laid out (two tags reported the same position). Let the event loop run
 before reading positions.
+
+## Cut-off text and the width of the names
+
+- `components/CutTip.qml` goes inside any `Text` that elides: while the mouse rests on it and
+  `truncated` is true, a tooltip shows the whole text (plus an optional `note`, which the value
+  rows use for "the selected items have different values"). It is in the names of values,
+  groups, effects and info rows, in a dropdown's current entry, a layer link's field and the
+  one-line summaries.
+- The width of the names was a share of the panel's width (27 %, between 96 and 170 px). It can
+  now be dragged: `Backend.labelSplit` (unscaled px, 0 = automatic, kept in the workspace),
+  `Main.qml` `labelWidth` / `valueX`, and the handle `labelDivider`, drawn only under the mouse.
+  Double click goes back to automatic. The values keep at least 90 px.
+- [tested] The handle is declared inside the ListView. **A child of a ListView (a Flickable)
+  becomes a child of its content item and scrolls with the rows**: it is held in place with
+  `y: rowList.contentY`.

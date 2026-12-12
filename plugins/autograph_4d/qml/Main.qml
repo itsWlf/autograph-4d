@@ -20,7 +20,14 @@ Rectangle {
     // Every size below is multiplied by the UI scale set in Autograph's preferences.
     readonly property real u: UICore.Theme.guiScaleFactor
     readonly property real contentWidth: debugWidth > 0 ? Math.min(debugWidth, width) : width
-    readonly property real labelWidth: Math.max(96 * u, Math.min(170 * u, contentWidth * 0.27))
+    // Width of the names in the Properties. On its own it follows the panel's width; the line
+    // between names and values can be dragged (backend.labelSplit, 0 = not dragged), and then
+    // leaves the values at least 90 px.
+    readonly property real labelWidth: backend.labelSplit > 0
+        ? Math.max(60 * u, Math.min(backend.labelSplit * u, contentWidth - (90 + 27 + 60) * u))
+        : Math.max(96 * u, Math.min(170 * u, contentWidth * 0.27))
+    // where the values start in a row: the keyframe button's column, then the name
+    readonly property real valueX: 27 * u + labelWidth
     readonly property string appIcons: "image://plugin-res/com.leftangle.AppLib/Icons/"
     readonly property bool hasTarget: backend.targetCount > 0
     // Layer tree: x of the divider between the name column and the tag column.
@@ -1389,6 +1396,39 @@ Rectangle {
                     delegate: ParamRow {
                         backend: root.backend
                         panel: root
+                    }
+                    // The line between names and values: drag it to give the names more or less
+                    // room, double click for the automatic width. Drawn only under the mouse.
+                    Rectangle {
+                        id: labelDivider
+                        objectName: "labelDivider"
+                        z: 5
+                        x: Math.round(root.valueX) - width / 2
+                        y: rowList.contentY         // a child of the list scrolls with it: stay at its top
+                        width: Math.max(1, Math.round(root.u))
+                        height: Math.min(rowList.height, rowList.contentHeight)
+                        color: labelDividerArea.containsMouse || labelDividerArea.pressed ? UICore.Theme.highlightColor : "transparent"
+                        MouseArea {
+                            id: labelDividerArea
+                            anchors.fill: parent
+                            anchors.leftMargin: -3 * root.u
+                            anchors.rightMargin: -3 * root.u
+                            hoverEnabled: true
+                            cursorShape: Qt.SplitHCursor
+                            preventStealing: true
+                            onPositionChanged: function(mouse) {
+                                if (!pressed)
+                                    return
+                                var p = mapToItem(rowList, mouse.x, mouse.y)
+                                root.backend.labelSplit = Math.max(60, (p.x - 27 * root.u) / root.u)
+                            }
+                            onDoubleClicked: root.backend.labelSplit = 0
+                            UICore.ToolTip {
+                                visible: labelDividerArea.containsMouse && !labelDividerArea.pressed
+                                text: "Drag: more or less room for the names\nDouble click: automatic"
+                                delay: 900
+                            }
+                        }
                     }
                     Keys.onShortcutOverride: function(event) {
                         event.accepted = ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) && root.selRows.length > 0)

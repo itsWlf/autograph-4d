@@ -39,6 +39,7 @@ from ap_backend import Row, RowModel, _children, _cls
 from ap_log import log
 import ap_hints as hints
 import ap_parent
+import ap_shortcuts
 
 POLL_MS = 150
 INV = Autograph.KeyFrame.InvalidTime
@@ -55,6 +56,9 @@ def _move_key(curve, old, new):
         return curve.moveKeyFrame(old, new, True)
     except TypeError:
         return curve.moveKeyFrame(old, new)
+
+
+_made = []      # layers the Outliner made itself, kept referenced
 
 
 LM_EDIT = ["copy", "paste", "pasteShared", "duplicate", "duplicateShared", "unshare", "reset", "remove"]
@@ -154,6 +158,8 @@ class Backend(QObject):
         self._rows = RowModel(self)
         self._project = None
         self._tl = None
+        self._tl_first = None
+        self._tl_comp_prev = None
         self._comp = None
         self._comp_id = ""
         self._compositions = []
@@ -193,6 +199,8 @@ class Backend(QObject):
         self._marquee_base = None   # (layer uids, keys) selected when a rectangle selection began
         self._pending_comp = None   # composition chosen in the dropdown, applied outside the click
         self._viewer_want = None    # (composition, poll tick) the linked viewer should reach
+        self._tl_first = None       # the workspace's first Timeline panel, looked up now and then
+        self._tl_comp_prev = None   # the composition that Timeline showed at the last poll
         self._viewer_forced = 0
         self._add_button = None     # the Timeline's "new layer" button (its menu is reused)
         self._engine = None         # an Attributes backend, used for its generator popup slots
@@ -270,6 +278,8 @@ class Backend(QObject):
             self._projsel = None
         self._project = None
         self._tl = None
+        self._tl_first = None
+        self._tl_comp_prev = None
         self._comp = None
         self._comp_id = ""
         self._comp_objs = {}
@@ -483,7 +493,7 @@ class Backend(QObject):
             self.release_handles()
             self._project = project
         self._tick += 1
-        tl = project.getLastFocusedTimelinePanel()
+        tl = self._first_timeline(project)
         if (tl is None) == self._has_timeline:
             self._has_timeline = tl is not None
             self.changed.emit()
@@ -560,6 +570,35 @@ class Backend(QObject):
             self._compositions, self._viewers = comps, viewers
             self.changed.emit()
 
+    def _first_timeline(self, project):
+        """The Timeline the Outliner works through and keeps in step: the first one of the
+        workspace ("Timeline 1"), whichever Timeline had the focus last. Looked up again every
+        few polls (panels come and go with the layout); without any, the one Autograph names
+        as last focused."""
+        if self._tl_first is None or self._tick % LISTS_EVERY == 1:
+            found = None
+            try:
+                tls = [p for p in project.getPanels() if isinstance(p, Autograph.TimelinePanel)]
+                if tls:
+                    found = min(tls, key=lambda p: (len(str(p.displayName)), str(p.displayName)))
+            except Exception:
+                log("outliner: looking for the first Timeline failed:\n" + traceback.format_exc())
+            if found is not self._tl_first:
+                self._tl_first = found
+                self._tl_comp_prev = None
+        return self._tl_first if self._tl_first is not None else project.getLastFocusedTimelinePanel()
+
+    def _show_in_timeline(self, comp):
+        """Make the Outliner's Timeline show this composition."""
+        if comp is None or self._tl is None:
+            return
+        try:
+            if self._tl.activeComposition is not comp:
+                self._tl.activeComposition = comp
+            self._tl_comp_prev = comp
+        except Exception:
+            log("outliner: setting the Timeline's composition failed:\n" + traceback.format_exc())
+
     def _viewer(self):
         """The viewer panel the Outliner is linked to, or None."""
         if not self._link:
@@ -570,10 +609,24 @@ class Backend(QObject):
         return None
 
     def _pick_composition(self):
-        """Linked to a viewer: show what the viewer shows. Otherwise keep the chosen
-        composition, starting with the Timeline's."""
+        """Which composition the Outliner shows, and with it its Timeline (the first one):
+        the two always show the same.
+          - Linked to a viewer: what the viewer shows. Opening a composition in that viewer
+            therefore opens it in the Timeline too.
+          - The Timeline was switched to another composition (in the Timeline itself, by a
+            double click in the Project panel): the Outliner follows, and a linked viewer is
+            given a moment to follow as well before it is set.
+          - Otherwise the chosen composition stays, and a Timeline that shows another one is
+            put back on it."""
         want = None
+        tl_comp = self._guard("timeline composition", lambda: self._tl.activeComposition) if self._tl is not None else None
+        switched = tl_comp is not None and self._tl_comp_prev is not None and tl_comp is not self._tl_comp_prev
+        self._tl_comp_prev = tl_comp
         viewer = self._viewer()
+        if switched and tl_comp is not self._comp and self._guard("alive", lambda: tl_comp.getUniqueName() in self._comp_objs):
+            self._use_composition(tl_comp)
+            if viewer is not None:
+                self._viewer_want = (tl_comp, self._tick + VIEWER_WAIT_TICKS)
         if viewer is not None:
             src = self._guard("viewer source", lambda: viewer.mainSource)
             if self._viewer_want is not None:
@@ -602,6 +655,8 @@ class Backend(QObject):
                     want = next(iter(self._comp_objs.values()))
         if want is not self._comp:
             self._use_composition(want)
+        elif want is not None and tl_comp is not want:
+            self._show_in_timeline(want)        # the Timeline drifted: the Outliner decides
 
     def _use_composition(self, comp):
         """Show another composition: forget the layers of the old one and make the Timeline show
@@ -614,12 +669,7 @@ class Backend(QObject):
         self._row_sig = None
         self._drag = None
         # The Timeline is the engine for time and selection, so it shows the same composition.
-        if comp is not None and self._tl is not None:
-            try:
-                if self._tl.activeComposition is not comp:
-                    self._tl.activeComposition = comp
-            except Exception:
-                log("outliner: setting the Timeline's composition failed:\n" + traceback.format_exc())
+        self._show_in_timeline(comp)
         self.changed.emit()
 
     def _refresh_time(self):
@@ -1645,6 +1695,74 @@ class Backend(QObject):
             if cur != i and cur >= 0:
                 comp.moveLayer(cur, i, True)
 
+    @Slot(result=bool)
+    def groupUnderNull(self):
+        """Group the selected layers under a new null (Cinema 4D's Alt + G): an empty layer is
+        made where the topmost of them sits in the tree, below the same parent when they all
+        share one, and they become its children. They stay where they are on screen. One undo
+        step; the null ends up selected."""
+        comp = self._comp
+        if comp is None:
+            return False
+        below = self._below
+        moving = self._unlocked([L for L in self._layers if L.uid in self._sel], "grouped")
+        # children of a selected layer travel with it
+        moving = [m for m in moving if not any(below(m.parent, o) for o in moving if o is not m)]
+        if not moving:
+            self.message.emit("Select the layers to group first.")
+            return False
+        parents = {id(m.parent) for m in moving}
+        new_parent = moving[0].parent if len(parents) == 1 else None
+        names = [L.layer.getUniqueName() for L in self._layers]
+        block = []
+        for m in moving:
+            block.extend(L.layer.getUniqueName() for L in self._layers if below(L, m))
+        rest = [n for n in names if n not in block]
+        at = len([n for n in names[:names.index(moving[0].layer.getUniqueName())] if n not in block])
+        made = []
+
+        def run():
+            null = Autograph.Layer2D()
+            _made.append(null)          # kept: an object made here and let go has crashed Autograph
+            comp.addLayer(null, True)
+            null.setDisplayName("Null")
+            made.append(null.getUniqueName())
+            if new_parent is not None:
+                ap_parent.place_in_tree(comp, null, new_parent.layer)
+            for m in moving:
+                ap_parent.place_in_tree(comp, m.layer, null)
+            self._apply_order(rest[:at] + made + block + rest[at:])
+        self._macro("Outliner: group under a null", run)
+        self._ghost_watch = None
+        self._refresh_layers()
+        new = [L for L in self._layers if made and L.layer.getUniqueName() == made[0]]
+        if new:
+            self._collapsed.discard(made[0])
+            self._sel = [new[0].uid]
+            self._key_sel = set()
+            self._push_selection()
+        self.changed.emit()
+        self._refresh_rows()
+        return bool(new)
+
+    # ---- the panel's own shortcuts (ap_shortcuts: one table, re-bindable)
+
+    SHORTCUTS = {"outliner.groupUnderNull": "groupUnderNull"}
+
+    @Slot(int, int, result=str)
+    def shortcutAction(self, key, modifiers):
+        """The command of the Outliner that this key press is bound to ("" for none)."""
+        return ap_shortcuts.action_for("outliner", key, modifiers)
+
+    @Slot(str, result=bool)
+    def runShortcut(self, command):
+        """Run a command of ap_shortcuts by its id."""
+        name = self.SHORTCUTS.get(str(command))
+        if not name:
+            return False
+        self._guard(command, getattr(self, name))
+        return True
+
     @Slot(int, int, str)
     def dropLayer(self, drag_uid, target_uid, where):
         """A drag in the tree. 'into': the dragged layers (the selection when the dragged row
@@ -2161,6 +2279,8 @@ class Backend(QObject):
             items.append(entry("unparent", "Unparent", ICONS + "Timeline/Parenting"))
         if L.kids:
             items.append(entry("children", "Select Children"))
+        key = ap_shortcuts.key_of("outliner.groupUnderNull")
+        items.append(entry("groupNull", "Group Under Null" + ("   (%s)" % key if key else ""), ICONS + "Generators/Null"))
         group("actions", label or "Actions", icon, items)
         _label, icon = info("switches")
         group("switches", "Switches", icon, some("switches", LM_SWITCHES))
@@ -2231,6 +2351,8 @@ class Backend(QObject):
                     ap_parent.unparent(self._comp, x.layer)
             self._macro("Outliner: unparent", run)
             self._ghost_watch = None
+        elif arg == "groupNull":
+            self.groupUnderNull()
         elif arg == "children":
             self._sel = [x.uid for x in self._layers if self._below(x, L) and x is not L]
             self._push_selection()

@@ -433,6 +433,7 @@ class Backend(QObject):
         self._saved_tabs = None     # the target's active tabs while a modifier is focused
         self._ptargets = []         # what the Properties show: the focused effect, or the targets
         self._tree_split = 170.0    # width of the tree's name column (unscaled pixels)
+        self._label_split = 0.0     # width of the names in the Properties (unscaled pixels); 0: automatic
         self._read_lists = set()    # multi-dimensional Params whose modifier lists are safe to read
         self._remap = None          # layer shown in place of a selected generator / modifier
         self._sel_targets = []      # the selection as it was read, before that replacement
@@ -495,6 +496,17 @@ class Backend(QObject):
 
     # Width of the layer tree's name column (the vertical divider), in unscaled pixels.
     treeSplit = Property(float, lambda self: self._tree_split, _set_tree_split, notify=sectionsChanged)
+
+    def _set_label_split(self, v):
+        v = float(v)
+        v = 0.0 if v <= 0 else max(60.0, min(2000.0, v))
+        if abs(v - self._label_split) > 0.01:
+            self._label_split = v
+            self.sectionsChanged.emit()
+
+    # Width of the names in the Properties, in unscaled pixels; 0: automatic (a share of the
+    # panel's width).
+    labelSplit = Property(float, lambda self: self._label_split, _set_label_split, notify=sectionsChanged)
 
     def _get_crumbs(self):
         out = [{"label": self._title, "icon": ""}]
@@ -628,6 +640,7 @@ class Backend(QObject):
         return {"showOverview": self._show_overview, "showProperties": self._show_properties,
                 "activeTabs": list(self._saved_tabs if self._saved_tabs is not None else self._active_tabs),
                 "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split,
+                "labelSplit": self._label_split,
                 "codeHeights": dict(self._code_heights)}
 
     def load_state(self, data):
@@ -644,6 +657,11 @@ class Backend(QObject):
             self._tree_split = max(60.0, min(2000.0, float(data.get("treeSplit", 170.0))))
         except (TypeError, ValueError):
             self._tree_split = 170.0
+        try:
+            v = float(data.get("labelSplit", 0.0))
+            self._label_split = 0.0 if v <= 0 else max(60.0, min(2000.0, v))
+        except (TypeError, ValueError):
+            self._label_split = 0.0
         heights = data.get("codeHeights")
         if isinstance(heights, dict):
             self._code_heights = {}

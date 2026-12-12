@@ -113,7 +113,8 @@ Rectangle {
     // Whether the list handles this key itself (asked before Autograph's shortcuts get it).
     function ownKey(event) {
         var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
-        return arrowKey(event) !== "" || event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
+        return backend.shortcutAction(event.key, event.modifiers) !== ""
+            || arrowKey(event) !== "" || event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
             || event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2
             || (ctrl && event.key === Qt.Key_A)
     }
@@ -908,6 +909,13 @@ Rectangle {
             // Autograph's.
             Keys.onShortcutOverride: function(event) { event.accepted = root.ownKey(event) }
             Keys.onPressed: function(event) {
+                // the panel's own shortcuts first (ap_shortcuts.py: Alt + G groups under a null)
+                var command = root.backend.shortcutAction(event.key, event.modifiers)
+                if (command !== "") {
+                    root.backend.runShortcut(command)
+                    event.accepted = true
+                    return
+                }
                 if (root.arrowKey(event) !== "") {
                     // Up / Down: the layer above / below. Right opens a layer's children (or
                     // its key rows), Left closes them.

@@ -130,6 +130,8 @@ Besides the project file and the workspace, the plugin keeps a few files in `%LO
 | `Autograph-autograph_4d-catalog.json` | A cache of generator and modifier names; safe to delete |
 | `Autograph-autograph_4d.log` | The plugin's log, started fresh each session |
 
+One more file is read when you make it yourself, and never written by the plugin: `Autograph-autograph_4d-shortcuts.json` gives a panel command another key, for example `{"outliner.groupUnderNull": "Ctrl+G"}` (the default is Alt + G: group the selected layers under a new null; `""` switches the key off).
+
 If a panel misbehaves, that log and `%LOCALAPPDATA%\Maxon\Autograph.log` are the first places to look, and worth attaching to a bug report.
 
 ## Repository layout

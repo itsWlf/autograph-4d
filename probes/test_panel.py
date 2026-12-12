@@ -2065,6 +2065,26 @@ def s_keys5():
     _all_tabs()
 
 
+def s_label_split():
+    """The line between names and values: dragging it sets the width of the names (kept in the
+    workspace); 0 is the automatic width again."""
+    root = find(object_name="attributesPanelRoot")
+    b = backend()
+    u = root.property("u")
+    auto = root.property("labelWidth")
+    b.setProperty("labelSplit", 230.0)
+    wide = root.property("labelWidth")
+    kept = b.save_state().get("labelSplit")
+    line = find(object_name="labelDivider")
+    at = line.property("x") + line.property("width") / 2 if line is not None else -1
+    S["label_split"] = (auto, wide, kept, at, u)
+    capture("34_label_split.png")
+    b.setProperty("labelSplit", 0.0)
+    check("label_split", abs(wide - 230.0 * u) < 1 and wide > auto and kept == 230.0 and abs(at - (wide + 27 * u)) < 2
+          and abs(root.property("labelWidth") - auto) < 0.5,
+          "automatic %s, dragged %s, kept %s, line at %s, back to %s" % (auto, wide, kept, at, root.property("labelWidth")))
+
+
 def s_assets():
     """Autograph 2027.1's built-in footage in the generator popup's source list: below the
     project's own sources; choosing one imports it once and makes it the source."""
@@ -2971,7 +2991,7 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
          (300, s_layer_list), (900, s_cap_layer_list), (300, s_parenting), (900, s_cap_parenting), (300, s_dim_roundtrip1), (1200, s_dim_roundtrip2), (1200, s_dim_roundtrip3), (300, s_inherit1), (3500, s_inherit2), (4000, s_inherit2b), (900, s_inherit3), (3000, s_inherit4), (1500, s_inherit5), (3000, s_inherit6), (2500, s_parenting_done), (300, s_presets), (900, s_cap_presets),
          (300, s_color), (900, s_cap_color), (1800, s_native), (1500, s_cap_native), (300, s_tags), (900, s_tags_mouse), (900, s_cap_tags), (300, s_channels), (900, s_cap_channels), (900, s_cap_channels2), (300, s_strip), (600, s_strip2), (300, s_share), (500, s_share2), (500, s_share3), (500, s_share4), (500, s_share5), (300, s_object_tabs), (900, s_cap_object_tabs), (300, s_row_preset), (700, s_row_preset2), (900, s_cap_row_preset),
          (300, s_overview1), (1500, s_overview2), (2500, s_overview2b), (600, s_overview3), (600, s_overview4), (900, s_cap_overview), (300, s_overview5), (600, s_overview6), (600, s_overview7),
-         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (500, s_keys1), (700, s_keys2), (700, s_keys3), (700, s_keys4), (900, s_keys5), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
+         (300, s_multi_menu), (500, s_paint_keys), (500, s_paint_tabs), (700, s_cap_paint), (500, s_paint_scroll1), (1500, s_paint_scroll2), (300, s_inputs1), (1500, s_inputs2), (900, s_inputs3), (700, s_cap_inputs), (1500, s_inputs4), (700, s_cap_inputs2), (1800, s_inputs5), (1800, s_inputs6), (2500, s_inputs7), (1800, s_cap_inputs3), (1800, s_inputs8), (700, s_cap_inputs4), (500, s_keys1), (700, s_keys2), (700, s_keys3), (700, s_keys4), (900, s_keys5), (500, s_label_split), (600, s_assets), (600, s_docked), (1200, s_cap_docked), (300, s_finish)]
 
 # AG_ONLY: run only the first five steps (scene, panel), the steps whose names start with one of
 # these prefixes (comma separated), and the last one

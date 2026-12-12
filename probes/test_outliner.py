@@ -808,8 +808,31 @@ def s_link():
     refresh(7)
     report["viewer_set_directly"] = b._viewer_forced
     check("linked_choice_sets_viewer", viewer.mainSource.getDisplayName() == "Main" and b.property("compName") == "Main", viewer.mainSource.getDisplayName())
+    # the Outliner and its Timeline always show the same composition. Linked: a composition
+    # opened in the viewer opens in the Timeline too ...
+    viewer.mainSource = S["second"]
+    refresh(3)
+    check("viewer_opens_in_timeline", b.property("compName") == "Second" and S["tl"].activeComposition.getDisplayName() == "Second",
+          "outliner %s, timeline %s" % (b.property("compName"), S["tl"].activeComposition.getDisplayName()))
+    # ... and one opened in the Timeline is followed by the Outliner and, a moment later, the viewer
+    S["tl"].activeComposition = S["comp"]
+    refresh(2)
+    now = b.property("compName")
+    refresh(7)
+    check("timeline_switch_followed", now == "Main" and b.property("compName") == "Main" and viewer.mainSource.getDisplayName() == "Main"
+          and S["tl"].activeComposition.getDisplayName() == "Main",
+          "outliner %s then %s, viewer %s, timeline %s" % (now, b.property("compName"), viewer.mainSource.getDisplayName(),
+                                                           S["tl"].activeComposition.getDisplayName()))
     call("setLink", "")
     refresh()
+    # not linked: the Timeline switched to another composition is followed as well
+    S["tl"].activeComposition = S["second"]
+    refresh(3)
+    unlinked = b.property("compName")
+    set_comp(S["comp"])
+    refresh(3)
+    check("unlinked_follows_timeline", unlinked == "Second" and b.property("compName") == "Main"
+          and S["tl"].activeComposition.getDisplayName() == "Main", "%s then %s" % (unlinked, b.property("compName")))
     check("order_kept_per_composition", tree() == [("B", 0), ("D", 0), ("A", 0), ("C", 1)], str(tree()))
 
 
@@ -1696,6 +1719,52 @@ def s_add_keys_done():
     refresh()
 
 
+def s_group():
+    """Alt + G (a real key press): the selected layers go below a new null, which is selected.
+    The key comes from ap_shortcuts and can be bound to another one."""
+    import ap_shortcuts
+    root = find(object_name=ROOT_NAME)
+    b = backend()
+    before = tree()
+    names = [n for n, depth in before if depth == 0][:2]
+    if len(names) < 2:
+        check("group_under_null", False, str(before))
+        return
+    call("select", uid(names[0]), False, False)
+    call("select", uid(names[1]), True, False)
+    refresh()
+    n = S["comp"].getNumLayers()
+    QMetaObject.invokeMethod(root, "focusList")
+    alt = Qt.AltModifier.value if hasattr(Qt.AltModifier, "value") else int(Qt.AltModifier)
+    bound = b.shortcutAction(Qt.Key_G.value if hasattr(Qt.Key_G, "value") else int(Qt.Key_G), alt)
+    press_key(root.window(), Qt.Key_G, Qt.AltModifier)
+    refresh(3)
+    after = tree()
+    sel = [r["name"] for r in layers() if r["selected"]]
+    at = next((i for i, (name, depth) in enumerate(after) if name == "Null"), -1)
+    kids = [name for name, depth in after[at + 1:at + 3]] if at >= 0 else []
+    depths = [depth for name, depth in after[at + 1:at + 3]] if at >= 0 else []
+    check("group_under_null", bound == "outliner.groupUnderNull" and S["comp"].getNumLayers() == n + 1 and sel == ["Null"]
+          and at == [nm for nm, _ in before].index(names[0]) and kids[0] == names[0] and names[1] in [nm for nm, dp in after if dp == 1]
+          and depths[0] == 1 and after[at][1] == 0,
+          "key bound to %r, %d -> %d layers, selected %s, tree %s" % (bound, n, S["comp"].getNumLayers(), sel, after))
+    # another key from the user's file; "" switches the shortcut off
+    old = ap_shortcuts.FILE
+    ap_shortcuts.FILE = os.path.join(OUT, "shortcuts_test.json")
+    try:
+        with open(ap_shortcuts.FILE, "w", encoding="utf-8") as f:
+            json.dump({"outliner.groupUnderNull": "Ctrl+Shift+N"}, f)
+        g = Qt.Key_G.value if hasattr(Qt.Key_G, "value") else int(Qt.Key_G)
+        nkey = Qt.Key_N.value if hasattr(Qt.Key_N, "value") else int(Qt.Key_N)
+        mods = (Qt.ControlModifier | Qt.ShiftModifier)
+        mods = mods.value if hasattr(mods, "value") else int(mods)
+        rebound = (b.shortcutAction(g, alt), b.shortcutAction(nkey, mods), ap_shortcuts.key_of("outliner.groupUnderNull"))
+    finally:
+        ap_shortcuts.FILE = old
+    check("shortcut_rebinds", rebound == ("", "outliner.groupUnderNull", "Ctrl+Shift+N")
+          and b.shortcutAction(g, alt) == "outliner.groupUnderNull", str(rebound))
+
+
 def s_cap_final():
     capture("02_parented.png")
     panel().maximized = False
@@ -1725,7 +1794,7 @@ def s_finish():
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
          (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys),
-         (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
+         (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (600, s_group), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
 
 
 # AG_SKIP: names of steps to leave out, comma separated (to bisect a crash)

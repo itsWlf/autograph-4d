@@ -387,3 +387,49 @@ compositions at once; whether `HOLD` = 1 s is always enough for Autograph's valu
   switch as expected; the switch writes the constant. That was so before this round.
 - Autograph's own Timeline switches have `clickDragActionEnabled`
   (`Layer2DStackRowEditor.qml`): the drag over switches exists there natively.
+
+## One composition for the Outliner and its Timeline
+
+The Outliner works through a Timeline panel (time, selection, menus), so the two must show the
+same composition. Since 2026-12-12 that Timeline is **the first one of the workspace**
+(`Backend._first_timeline`: the `TimelinePanel` with the lowest name among `getPanels()`, looked
+up every few polls), not the one that had the focus last: with two Timelines open the old rule
+made the Outliner jump between them. `_pick_composition` then keeps the three in step:
+
+- **Linked to a viewer**: the viewer's composition wins. Opening a composition in that viewer
+  opens it in the Outliner and in the Timeline. [tested]
+- **The Timeline was switched** (in the Timeline itself, by a double click in the Project
+  panel): seen as "its composition is another one than at the last poll". The Outliner follows;
+  a linked viewer gets `VIEWER_WAIT_TICKS` to follow by itself and is set after that. Without
+  this wait the viewer's old composition would be written back into the Timeline at the next
+  poll, and the Timeline could not be switched at all. [tested]
+- **Nothing changed but the Timeline shows another composition**: it is put back on the
+  Outliner's (`_show_in_timeline`).
+
+Every write to `activeComposition` also updates `_tl_comp_prev`, so the Outliner's own switch is
+not taken for the user's.
+
+## Group under a null, and the shortcuts table
+
+`Backend.groupUnderNull` (Alt + G, as in Cinema 4D; also "Group Under Null" in the layer menu's
+Actions): a `Layer2D()` named "Null" is made where the topmost selected layer sits in the tree,
+below the same parent when the selected layers share one; the selected layers (those whose
+ancestor is not selected too) get it as their place in the tree through
+`ap_parent.place_in_tree`, which keeps them where they are on screen; `_apply_order` puts the
+stack in step. One undo macro. [tested with a real key press]
+
+`ap_shortcuts.py` holds the panels' own shortcuts: `COMMANDS` maps an id
+(`"outliner.groupUnderNull"`) to a label and a default key in Qt's spelling (`"Alt+G"`). A JSON
+file `%LOCALAPPDATA%\Maxon\Autograph-autograph_4d-shortcuts.json` may give a command another
+key or `""` (none); it is read again when its time changes and never written by the plugin.
+A panel asks `action_for(panel, key, modifiers)` in its `Keys.onShortcutOverride` (to claim the
+key before Autograph's own shortcuts) and in `Keys.onPressed` (to run it), and `key_of(id)` for
+the text beside a menu entry. To add a command: a line in `COMMANDS`, a line in the backend's
+`SHORTCUTS` (id to method name). A shortcuts manager only has to write that file.
+
+- Keys are compared as numbers: `QKeySequence(text)[0]` gives a `QKeyCombination`; its
+  `key().value` and `keyboardModifiers().value` (masked to Shift / Ctrl / Alt / Meta) against
+  the event's `key` and `modifiers`.
+- [inferred] Alt + a letter is also how Windows opens a menu of the menu bar by its
+  underlined letter. The list claims the key in `ShortcutOverride`, which a script can check
+  only by sending that event itself; a real keyboard has not been tried.

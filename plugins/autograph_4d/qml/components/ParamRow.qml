@@ -278,6 +278,8 @@ Item {
                     text: d.row.label
                     font.bold: true
                     elide: Text.ElideRight
+                    Layout.maximumWidth: Math.max(60 * d.u, d.width * 0.6)
+                    CutTip {}
                     opacity: d.row.shapeKind && d.st && d.st.enabled === false ? 0.5 : 1
                     // the name itself selects the row
                     MouseArea {
@@ -291,7 +293,9 @@ Item {
                     text: d.hasGen ? d.st.gen : ""
                     color: UICore.Theme.disabledTextColor
                     elide: Text.ElideRight
+                    CutTip {}
                     Layout.leftMargin: 8 * d.u
+                    Layout.fillWidth: true
                 }
                 Item { Layout.fillWidth: true }
                 // An entry of a Shapes generator: on / off, and on a folder the plus that
@@ -413,6 +417,7 @@ Item {
                     text: d.row.label
                     font.bold: true
                     elide: Text.ElideRight
+                    CutTip {}
                     opacity: d.st && d.st.enabled === false ? 0.5 : 1
                     Layout.leftMargin: 4 * d.u
                     Layout.fillWidth: true
@@ -453,6 +458,7 @@ Item {
                 UICore.Text {
                     text: d.row.label ? d.row.label : ""
                     elide: Text.ElideRight
+                    CutTip {}
                     Layout.preferredWidth: Math.max(40 * d.u, d.labelWidth - d.indent)
                 }
                 UICore.Text {
@@ -460,6 +466,7 @@ Item {
                     text: infoAdd.count > 0 ? "Empty: the plus adds to it" : (d.row.text ? d.row.text : "")
                     color: UICore.Theme.disabledTextColor
                     elide: Text.ElideRight
+                    CutTip {}
                     Layout.fillWidth: true
                 }
                 Item { visible: nativeLoader.item && nativeLoader.item.ok; Layout.fillWidth: true }
@@ -562,12 +569,7 @@ Item {
                     elide: Text.ElideRight
                     color: d.st && d.st.mixed ? UICore.Theme.mainYellowColor : UICore.Theme.textColor
                     Layout.fillWidth: true
-                    UICore.ToolTip {
-                        visible: labelHover.hovered && !!(d.st && d.st.mixed)
-                        text: "The selected items have different values"
-                        delay: 700
-                    }
-                    HoverHandler { id: labelHover }
+                    CutTip { note: d.st && d.st.mixed ? "The selected items have different values" : "" }
                     // the name selects the value
                     MouseArea {
                         width: Math.min(parent.width, parent.implicitWidth) + 6
@@ -626,6 +628,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width
                 elide: Text.ElideRight
+                CutTip {}
                 color: UICore.Theme.disabledTextColor
                 text: {
                     var vals = d.st && d.st.vals ? d.st.vals : []
@@ -832,6 +835,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     text: choiceBox.currentLabel
                     elide: Text.ElideRight
+                    CutTip {}
                     color: d.st && d.st.mixed ? UICore.Theme.mainYellowColor : UICore.Theme.textColor
                 }
                 Chevron {
@@ -878,6 +882,7 @@ Item {
                     anchors.leftMargin: 8 * d.u
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
+                    CutTip {}
                     text: !d.st ? ""
                           : d.st.mixed ? "(differs between the selected layers)"
                           : refBox.on ? (d.st.text ? d.st.text : "None")
@@ -933,6 +938,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width
                 elide: Text.ElideRight
+                CutTip {}
                 color: UICore.Theme.disabledTextColor
                 readonly property int lines: d.st && d.st.vals ? String(d.st.vals[0]).split("\n").length : 0
                 text: d.hasGen ? "Driven by " + d.st.gen
