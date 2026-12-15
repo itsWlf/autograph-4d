@@ -26,6 +26,7 @@
 import QtQuick
 import QtQuick.Window
 import QtQml.Models
+import com.leftangle.AppLib 1.0 as AppLib
 
 QtObject {
     id: bridge
@@ -42,6 +43,18 @@ QtObject {
     property int nameRole: 266
     property int pluginRole: 258
     property int iconRole: 259
+
+    // The Project panel's thumbnail of one item, for components/SpPreview.qml (see thumb()).
+    property var treeRoles: ({})    // role name -> number, of the tree's and the grid view's model,
+    property var gridRoles: ({})    // set by Python
+    property bool thumbReady: false
+    property var thumbSource        // a path, or Autograph's own "draw this composition" value
+    property string thumbColorspace: ""
+    property string thumbDisplay: "default"
+    property string thumbView: "sRGB"
+    property bool thumbCorrected: false
+    property QtObject thumbEffect: null     // says when its picture is out of date (mustRefreshViews)
+    property int thumbSerial: 0             // counts up with every new thumbnail
 
     property var found: ({})        // unique name -> the QML-side ProjectItem
     property var ids: ({})          // "<internalId>:<row>" of an item's index in the tree model -> unique name
@@ -100,6 +113,63 @@ QtObject {
             out = JSON.stringify(list)
         } catch (e) {
             out = JSON.stringify([{ err: "" + e }])
+        }
+    }
+
+    function noThumb() {
+        thumbReady = false
+        thumbEffect = null
+        thumbSource = undefined
+        out = ""
+    }
+
+    // Look up the thumbnail of item u (in folder parentU). The tree's model says whether there is
+    // one to draw and in which colour space; its source only comes from the grid view's model,
+    // which lists nothing but the folder the Project panel is in. So for footage elsewhere the
+    // file's path is used (that is what the grid model gives for footage), and for a composition
+    // elsewhere the Project panel goes into that folder and back within this call.
+    function thumb(u, parentU, path) {
+        noThumb()
+        try {
+            var it = item(u)
+            var grid = content ? content.projectItemGridModel : null
+            if (!it || u === "" || !grid)
+                return
+            var idx = treeModel.indexFromItem(it, 0)
+            function role(name, other) {
+                var v = treeRoles[name] === undefined ? undefined : treeModel.data(idx, treeRoles[name])
+                return v === undefined || v === null ? other : v
+            }
+            if (!idx.valid || role("thumbnailProvider", 0) !== AppLib.ProjectItemGridModel.GraphRender)
+                return
+            function fromGrid() {
+                var g = grid.indexFromItem(it, 0)
+                return g.valid ? grid.data(g, gridRoles.thumbnailSource) : undefined
+            }
+            var src = fromGrid()
+            if (src === undefined && path !== "")
+                src = path
+            if (src === undefined) {
+                var folder = item(parentU)
+                if (!folder)
+                    return
+                pp.goTo(folder)
+                try { src = fromGrid() } finally { if (pp.canGoBack) pp.goBack(); else pp.resetCurrentItem() }
+            }
+            if (src === undefined || src === null)
+                return
+            thumbColorspace = "" + role("thumbnailInputColorspace", "")
+            thumbView = "" + role("thumbnailViewName", "sRGB")
+            thumbDisplay = "" + role("thumbnailDisplayName", "default")
+            thumbCorrected = !!role("thumbnailCCEnabled", false)
+            thumbEffect = it.internalEffect !== undefined ? it.internalEffect : null
+            thumbSource = src
+            ++thumbSerial
+            thumbReady = true
+            out = "ok"
+        } catch (e) {
+            noThumb()
+            out = "ERR " + e
         }
     }
 

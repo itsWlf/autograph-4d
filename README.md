@@ -87,6 +87,7 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 ![Sources panel](readme_assets/sources.png)
 
+- A preview of the selected item with its details (size, duration, frame rate, codec...) above the list, on or off with a button. Move the mouse over the picture to scrub through a composition or a film.
 - The project's items as a tree with folders, in an order of your own that is saved with the project.
 - Make one composition per selected source or composition, one composition from the whole selection, or one from the passes of a multi-layer EXR. Add compositions to the render queue.
 - With several items selected, the composition button makes one composition from them (layers in the order of the rows) and the folder button puts them into a new folder; "Add to New Folder" is also in the right-click menu.
@@ -116,7 +117,7 @@ The code of a sixth panel, for the options of the viewer's tools, is in the plug
 - **Drags from one panel to another are largely untried**, as are some dialogs. The automated tests drive the panels by script; they cannot judge how a control feels under a real mouse.
 - The Outliner has no work area, audio or curve editing. Parenting with cameras, lights and meshes is untested.
 - Autograph crashes when a layer is switched between 2D and 3D while a layer parented to it was itself switched in the Timeline. The panels repair such a layer when they see it, but only while one of them is visible.
-- The Sources panel has no thumbnails or grid view.
+- The Sources panel has no grid view; it shows a picture of the selected item only.
 
 ## Files the plugin writes
 

@@ -144,12 +144,18 @@ COLUMN_DEFAULT = 110
 COLUMN_MIN, COLUMN_MAX = 30, 4000
 PENDING_POLLS = 25          # polls (POLL_MS each, ~5 s) to wait for the items Autograph makes
 CONTENT_RETRY_SECONDS = 2.0  # how often the Project panel's item is looked for while it is missing
+# The details beside the preview: [native column, label], in this order.
+PREVIEW_LINES = [["Type", "Type"], ["Resolution", "Size"], ["Duration", "Duration"], ["Framerate", "Framerate"],
+                 ["File Size", "File size"], ["Format", "Format"], ["Video Codec", "Codec"], ["Image Bit-Depth", "Bit depth"],
+                 ["Start TC", "Start"], ["End TC", "End"], ["Sample-Rate", "Sample rate"], ["Audio Channels", "Channels"],
+                 ["Audio Codec", "Audio codec"], ["Audio Bit-Depth", "Audio depth"], ["File Path", "Path"]]
 NEEDS_PROJECT_PANEL = "%s needs Autograph's Project panel in the workspace (a hidden tab is enough)."
 
 
 class Backend(QObject):
     changed = Signal()
     message = Signal(str)
+    previewChanged = Signal()
     renameRequested = Signal(int)       # a new item: the row should open its name editor
 
     def __init__(self, parent=None):
@@ -195,6 +201,9 @@ class Backend(QObject):
         self._marquee_base = None
         self._pushed = None         # the selection last sent to the Project panel
         self._drag = False
+        self._preview_on = True     # the preview of the selected item is shown
+        self._preview = {"count": 0}
+        self._preview_key = None    # the item whose thumbnail the bridge holds
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -222,6 +231,9 @@ class Backend(QObject):
     canUp = Property(bool, lambda self: self._root != "", notify=changed)
     rootName = Property(str, lambda self: self._items[self._root].name if self._root in self._items else "", notify=changed)
     selCount = Property(int, lambda self: len(self._sel), notify=changed)
+    previewOn = Property(bool, lambda self: self._preview_on, notify=changed)
+    previewInfo = Property("QVariantMap", lambda self: self._preview, notify=previewChanged)
+    bridge = Property(QObject, lambda self: self._bridge, notify=changed)
     itemCount = Property(int, lambda self: len(self._items), notify=changed)
 
     # ------------------------------------------------------------------ lifetime and persistence
@@ -241,8 +253,11 @@ class Backend(QObject):
         self._keep = []
         self._pushed = None
         self._row_sig = None
+        self._preview, self._preview_key = {"count": 0}, None
+        self.previewChanged.emit()
         if self._bridge is not None:
             try:
+                self._call("noThumb")       # it holds on to a composition of this project
                 self._bridge.setProperty("content", None)
             except Exception:
                 pass
@@ -257,8 +272,9 @@ class Backend(QObject):
         self._bridge_comp = None
 
     def save_state(self):
-        """What the workspace keeps: the columns shown, in their order, with their widths."""
-        return {"columns": [list(c) for c in self._cols]}
+        """What the workspace keeps: the columns shown, in their order, with their widths, and
+        whether the preview is shown."""
+        return {"columns": [list(c) for c in self._cols], "preview": self._preview_on}
 
     def load_state(self, data):
         """Take back what the workspace kept (the columns)."""
@@ -271,6 +287,7 @@ class Backend(QObject):
                 continue
             if title in ALL_COLUMNS and title not in [x[0] for x in cols]:
                 cols.append([title, width])
+        self._preview_on = bool(data.get("preview", True))
         if cols:
             if "Name" not in [x[0] for x in cols]:
                 cols.insert(0, list(DEFAULT_COLUMNS[0]))
@@ -405,6 +422,8 @@ class Backend(QObject):
         if content is not None:
             try:
                 model = self._bridge.property("treeModel")
+                for prop, m in (("treeRoles", model), ("gridRoles", content.property("projectItemGridModel"))):
+                    self._bridge.setProperty(prop, {bytes(v).decode(): int(k) for k, v in m.roleNames().items()})
                 for key, name in model.roleNames().items():
                     prop = {"name": "nameRole", "projectItemPluginID": "pluginRole", "thumbnailSource": "iconRole"}.get(bytes(name).decode())
                     if prop:
@@ -582,7 +601,86 @@ class Backend(QObject):
         ok = (not text or text in it.name.lower()) and (not self._type or (it.cols and it.cols[0] == self._type))
         return ok or any(self._matches(k) for k in self._children(it.u))
 
+    # ------------------------------------------------------------------ preview
+
+    @Slot(bool)
+    def setPreview(self, on):
+        """Show or hide the preview of the selected item."""
+        self._preview_on = bool(on)
+        self.changed.emit()
+        self._guard("preview", self._refresh_preview)
+
+    def _refresh_preview(self):
+        """Bring the preview up to date with the selection: the picture (looked up by the bridge
+        only when another item is selected, or its file or size changed) and the details."""
+        if not self._preview_on:
+            info, key = {"count": 0}, None
+        else:
+            sel = [self._by_uid[u] for u in self._sel if u in self._by_uid]
+            info, key = {"count": len(sel)}, None
+            if len(sel) == 1:
+                it = sel[0]
+                lines, aspect = self._preview_details(it)
+                info.update(title=it.name, icon=it.icon, lines=lines, aspect=aspect)
+                if not it.folder:
+                    key = (it.u, it.parent, self._col(it, "File Path"), self._col(it, "Resolution"))
+            elif sel:
+                kinds = {}
+                for it in sel:
+                    kind = (it.cols[0] if it.cols else "") or it.kind.capitalize()
+                    kinds[kind] = kinds.get(kind, 0) + 1
+                info.update(title="%d items selected" % len(sel),
+                            lines=[{"k": k, "v": str(n)} for k, n in sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))])
+        if key != self._preview_key and self._native():
+            self._preview_key = key
+            if key is None:
+                self._call("noThumb")
+            else:
+                said = self._call("thumb", *key[:3])
+                if said.startswith("ERR"):
+                    log("sources: thumbnail of %s: %s" % (key[0], said))
+        if info != self._preview:
+            self._preview = info
+            self.previewChanged.emit()
+
+    def _preview_details(self, it):
+        """(the details of one item, its proportions): what the Project panel's columns say about
+        it, and what a composition or a folder holds. The column calls a usual size by its name
+        ("HD"), so a composition's size comes from the composition; footage with such a name has
+        proportions 0, not known, and is drawn over the whole frame."""
+        texts = {title: self._col(it, title) for title, _label in PREVIEW_LINES}
+        for title in ("Start TC", "End TC"):
+            if texts[title] == "Still":
+                texts[title] = ""       # the duration says so already
+        aspect, extra = 0.0, None
+        m = re.match(r"\s*(\d+)\s*x\s*(\d+)", texts["Resolution"])
+        if m and int(m.group(1)) and int(m.group(2)):
+            aspect = int(m.group(1)) / int(m.group(2))
+        if it.folder:
+            n = len(self._children(it.u))
+            extra = {"k": "Holds", "v": "%d item%s" % (n, "" if n == 1 else "s")}
+        elif it.comp:
+            item = self._project_item(it)
+            comp = item.getMainEffectInstance() if item is not None else None
+            if isinstance(comp, Autograph.Composition):
+                w, h, par = comp.getFormat()[:3]
+                if w and h:
+                    aspect = w * (par or 1.0) / h
+                    size = "%dx%d" % (w, h)
+                    if size not in texts["Resolution"]:
+                        texts["Resolution"] = "%s (%s)" % (texts["Resolution"], size) if texts["Resolution"] else size
+                extra = {"k": "Layers", "v": str(comp.getNumLayers())}
+        lines = [{"k": label, "v": texts[title]} for title, label in PREVIEW_LINES if texts[title]]
+        if extra:
+            lines.insert(4 if it.comp else 1, extra)
+        return lines, float(aspect)
+
     def _refresh_rows(self):
+        """The rows, and the preview of what is selected among them."""
+        self._build_rows()
+        self._guard("preview", self._refresh_preview)
+
+    def _build_rows(self):
         """Flatten the tree into rows: the shown folder's items, depth first, open folders only
         (every folder while a filter is on). The model is reset only when the rows themselves
         changed; otherwise each row just gets its new state."""
@@ -1884,4 +1982,5 @@ class Backend(QObject):
         """A plain snapshot of the panel's state (used by the tests)."""
         return {"native": self._native(), "items": len(self._items), "sel": [self._by_uid[u].u for u in self._sel if u in self._by_uid],
                 "root": self._root, "pending": self._pending is not None, "header": dict(self._header), "types": list(self._types), "columns": [list(c) for c in self._cols],
+                "previewOn": self._preview_on, "preview": dict(self._preview),
                 "order": {k: list(v) for k, v in self._order.items()}}

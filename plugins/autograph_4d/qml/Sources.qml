@@ -23,6 +23,7 @@ Rectangle {
     // the Outliner's colours
     readonly property color barColor: "#181818"
     readonly property color buttonColor: "#444444"
+    readonly property color onColor: "#2c4158"          // a button that is on, as in the Outliner
     readonly property color listColor: "#151515"
     readonly property color stripeColor: "#1c1c1c"
     readonly property color selectColor: "#183952"
@@ -323,11 +324,12 @@ Rectangle {
         property alias iconPath: bbBtn.iconPath
         property alias tip: bbBtn.tip
         property bool flat: false
+        property bool lit: false        // "on": the background turns blue
         signal clicked()
         implicitWidth: 26 * root.u
         implicitHeight: 22 * root.u
         radius: 2 * root.u
-        color: flat ? "transparent" : root.buttonColor
+        color: lit ? root.onColor : (flat ? "transparent" : root.buttonColor)
         IconBtn { id: bbBtn; anchors.fill: parent; onClicked: bb.clicked() }
     }
 
@@ -335,7 +337,7 @@ Rectangle {
     Rectangle {
         id: header
         width: parent.width
-        height: navRow.height + toolRow.height + columns.height
+        height: navRow.height + toolRow.height + previewBox.height + columns.height
         color: root.barColor
         z: 2
 
@@ -407,6 +409,14 @@ Rectangle {
             }
             Item { Layout.fillWidth: true }
             BarButton {
+                objectName: "spPreviewToggle"
+                flat: true
+                lit: root.backend.previewOn
+                iconPath: "Medias_Types/Raster_Still_Image"
+                tip: root.backend.previewOn ? "Hide the preview" : "Preview: a picture of the selected item with its details"
+                onClicked: root.backend.setPreview(!root.backend.previewOn)
+            }
+            BarButton {
                 id: viewButton
                 objectName: "spViewMenu"
                 flat: true
@@ -422,12 +432,38 @@ Rectangle {
             }
         }
 
+        // The selected item: its picture and its details. In a file of its own, made only while it
+        // is shown, so that a failure stays there.
+        Item {
+            id: previewBox
+            objectName: "spPreviewBox"
+            y: navRow.height + toolRow.height
+            width: parent.width
+            height: root.backend.previewOn ? 112 * root.u : 0
+            visible: root.backend.previewOn
+            clip: true
+            Loader {
+                id: previewLoader
+                objectName: "spPreview"
+                x: 6 * root.u
+                y: 4 * root.u
+                width: parent.width - 12 * root.u
+                height: 104 * root.u
+                active: root.backend.previewOn
+                source: "components/SpPreview.qml"
+                onLoaded: {
+                    item.bridge = Qt.binding(function() { return root.backend.bridge })
+                    item.info = Qt.binding(function() { return root.backend.previewInfo })
+                }
+            }
+        }
+
         // column titles: drag to reorder, the right edge to resize, right click for the list
         ColumnBar {
             id: columns
             objectName: "spColumns"
             namePrefix: "sp"
-            y: navRow.height + toolRow.height
+            y: navRow.height + toolRow.height + previewBox.height
             width: parent.width
             lineColor: root.lineColor
             resizable: true

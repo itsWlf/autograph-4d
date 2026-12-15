@@ -1106,6 +1106,135 @@ def s_sequences3():
     call("clearSelection")
 
 
+def _preview():
+    """What the preview shows: SpPreview.qml's debugState."""
+    from PySide6.QtCore import Q_RETURN_ARG
+    loader = find(object_name="spPreview")
+    item = loader.childItems()[0] if loader is not None and loader.childItems() else None
+    raw = QMetaObject.invokeMethod(item, "debugState", Q_RETURN_ARG("QVariant")) if item is not None else None
+    st = json.loads(str(raw)) if raw else {}
+    st["keys"] = {x["k"]: x["v"] for x in st.get("lines", [])}
+    return st
+
+
+def s_preview1():
+    """The preview: a composition inside a folder for later, then a still at the top level."""
+    folder = S["proj"].createFolder(None, True)
+    folder.setDisplayName("Comps")
+    comp = S["proj"].createComposition(folder, True)
+    comp.getProjectItem().setDisplayName("Inner")
+    layer = Autograph.Layer2D()
+    comp.addLayer(layer, True)
+    gen = Autograph.Effect("Autograph.CheckerboardGenerator")
+    layer.param("source").setGeneratorEffect(gen, 0, True)
+    K.extend([folder, comp, layer, gen])
+    S["inner"] = (comp, layer)
+    call("setFilter", "")
+    call("setFilterType", "")
+    call("goHome")
+    refresh(2)
+    call("expandAll", True)
+    refresh()
+    call("select", uid("Plate A.png"), False, False)
+    refresh()
+
+
+def s_preview2():
+    st = _preview()
+    check("preview_still", st.get("picture") and st["drawn"] and st["title"] == "Plate A.png" and st["keys"].get("Size", "").startswith("640")
+          and st["source"].endswith("Plate A.png") and abs(st["w"] / st["h"] - 640 / 360) < 0.05 and not st["icon"], str(st))
+    capture("10_preview_still.png")
+    call("select", uid("Inner"), False, False)
+    refresh(3)
+
+
+def s_preview3():
+    st = _preview()
+    s2 = state()
+    check("preview_nested_comp", st.get("picture") and st["drawn"] and "Functor" in st["source"] and st["keys"].get("Layers") == "1"
+          and "1920x1080" in st["keys"].get("Size", ""), str(st))
+    check("preview_keeps_selection", s2["sel"] == [by_name("Inner")["unique"]], str(s2["sel"]))
+    capture("11_preview_comp.png")
+    # opened in the Timeline, as when somebody works on it
+    S["tl"].activeComposition = S["inner"][0]
+
+
+def s_preview3a():
+    refresh()
+    st = _preview()
+    S["preview_renders"] = st["renders"]
+    S["inner"][1].param("opacity").setValue(0.2, INV, 0, True)
+
+
+def s_preview3b():
+    st = _preview()
+    check("preview_follows_edit", st["renders"] > S["preview_renders"] and st["drawn"], "%s then %s" % (S["preview_renders"], st["renders"]))
+    capture("14_preview_after_edit.png")
+    S["tl"].activeComposition = S["comp"]
+    S["inner"][0].setFormat(1080, 1920, 1.0)        # portrait: the picture takes that shape
+    call("select", uid("Plate B.png"), False, False)
+    refresh(3)
+
+
+def s_preview4():
+    st = _preview()
+    check("preview_nested_still", st.get("picture") and st["drawn"] and st["source"].replace("\\", "/").endswith("Plate B.png"), str(st))
+    seq = next((r["state"]["name"] for r in rows() if "walk" in r["state"]["name"] and "#" in r["state"]["name"]), None)
+    S["preview_seq"] = seq
+    call("select", uid(seq or "Inner"), False, False)
+    refresh(3)
+
+
+def s_preview5():
+    st = _preview()
+    check("preview_sequence", S["preview_seq"] is not None and st.get("picture") and st["drawn"], str(st))
+    capture("12_preview_sequence.png")
+    S["preview_nested_seq"] = "My Run"
+    call("select", uid("My Run"), False, False)
+    refresh(3)
+
+
+def s_preview6():
+    st = _preview()
+    check("preview_nested_sequence", st.get("picture") and st["drawn"], str(st))
+    call("select", uid("Plate A.png"), False, False)
+    call("select", uid("Main"), True, False)
+    call("select", uid("Inner"), True, False)
+    refresh()
+
+
+def s_preview7():
+    st = _preview()
+    check("preview_several", st.get("multi") is True and not st["picture"] and not st["icon"] and st["title"] == "3 items selected"
+          and st["keys"].get("Composition") == "2", str(st))
+    capture("13_preview_several.png")
+    call("select", uid("Comps"), False, False)
+    refresh()
+    st = _preview()
+    check("preview_folder", st["icon"] and not st["picture"] and st["keys"].get("Holds") == "1 item", str(st))
+    call("clearSelection")
+    refresh()
+    st = _preview()
+    check("preview_nothing", st["count"] == 0 and st["title"] == "Nothing selected" and not st["icon"] and not st["multi"], str(st))
+    lst, b = find(object_name="spList"), backend()
+    top = lst.y()
+    click(find(object_name="spPreviewToggle"))
+    refresh()
+    off = (b.property("previewOn"), lst.y() < top - 50, b.save_state()["preview"])
+    b.load_state({"columns": [list(c) for c in b._cols], "preview": True})
+    refresh()
+    check("preview_toggle", off == (False, True, False) and b.property("previewOn") is True and abs(lst.y() - top) < 1, "%s, list at %s then %s" % (off, top, lst.y()))
+    refresh()
+    call("select", uid("Inner"), False, False)
+    refresh(3)
+    for _ in range(6):
+        QCoreApplication.processEvents()
+    st = _preview()
+    check("preview_portrait", abs(st["w"] / st["h"] - 1080 / 1920) < 0.05 and "1080x1920" in st["keys"].get("Size", ""), str(st))
+    call("select", uid("Inner"), False, False)      # left selected, with its picture, until the project closes
+    refresh()
+
+
 def s_columns1():
     """2026-12-05: the column titles are reordered by dragging; a right click opens a list
     with check marks that stays open."""
@@ -1228,7 +1357,7 @@ def s_scroll3():
 
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2500, s_ready), (500, s_tree), (1200, s_copy), (600, s_edit),
-         (900, s_cap), (600, s_mouse), (900, s_cap2), (1200, s_dropped), (900, s_removed), (900, s_exr_scene), (1500, s_menus), (1500, s_passes), (700, s_menu_click), (900, s_menu_sub), (700, s_menu_button), (500, s_ownership), (900, s_multi), (900, s_cap3), (500, s_sequences1), (1200, s_sequences2), (1500, s_sequences3), (500, s_columns1), (700, s_columns2), (700, s_columns3), (500, s_scroll1), (900, s_scroll2), (1500, s_scroll3), (1200, s_cap_docked), (400, s_finish)]
+         (900, s_cap), (600, s_mouse), (900, s_cap2), (1200, s_dropped), (900, s_removed), (900, s_exr_scene), (1500, s_menus), (1500, s_passes), (700, s_menu_click), (900, s_menu_sub), (700, s_menu_button), (500, s_ownership), (900, s_multi), (900, s_cap3), (500, s_sequences1), (1200, s_sequences2), (1500, s_sequences3), (500, s_preview1), (1500, s_preview2), (1800, s_preview3), (1500, s_preview3a), (2500, s_preview3b), (1500, s_preview4), (1500, s_preview5), (1500, s_preview6), (700, s_preview7), (500, s_columns1), (700, s_columns2), (700, s_columns3), (500, s_scroll1), (900, s_scroll2), (1500, s_scroll3), (1200, s_cap_docked), (400, s_finish)]
 
 
 # Optional: AG_REAL_EXR=<first frame of a real multi-layer EXR sequence> also runs "Create

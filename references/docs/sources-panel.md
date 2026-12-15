@@ -304,3 +304,34 @@ whose `inputFile` gets one `#` per digit of the frame number becomes a sequence,
 - Not tried: a real right click, undo, an item imported through Autograph's own dialog (the
   test imports with `importFootage`, which names the item "Footage"), very large folders.
 
+## The preview: the Project panel's thumbnails in another panel (2026-12-15, Autograph 2027.1, **tested**)
+
+`components/SpPreview.qml`, `SpNativeBridge.thumb`, `Backend._refresh_preview`.
+
+- **The thumbnail is a QML type a plugin can use**: `AppHelper_T.ImageUIItem`
+  (`com.leftangle.AppHelper.Templates`), what `ProjectPanelGridCell.qml` draws. It needs
+  `project` and `source`, plus `inputColorSpace`, `ocioDisplayName`, `ocioViewName`,
+  `colorCorrectionEnabled` for right colours. It renders by itself and scrubs under the mouse
+  (`timeScrubbingEnabled`).
+- **`source`** is a file path (footage; a sequence with its `####`) or, for a composition, an opaque
+  value (`ImageUIItemSourceFunctor`) that only the **grid** model gives
+  (`content.projectItemGridModel`, role `thumbnailSource`). The tree model has a role of that name
+  too, but there it is the icon. Keep the value in a `property var`.
+- **The grid model lists only the folder the Project panel is in.** `projectPanel.currentItem` is
+  read-only, a grid model of one's own cannot be made ("Internal type"). What works:
+  `projectPanel.goTo(folder)`, read, `goBack()`, all in one call; the model is filled at once and
+  the Project panel's selection stays. Side effect: its Forward button becomes active. The panel
+  does this only for a composition in a folder the Project panel is not in; footage takes its path.
+- The tree model does have `thumbnailProvider` (`AppLib.ProjectItemGridModel.GraphRender` = there
+  is a picture) and the colour roles for every item.
+- **It fits its picture only when its size changes**, and a first render comes out cropped. So
+  after `imageRendered` the height goes one pixel down and back.
+- **Redrawing**: `effect.mustRefreshViews` (the item's `internalEffect`), then `refreshImage()`.
+  Autograph sends that signal only for a composition that is open in a view; one changed by a
+  script alone keeps its old picture until it is selected again.
+- The Resolution column names usual sizes ("HD"), so a composition's size is read from
+  `getFormat()`.
+- The bridge drops the source when the project closes (`noThumb`), since it refers to a
+  composition of that project.
+- Not tried: films, sound files, missing files, a real mouse (scrubbing, the wheel over the
+  details), a Project panel visible beside it while a nested composition is selected.
