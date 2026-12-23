@@ -3,12 +3,11 @@
   Install plugins\autograph_4d (which holds all panels), run probes\test_outliner.py
   inside a fresh Autograph 2027 and print the verdict: exit line, plugin log, QML warnings from
   the plugin, failed checks. Screenshots and report.json land in probes\out\outliner.
-  
 #>
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-& (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_outliner.py -Install autograph_4d -TimeoutSec 200
+& (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_outliner.py -Install autograph_4d -TimeoutSec 420
 "--- plugin log"
 Get-Content "$env:LOCALAPPDATA\Maxon\Autograph-autograph_4d.log" -ErrorAction SilentlyContinue | Select-Object -First 80
 "--- QML warnings from the plugin"

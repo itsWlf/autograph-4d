@@ -335,3 +335,18 @@ whose `inputFile` gets one `#` per digit of the frame number becomes a sequence,
   composition of that project.
 - Not tried: films, sound files, missing files, a real mouse (scrubbing, the wheel over the
   details), a Project panel visible beside it while a nested composition is selected.
+
+## Node graphs in the list (2026-12-22, Autograph 2027.1, **tested**)
+
+A node graph is a composition, and the Project panel's model gives it the composition icon
+(that model takes no other: `setData` returns False). So the panel asks the plugin's Node Graph
+which compositions are its own: `ng_plugin.kinds(project)` gives `{unique name: "graph" |
+"folder" | "feed"}` (a graph, the inside of a node folder, a composition that brings pictures
+into a folder), read from the project at most once a second. `Backend._icon_of(it)` shows the
+Node Graph's icon for those, in the row and in the preview; everything else keeps the model's.
+The Type column still says "Composition", and so does the type filter.
+
+A double click on a graph or a node folder (`openItem`) calls `ng_plugin.open_graph` and leaves
+the Timeline alone; it falls back to opening the composition when there is no Node Graph panel
+(Autograph 2027.0). A drag out of the panel onto a graph needed nothing new: the graph reads the
+drag's data with `names_for_drag`. More in [node-graph.md](node-graph.md) "Inside Autograph 4D".

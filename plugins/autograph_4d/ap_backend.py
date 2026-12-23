@@ -11,6 +11,7 @@ Design notes:
 """
 import os
 import re
+import sys
 import time
 import traceback
 
@@ -49,7 +50,7 @@ MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
 # Layers being dragged out of the Outliner (set by ol_backend when the drag starts). The drop
 # on a generator button reads it; a drag from the Timeline carries the Timeline's selection.
 # "time" is time.monotonic() at the start of the drag; "layers" the layers dragged.
-DRAGGED = {"time": 0.0, "layers": []}
+DRAGGED = {"time": 0.0, "layers": [], "comp": None}     # comp: the composition they are in
 DRAG_MAX_AGE = 120          # seconds: a DRAGGED note older than this is stale and ignored
 MAX_PARAM_DEPTH = 9         # how deep nested Params (groups in groups) are turned into rows
 # Params shown with Autograph's own editors (qml/components/NativeParam.qml) instead of rows
@@ -102,9 +103,33 @@ def _eff_icon(kind, eff):
         return ""
 
 
+_node_graph = []       # [ng_plugin or None], once init.py has imported it
+
+
+def node_graph():
+    """The Node Graph part of the plugin (ng_plugin.py), or None when init.py did not take it
+    (not imported: it failed, or the separate Node Graph plug-in is installed; imported, but
+    this Autograph is too old). Never imported from here, so that this follows init.py's
+    choice. The other panels ask it which compositions are node graphs, and to show one in
+    its panel."""
+    if not _node_graph:
+        ng = sys.modules.get("ng_plugin")
+        if ng is None:
+            return None     # not imported: init.py said why in the log
+        try:
+            here = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+            ours = os.path.normcase(os.path.dirname(os.path.abspath(ng.__file__))) == here
+            _node_graph.append(ng if ours and ng.supported() else None)
+        except Exception as e:
+            _node_graph.append(None)
+            log("node graph: not available to the other panels: %s: %s" % (type(e).__name__, e))
+    return _node_graph[0]
+
+
 def source_icon(gen):
     """Icon of what feeds an image slot: a generator's own icon, or the media icon when it is
-    a project item (a composition, footage), which the plug-in list has no icon for."""
+    a project item (a composition, footage), which the plug-in list has no icon for. A
+    composition that is a node graph has Node Graph's icon."""
     if gen is None:
         return ""
     try:
@@ -114,6 +139,9 @@ def source_icon(gen):
         if icon:
             return icon
         if isinstance(gen, Autograph.Composition):
+            ng = node_graph()
+            if ng is not None and ng.is_graph(gen):
+                return ng.GRAPH_ICON
             return MEDIA_ICONS + "Composition"
         if gen.getProjectItem() is not None:
             return MEDIA_ICONS + "Video"
@@ -447,6 +475,7 @@ class Backend(QObject):
         self._focus_count = 0       # how many modifiers the Properties edit at once (focusCount)
         self._key_paint = None      # state a drag over the keyframe buttons gives (None: no drag)
         self._key_paint_own = False  # keyPaintBegin opened the undo step, so keyPaintEnd closes it
+        self._bound_item = None     # replace mode: the Inspector's content item this panel sits in (bind_native)
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -528,9 +557,46 @@ class Backend(QObject):
         except Exception:
             return ""
 
+    def bind_native(self, item, label_of):
+        """Replace mode: this panel sits inside the Inspector whose content item is `item`.
+        Autograph's own editors shown in the panel are then taken from that Inspector."""
+        self._bound_item = item
+
+    @Slot(int)
+    def editInInspector(self, rid):
+        """The button of a value this panel has no editor for: select the value in the
+        Timeline, which makes Autograph's Inspector show it, and, when this panel sits inside
+        the Inspector (replace mode), flip that panel to Autograph's own view, where the value
+        can be edited at once. The "4D" button of the panel brings this panel back."""
+        row = self._rows_by_id.get(rid)
+        if row is None or not row.params or not _alive(row.params[0]):
+            return
+        p = row.params[0]
+        sd = row.static.get("subDim")
+
+        def run():
+            if self._tl is None:
+                return
+            trow = self._tl.getRow(p, sd if sd is not None else 0)
+            if trow is not None:
+                self._tl.revealItem(trow)
+                self._tl.setSelectedRows([trow])
+
+        def flip():
+            takeover = sys.modules.get("ap_takeover")     # only loaded by init.py, never from here
+            hub = takeover.hub() if takeover is not None else None
+            if hub is not None:
+                hub.show_classic(self)
+        self._guard("edit in the Inspector", run)
+        self._guard("edit in the Inspector: to Autograph's view", flip)
+
     def _native_scan(self):
         """Look the Inspector's items up again (they are rebuilt when its selection changes)."""
-        host, docks = ap_native.find_inspector()
+        if ap_native.alive(self._bound_item):
+            # replace mode: the Inspector this panel sits in, and only its docks
+            host, docks = ap_native.find_inspector(ap_native.items_below(self._bound_item))
+        else:
+            host, docks = ap_native.find_inspector()
         if (host is None) != (self._native_host is None):
             self._rebuild_wanted = True     # rows are built differently with the Inspector there
         self._native_host, self._native_docks = host, docks
@@ -692,6 +758,7 @@ class Backend(QObject):
     def release_handles(self):
         """Drop every Autograph handle. Called when the project closes, so nothing here outlives it."""
         self._end_macro()
+        DRAGGED.update(time=0.0, layers=[], comp=None)      # a drag's note holds layers of this project
         self._tl = None
         self._projsel.release()
         self._last_tl_sig = ()
@@ -1476,7 +1543,7 @@ class Backend(QObject):
         if cls in NATIVE_CLASSES and steps and self._native_host is not None:
             # drawn by Autograph's own editors; our rows for its children would only repeat them
             row = self._new_row(rows, "info", depth, parent, key, {
-                "label": label, "nativePath": steps, "curve": cls == "FCurveParam",
+                "label": label, "nativePath": steps, "curve": cls == "FCurveParam", "toInspector": cls != "FCurveParam",
                 "text": "A curve: the button opens it in the curve editor" if cls == "FCurveParam" else "Shown when the Inspector shows this layer"})
             row.params = [p]
             return
@@ -1496,6 +1563,7 @@ class Backend(QObject):
                 "label": label, "text": "Empty: add with the plus" if adders else (
                     "A curve: the button opens it in the curve editor" if cls == "FCurveParam" else "Edit in the Inspector"),
                 "nativePath": steps or [], "listApi": adders, "curve": cls == "FCurveParam",
+                "toInspector": cls != "FCurveParam",
                 "listPath": (steps or []) if cls == "Param" else []})
             row.params = [p]
             return

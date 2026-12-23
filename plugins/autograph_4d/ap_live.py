@@ -12,8 +12,17 @@ _panels = {}     # kind -> [backend, ...]
 
 def register(kind, backend):
     """A panel of this kind was made ("attributes", "outliner", "render queue", "sources",
-    "presets", "tool panel")."""
+    "presets", "node graph", "tool panel"): by init.py for a panel of the plugin's own, by
+    ap_takeover.py for one shown inside Autograph's own panel."""
     _panels.setdefault(kind, []).append(backend)
+
+
+def unregister(kind, backend):
+    """That panel is gone (the native panel that showed it was closed). Nothing happens for
+    a backend that is not registered."""
+    found = _panels.get(kind) or []
+    if backend in found:
+        found.remove(backend)
 
 
 def get(kind):

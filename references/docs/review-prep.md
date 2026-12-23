@@ -93,3 +93,163 @@ useful for the next agent, **what was found and deliberately left**.
 - **The Attributes test crashes on quit at random (0xC0000005), all checks passing: 1 of 3 runs
   on the unchanged commit `462f0d9`, 1 of 3 after this pass** (tested 2026-12-06). It is not
   from this pass; the cause is unknown.
+
+# Second pass (2026-12-23): replace mode, the Outliner's parameter tree, the Node Graph
+
+A bug sweep over the work that came after the first pass and had not been reviewed: replace
+mode (`ap_takeover.py`, `qml/takeover`), the Outliner's parameter tree, Multi-Edit modes and
+keyframe box, the Node Graph inside the plugin (`ng_*.py`, `qml/nodegraph`), what the other
+panels drop on a graph (`ng_drops.py`), and the tests and tools around them. Five readers, each
+with files of its own (so that no two edited the same file), fixed what they were sure of from
+reading and reported the rest; every change was then read as a diff against a copy of the tree
+made before they started. Nothing was renamed that QML, another module or a test uses. The
+Node Graph modules that came from the separate plug-in were changed as little as possible, so
+that they can still be compared with it file by file.
+
+## Defects fixed
+
+**Node Graph, the stored graph (`ng_graph`, `ng_nodes`, `ng_folder`, `ng_convert`)**
+
+- `undo_step.__enter__`: an error in its first write (the graph's text has a keyframe) left the
+  undo macro open for the rest of the session, because Python does not call `__exit__` then.
+  Every later step took itself for an inner one: no undo steps, nothing taken back on errors.
+- `load()`: graph text that still parsed but had the wrong shape (`"v": "3"`, no `"nodes"`)
+  raised for the whole project on every look, in every graph. It reads as "no graph" now.
+- `Graph.heal()` and `ng_folder.heal()`: one node or folder that could not be put right ended
+  the whole repair, which then ran again every three seconds; the folder repair added one more
+  "Input" composition to the project at each try. Each part is tried on its own and logged.
+- `create_empty()` took nothing back when it failed half-way.
+- `_Converter.parents()` raised on a parent modifier driven by a nested Param; `_chains()` put
+  a modifier node into the newest column instead of its host's.
+
+**Node Graph, the panel and the drops (`ng_backend`, `ng_plugin`, `ng_drops`, `ng_native`)**
+
+- A drop that waited in the queue (60 ms) when the project closed ran in the next project.
+- The poll called `isVisible()` on a panel item that Autograph had deleted with the closed
+  panel: an error out of the timer at every tick, never logged, and `busy` stuck on when the
+  panel was closed in the middle of a drag (no polls, no "Node Graph..." entry, no icons).
+- Layers dragged from a composition that was deleted before the drop, or that are no longer
+  in it, raised or made the Timeline show a dead composition. They are refused with a note.
+- `kinds` / `graph_of` / `is_graph` ran on Autograph 2027.0, where the Node Graph is left out,
+  and logged the same failure once a second from the Sources poll. They answer "none" there,
+  and what fails at every look is logged once.
+- `ng_native.dragged_names` matched a new drag against the last drag's answer when the QML
+  side failed.
+
+**Outliner (`ol_backend.py`, `Outliner.qml`)**
+
+- The undo macro of a bar drag stayed open when the composition was switched during the drag
+  or the rows were rebuilt under the mouse (the row's item goes, so no release comes): every
+  later edit landed in that one undo step, and the keyframe scan stopped for good. The same
+  for a number field dragged while the rows were reset. `_drop_drag()` closes both.
+- QML twin of it: `keyDragOn` / `stripDragging` / the rectangle stayed set when a row was
+  destroyed under a pressed mouse, which swallowed C / Up / Down and the arrow keys from then
+  on (`Component.onDestruction` of the lane's mouse area).
+- Multiply mode with Up held: `multiplier ** k` overflowed and raised in every mouse move of
+  the drag. `multi_ratio` always gives a finite number now.
+- The four-layers-per-poll rotation also walked the open folders, so with a few folders open
+  the 11 to 37 ms walk ran on nearly every poll instead of every third.
+- The folds of the parameter tree were kept by layer name and path; layer names repeat between
+  compositions, so folding Transform in one composition folded it in another. `_pfold` is
+  keyed by composition too; the per-layer path tables are dropped with the composition.
+- A keyframe on the transform a 2D layer does not use made its folder red with no rows in it.
+- Three reads that failed on every poll wrote a traceback each time; they log once.
+- A failed `setValue` outside a drag gave no message (the macro wrapper swallowed it first).
+
+**Replace mode and start-up (`ap_takeover.py`, `init.py`, `ap_backend.py`, `qml/takeover`)**
+
+- A settings file of the wrong shape (written by hand or by another version) raised while
+  `init.py` was imported: **no panel of the plugin was registered at all**. The file's content
+  is checked on reading, and `install()` never raises.
+- `attach()` that failed after making a backend left it registered as the kind's main panel
+  with no QML: its empty state was saved over the real one.
+- At quit the backends drop their data before the last project-close callback: `flush()` then
+  wrote empty lists over the stored project data. It writes before the shutdown now and not
+  after.
+- After a workspace switch a new native panel could be taken for a second panel of its kind,
+  because the scan ran before the dead hosts were dropped.
+- One failure in making the tab bar's "4D" button stopped all hosting for the session.
+- "Stop Replacing... (from the next start)" stopped hosting panels opened later in the same
+  session, because `wants()` read the setting live.
+- Tooltip bindings called Python slots of the hub; they could run while Autograph quits. The
+  host asks once and keeps the two names.
+- `init.py` looked for the separate Node Graph plug-in after importing `ng_plugin`, which had
+  already put our `ng_*` modules into the `sys.modules` both plug-ins share. The folder is
+  looked for first. `ap_backend.node_graph()` no longer imports anything by itself: it follows
+  what `init.py` decided.
+- The note of an Outliner drag (`ap_backend.DRAGGED`) kept layers and a composition of a closed
+  project; it is cleared when the project closes.
+
+**Tools and tests**
+
+- `run-all-factory.ps1`: after an interrupted run, a parked file was put back only when no file
+  of that name was there, and the park folder was deleted either way: **the user's layout was
+  lost whenever the killed run had already written one**. Parked files always go back now;
+  what the test left under the same name is moved aside, never deleted; a park folder is only
+  removed when empty; everything is inside `try / finally`; two runs at once are refused
+  (lock with PID and start time, because a PID comes back after a restart of the computer);
+  `-RestoreOnly` puts back what an interrupted run left and starts nothing.
+- `run-in-autograph.ps1`: the copies of the workspace and settings folders of a killed run were
+  overwritten by the next run. They sit in one folder with a "complete" marker now and go back
+  first; what the folders hold at that moment is kept aside (the user may have worked since).
+  The test instance is closed before the files come back, also after a time-out or Ctrl+C.
+- `locked.ps1` broke a lock after 15 minutes even while its owner ran (a run of all tests
+  takes longer), and lost the exit code.
+- A result file older than the run counted as that run's result (`report.json` of an earlier
+  run when Autograph loaded no script).
+- `test_panel.py` and `test_ng_project.py` pointed only one backend at the test's preset file;
+  steps run alone (`AG_ONLY`) or early could write the user's presets through the shared store.
+- The Outliner's two auto-scroll checks sampled the list after a fixed pause and failed on a
+  slow computer (about one run in three); they wait for the scroll now (`wait_for`), and so
+  does the check that Escape closes the add list (the list closes a moment after the key). The time
+  limits of the Attributes and Outliner tests went up (600 s and 420 s): both ran within a
+  few seconds of the old ones after a cold start.
+
+## Found and left (decide before a next pass)
+
+1. **Replace mode: File > New keeps the last project's data in the hosted panels.** The hub
+   hears `onProjectLoaded` only; a new project is probably announced by `onProjectCreated`
+   (which also comes before a load). The Sources order of the closed project would then be
+   saved under the new project's path at its first Save As. Untested either way.
+2. **Replace mode: `_save` can write one project's data under another's path** when the timer
+   runs between the end of a load and `onProjectLoaded` (`key != self._project_key and data`,
+   meant for Save As). A race by reading only.
+3. Replace mode: one exception in `_scan` switches hosting off for the session; the changes
+   of the last two seconds may be lost when a project closes (`_key()` is None once the
+   project says it is closing); a second panel promoted to main may write older data.
+4. **Outliner: the keyframe box takes every press inside it** that is not on a keyframe, so a
+   layer's bar between two selected rows cannot be dragged and no rectangle starts there. Not
+   compared with the native Timeline.
+5. Outliner: scaling the box can land a key on an unselected one (what `_move_key` does then
+   is unknown); a locked layer's key as the dragged one makes the others move around the wrong
+   lead; a slot called for a layer removed between two polls raises un-logged (as every older
+   slot of that file does).
+6. **Node Graph: `ng_read.read()` is not fail-soft per node.** A node entry without `k` / `x` /
+   `y` (text edited by hand), or a node layer without a `source` Param, fails the whole look
+   every three seconds. Skipping a node leaves wires that point at nothing, so the fix belongs
+   in the reader and the QML together.
+7. Node Graph: `ng_folder._plug_feed` calls `unshare` unguarded where `ng_wires.unshare`
+   expects it to raise; `ng_folder.drop()` gives the same folder dropped twice one feed (healed
+   later, outside undo); `ng_folder.release()` drops the note that `sync()` returns.
+8. Node Graph drops: when every preset of a drop fails, an empty undo step "Add Preset to Node
+   Graph" stays; when the Timeline already shows the graph, a drop of layers leaves the pasted
+   layers selected in the Timeline.
+9. Node Graph: `Backend.create` and `catalog("layer")` without an open project show the raw
+   `AttributeError` text.
+10. Attributes: `NumField.qml` has no `Component.onDestruction` that ends a drag's undo step
+    when its row is rebuilt under the mouse (the Outliner backend covers its own case now).
+11. Tools: an Autograph that the user opens during a long run is warned about, not prevented:
+    it writes its layout over the restored files when it quits. `set-test-env.ps1` reads the
+    OFX cache of 2027.0 (`Cache_2027_0.xml`), so its blacklist does nothing on 2027.1.
+12. Tests: `hub_backend_*` in `test_takeover.py` is true whenever `host_*` is; `effect_popup_sideways`
+    in `test_panel.py` depends on which window has the keyboard and fails when it is not
+    Autograph's.
+
+## How this pass was run
+
+- A copy of `plugins/`, the tests and the tools first; every reader's edits were read as
+  `diff` against it. Untracked files have no `git diff`.
+- One reader per set of files, told which files the others own and to report, not edit,
+  outside its set. The findings that crossed sets were applied at the end by one hand.
+- No reader starts Autograph (one instance at a time); the tests ran afterwards, one after
+  another, and a failed check was run again before it was believed.

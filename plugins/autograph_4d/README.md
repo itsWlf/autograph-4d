@@ -6,7 +6,7 @@ For what the panels do and how to install them, see the [README at the top of th
 
 ## How it is built
 
-- **Python + QML.** Each panel is an `Autograph.CustomPanel` registered in `init.py`. A panel owns a backend object (a `QObject`) and hands it to its QML file as `backend`. The QML draws; the backend reads and edits the project through the `Autograph` Python module.
+- **Python + QML.** Each panel is an `Autograph.CustomPanel` registered in `init.py`. A panel owns a backend object (a `QObject`) and hands it to its QML file as `backend`. The QML draws; the backend reads and edits the project through the `Autograph` Python module. In replace mode the same QML and backend sit in a host item inside Autograph's own panel instead (`ap_takeover.py`).
 - **Polling, not callbacks.** A backend polls the selection and the visible rows on a timer (120 ms). Callbacks handed to Autograph cannot be unregistered and must outlive everything they touch, so they are avoided.
 - **A flat row model.** Trees are flattened into one list model (`RowModel` in `ap_backend.py`). Each row is a dict that is set once (`static`) plus a state dict that is refreshed; nothing is cached across a change of structure.
 - **Autograph's own panels as engines.** What the Python API cannot do is done by finding the QML items of the built-in panels in the window and calling their functions. That is why those panels must be in the workspace. The bridges are `RqNativeBridge.qml`, `SpNativeBridge.qml`, `OlNativeMenu.qml`, `OlDropArea.qml` and `NativeParam.qml`.
@@ -23,6 +23,12 @@ For what the panels do and how to install them, see the [README at the top of th
 | `sp_backend.py` / `qml/Sources.qml` | **Sources**: project items as a tree with an order of its own |
 | `pp_backend.py` / `qml/Presets.qml` | **Presets**: every saved preset in four categories, with favourites and folders; sends a preset to the panel it belongs to |
 | `tp_backend.py` / `qml/ToolPanel.qml` | **Tool Settings** (switched off, see below) |
+| `ng_backend.py` / `qml/nodegraph/Main.qml` | **Node Graph**: the slots of the panel, polling, the path into node folders. The graph itself: `ng_graph.py` (how it is stored in a composition), `ng_wires.py` and `ng_read.py` (what nodes and wires are in Autograph), `ng_nodes.py` (every edit), `ng_folder.py` and `ng_group.py` (node folders), `ng_convert.py` (compositions taken apart), `ng_icons.py`, `ng_native.py` |
+| `ng_drops.py` | What the other panels drop on a node graph: layers from the Outliner (copies, as nodes), presets from the Presets panel (modifiers, generators, layers) |
+| `ng_plugin.py` | The Node Graph's place in the plugin: its one backend, the entry in the Timeline's new-layer menu, the icon of graphs in the Project panel, and what the other panels ask of it (which compositions are graphs, open one in the panel) |
+| `ng_log.py` | The Node Graph's `log()`: `ap_log` with a prefix |
+| `ap_takeover.py` / `qml/takeover/` | **Replace mode**: puts `Host.qml` into Autograph's own Timeline, Inspector, Project panel and Render Manager to show the plugin's panels there, the "4D" button of their tab bars (`TabToggle.qml`), and the two files that keep the hosted panels' state (see [takeover.md](../../references/docs/takeover.md)) |
+| `ap_shortcuts.py` | The panels' own keys (Alt + G in the Outliner) and the user's file that re-binds them |
 | `ap_native.py` | Finds Autograph's own QML items in the window |
 | `ap_projsel.py` | Reads the Project panel's selection (there is no API for it) |
 | `ap_catalog.py`, `ap_icons.py` | Names and icons of generators and modifiers |
@@ -34,7 +40,7 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ap_live.py` | Which panels are open: how one panel reaches another |
 | `ap_parent.py` | Parenting for the Outliner and Attributes: the real parent, the place in the tree (Reset / New Parent, materials), keeping a layer in place on screen |
 | `ap_store.py` | Packs what a panel keeps in the workspace and project files into numbers (Autograph loses text there) |
-| `ap_files.py` | Writes the preset files so that a failed write never empties them |
+| `ap_files.py` | Writes the plugin's JSON files (presets, library, replace mode) so that a failed write never empties them |
 | `ap_log.py` | `log()`: writes to Autograph's log and to the plugin's own log file |
 | `qml/components/` | Shared pieces: rows, popups, small controls, and the bridges to the built-in panels |
 | `qml/icons/` | The plugin's own icons; all others are Autograph's |

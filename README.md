@@ -1,6 +1,6 @@
 # Autograph 4D
 
-Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. One Python + QML plugin adds five panels: four meant to be used in place of a built-in one, and a library for all your presets:
+Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. One Python + QML plugin adds six panels: four meant to be used in place of a built-in one, a library for all your presets, and a node graph to composite in:
 
 | Panel | Use it in place of | In short |
 |---|---|---|
@@ -9,6 +9,7 @@ Panels for Maxon Autograph 2027 that work more like the managers in Cinema 4D. O
 | **Render Queue** | Render Manager | Render entries, outputs and folders in one list, with presets |
 | **Sources** | Project panel | The project's items as a tree you can order yourself |
 | **Presets** | (new) | Every saved preset (output settings, layers, generators, modifiers) with favourites and folders of your own |
+| **Node Graph** | (new) | Compositing with nodes: layers, generators and modifiers wired together top to bottom. Needs Autograph 2027.1 |
 
 This is an unofficial project. It is not affiliated with or endorsed by Maxon.
 
@@ -19,6 +20,7 @@ It is in active development: the panels are usable, but expect rough edges, and 
 ## Requirements
 
 - Maxon Autograph 2027. It was built with 2027.0 and is tested with 2027.0 and 2027.1 on Windows 11 (on 2027.1 it uses that version's newer scripting calls, and lists its built-in footage). macOS has not been tried.
+- The Node Graph panel needs Autograph 2027.1 or newer (it is built on scripting calls that came with it). On 2027.0 the other panels work and the Node Graph is left out.
 - Autograph 2026 is not supported: it lacks parts of the scripting API the panels are built on. Installed there, the plugin adds no panels and says so in its log.
 - Nothing else to install: the plugin uses the Python and PySide6 that ship with Autograph.
 
@@ -31,16 +33,29 @@ It is in active development: the panels are usable, but expect rough edges, and 
 
 To update, replace the folder with the new one and restart Autograph. To uninstall, delete the folder.
 
+If you have the separate **Node Graph** plugin (`Documents\Maxon\Autograph\Python\node_graph`), delete that folder: the Node Graph is part of this plugin now. While both are installed the separate one is used and this one's stays off. Graphs made with either are the same, and a layout that held the Node Graph panel keeps it.
+
 ## Keep the built-in panels in the workspace
 
 Autograph's scripting API does not cover everything these panels do, so they drive Autograph's own panels behind the scenes. Each built-in panel below has to be somewhere in the workspace. A hidden tab is enough.
 
 | Built-in panel | Needed by |
 |---|---|
-| Timeline | Outliner; Attributes (it follows the Timeline's selection) |
+| Timeline | Outliner; Attributes (it follows the Timeline's selection); Node Graph (selection, copy and paste) |
 | Inspector | Autograph's own editors shown inside Attributes (gradients, curves, paths) |
 | Render Manager | Render Queue |
-| Project | Sources |
+| Project | Sources; Node Graph (drops from the Project panel are read from it) |
+
+## Replace mode (experimental)
+
+Instead of opening the panels beside Autograph's own, you can have Autograph's own panels show them: the **Timeline** shows the Outliner, the **Inspector** shows Attributes, the **Project** panel shows Sources and the **Render Manager** shows the Render Queue, in every layout.
+
+- Switch it on with **Autograph 4D > Replace Autograph's Panels (from the next start)** in the menu bar, then restart Autograph. The same entry switches it off again.
+- Nothing of Autograph's is removed: the built-in panel stays complete underneath. A **4D** button in each replaced panel's tab bar switches that panel between the two views (on = Autograph 4D, off = Autograph's own); the Autograph 4D menu switches all panels of a kind. A value Attributes cannot edit has an **Inspector** button that selects it and switches to Autograph's Inspector.
+- In this mode the panels cannot store anything in the workspace or the project file. They keep their layout settings and their per-project data (per project file path) in two files of their own, listed under "Files the plugin writes"; that data does not travel with a project to another computer.
+- Every Timeline, Inspector and Project panel you open gets its own panel and its own 4D button, and each works through the built-in panel it sits in.
+
+It has been run by the automated tests only, not yet by hand.
 
 ## What the panels do
 
@@ -69,7 +84,9 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 - A layer given Reset Parent or a New Parent in Attributes stays where it is in the tree, with its number in yellow. A red number marks a layer that is listed below another but could not be linked to it.
 - A title bar above the rows (Keys, Tree, Source, Settings, Switches): drag a title to reorder the parts of a row, right-click to hide or show them; Settings can be made wider for a longer opacity bar.
 - Per layer: source, blend mode and opacity, 2D / 3D, visible, solo, lock. Press visible, solo or lock and drag down to switch several layers; Ctrl + click includes the children, Alt + click on the eye makes a guide layer.
-- Bars to move and trim layers in time, keyframe rows with keyframes you can drag, rectangle selection, a time ruler and a zoom bar.
+- Bars to move and trim layers in time, rectangle selection, a time ruler and a zoom bar.
+- Autograph's Multi-Edit modes (Uniform, Linear, Relative, Additive, Multiply, Periodic, Random) apply to the bars and the keyframes of several selected layers, as in the Timeline; a selection box around several selected keyframes stretches, squeezes or moves them.
+- A layer's folder opens its whole parameter tree, as the Timeline does: groups that fold, every value with its editor (numbers, checkboxes, dropdowns, one-line texts) and a keyframe button, keyframes on the time side that you can drag. With the footer's "keyframes only" button on, the folder lists only the keyframed values.
 - An add-layer list, and a right-click menu with the Timeline's own layer commands.
 - Double-click a layer that shows a composition to go into it. The panel can follow a viewer.
 
@@ -106,9 +123,27 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 The Attributes panel's modifier tags can also be dragged sideways to change the order the modifiers are applied in.
 
+### Node Graph
+
+![A small graph: three layers merged, then a Graph Out](readme_assets/node_graph.png)
+
+A graph is an ordinary composition underneath, so Autograph renders, saves and undoes it like any other. You can turn an existing composition into a graph (it is copied; the original stays), or start with an empty one.
+
+- **New graph:** the plus in the panel's bar, **Autograph 4D > New Node Graph Layer...** in the menu bar, or "Node Graph..." in the add-layer list of the Timeline and of the Outliner.
+- **Nodes:** a layer node carries its modifiers as tags; a modifier can also be a node of its own in the wire. A Merge takes any number of pictures, a Transform moves every node that follows it. The left side of a node takes a mask, a Transform to follow, or a modifier node to share values with. **Graph Out** is what the graph shows.
+- **Add nodes** with the Generator, Modifier and Utility buttons, a right-click on the board, or by dragging footage and compositions in from the Sources panel, the Project panel or Explorer.
+- **Drag layers in from the Outliner:** each becomes a node, as a copy with its keyframes, modifiers and mask; the original stays in its composition. Dropped on a wire, it is laid over the picture there with its blend mode and opacity.
+- **Drag presets in from the Presets panel:** a modifier preset onto a node (it joins that node's modifiers), onto the board (a modifier node) or onto a wire (a modifier node inside it); a generator preset onto the board (a new node) or onto a layer node (its new source); a layer preset anywhere (a new node).
+- **Wires:** drag from a port or from the arrows beside a node; with several nodes selected all are wired, in the order you selected them. Shift while dragging runs the wire through the nodes you move over. Double-click a wire to take it off.
+- **Drags:** Ctrl + drag duplicates nodes, Alt + drag takes them out of their wires (dropped on another wire, they go in there). A tag dragged to another node moves the modifier, onto the board it becomes a node; with Ctrl it is copied.
+- **Node folders:** a graph inside a node, with one input and one output; "Group into Node Folder" makes one from the selected nodes. A folder can be used several times, and every use shows the same inside with its own input.
+- Selecting a node brings its settings into the Inspector (and into Attributes): the layer's, or the modifier's for a modifier node.
+- Ctrl+X, Ctrl+C, Ctrl+V and Delete for nodes and tags. Everything is one undo step in Autograph's own undo history.
+- **With the other panels:** node graphs and node folders have their own icons in the Sources panel and in Autograph's Project panel, and a layer that shows a graph has that icon in the Outliner. A double click on such a layer in the Outliner, or on a graph in the Sources panel, opens the graph in the Node Graph panel (it is opened, or its tab brought to the front).
+
 ### Tool Settings (switched off)
 
-The code of a sixth panel, for the options of the viewer's tools, is in the plugin but not offered in the menu: Autograph gives scripts no access to those tools, and the panel does not work well enough without it.
+The code of one more panel, for the options of the viewer's tools, is in the plugin but not offered in the menu: Autograph gives scripts no access to those tools, and the panel does not work well enough without it.
 
 ## Known limits
 
@@ -118,6 +153,7 @@ The code of a sixth panel, for the options of the viewer's tools, is in the plug
 - The Outliner has no work area, audio or curve editing. Parenting with cameras, lights and meshes is untested.
 - Autograph crashes when a layer is switched between 2D and 3D while a layer parented to it was itself switched in the Timeline. The panels repair such a layer when they see it, but only while one of them is visible.
 - The Sources panel has no grid view; it shows a picture of the selected item only.
+- **Node Graph:** 3D layers, cameras and lights are left out when a composition is taken apart (the panel says so). Grouping is refused when the selection takes pictures from several nodes outside, or is used outside in several places. A node folder cuts its picture to the composition's frame; a folder inside a folder that is used several times does not get the outer folder's pictures. A value link across a folder's border ignores the time offset of a retimed layer, and a modifier shared across it becomes a copy. A long chain in which each Merge shows the previous picture plus a modified copy of it gets slow to edit (3 s at five levels, 40 s at eight; the time is spent inside Autograph). Adjustment layers: a blur differs in a rim along the picture's border. Not tried: image sequences, audio, graphs of more than about 50 nodes, third-party effects as nodes.
 
 ## Files the plugin writes
 
@@ -130,6 +166,8 @@ Besides the project file and the workspace, the plugin keeps a few files in `%LO
 | `Autograph-autograph_4d-preset-library.json` | Your favourites and preset folders (Presets) |
 | `Autograph-autograph_4d-catalog.json` | A cache of generator and modifier names; safe to delete |
 | `Autograph-autograph_4d.log` | The plugin's log, started fresh each session |
+| `Autograph-autograph_4d-takeover.json` | Replace mode: whether it is on, which view each panel shows, the replaced panels' layout settings |
+| `Autograph-autograph_4d-takeover-projects.json` | Replace mode: the replaced panels' data per project file (tree places, render folders, the Sources order) |
 
 One more file is read when you make it yourself, and never written by the plugin: `Autograph-autograph_4d-shortcuts.json` gives a panel command another key, for example `{"outliner.groupUnderNull": "Ctrl+G"}` (the default is Alt + G: group the selected layers under a new null; `""` switches the key off).
 
@@ -141,7 +179,7 @@ If a panel misbehaves, that log and `%LOCALAPPDATA%\Maxon\Autograph.log` are the
 |---|---|
 | `plugins/autograph_4d/` | The plugin: all panels live in this one folder so they can share components. See its [README](plugins/autograph_4d/README.md) for how the code is organised |
 | `readme_assets/` | Pictures used by this page |
-| `probes/test_*.py` | The end-to-end tests, one per panel. Each runs inside Autograph |
+| `probes/test_*.py` | The end-to-end tests, one per panel (three for the Node Graph, with `ng_common.py`). Each runs inside Autograph |
 | `tools/` | PowerShell scripts that install the plugin and run the tests |
 | `references/` | Notes on building Autograph plugins: start at [AGENTS.md](references/AGENTS.md) |
 
@@ -170,6 +208,15 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   `test-persistence` (what the panels keep in the workspace and project files, through a
   real workspace switch and a real save and reopen) and `test-new-features` (the features
   added after 0.1.0, with one regression check per fault fixed after the code review).
+  `test-takeover` runs replace mode. The panel tests run on the replaced panels when the
+  environment has `AG4D_TAKEOVER=1` (`$env:AG4D_TAKEOVER = "1"` before the command); without
+  it a test runs with replace mode off, whatever you have switched on for yourself.
+  The Node Graph has three: `test-ng-panel` (the panel, by mouse and key events),
+  `test-ng-project` (icons, drops, and what the Outliner and the Sources panel do with a
+  graph) and `test-ng-graph -Scenes "plain,tbm,mask"` (pictures of converted compositions,
+  edits, folders, undo; too long for one run, so it is run in parts). They write a line per
+  check to `probes/out/test_ng_*.txt`, then the verdict (`ALL OK` or `FAILED: ...`) and `DONE`;
+  the script prints the verdict.
 - All six, one after another, with Autograph's factory window layout (your own workspace files
   are set aside and put back, and their hashes compared):
 
@@ -179,6 +226,11 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   ```
 
   It prints one line per run: the exit line, the number of checks, the failed checks and errors.
+  `-Tests` also takes `takeover`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
+  when every run passed, 1 when a check failed or a run left no new result, 3 when it stopped
+  on an error or could not put all your files back (it says which, and where they are). If a
+  run is killed before it ends, the next run puts your files back before anything else, and
+  `tools\run-all-factory.ps1 -RestoreOnly` does only that.
 
 A run passes when the report says `finished: True`, the list of failed checks and `ERRORS:` are
 empty, and the `Exit:` line says `"finished" with exit code: 0`. Read that line: a crash while
@@ -187,7 +239,9 @@ quitting leaves every check green. When Autograph crashes the line can be missin
 
 What the tests do not show: how a control feels under a real mouse, and real drags between
 panels. They call the panels' slots and send synthetic events. The tests point the preset
-stores at files under `probes/out`, so your own presets are not touched.
+stores at files under `probes/out`, so your own presets are not touched, and every run copies
+`%LOCALAPPDATA%\Maxon\Autograph\Workspaces` and `Documents\Maxon\Autograph\Settings` before
+Autograph starts and puts them back after it quit.
 
 ## Author
 

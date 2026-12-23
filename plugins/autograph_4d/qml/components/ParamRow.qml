@@ -504,6 +504,41 @@ Item {
                     Layout.fillWidth: true
                 }
                 Item { visible: (nativeLoader.item && nativeLoader.item.ok) || !!d.row.curve; Layout.fillWidth: true }
+                // A value this panel cannot edit: to Autograph's Inspector, with it selected.
+                Rectangle {
+                    id: inspectorBtn
+                    objectName: "inspectorBtn_" + d.row.id
+                    visible: !!d.row.toInspector
+                    implicitWidth: inspectorRow.implicitWidth + 12 * d.u
+                    implicitHeight: 20 * d.u
+                    radius: 3 * d.u
+                    readonly property color baseColor: Qt.lighter(UICore.Theme.lightBackgroundColor, 1.45)
+                    color: inspectorArea.pressed ? Qt.lighter(baseColor, 1.5) : (inspectorArea.containsMouse ? Qt.lighter(baseColor, 1.25) : baseColor)
+                    Layout.rightMargin: 6 * d.u
+                    Row {
+                        id: inspectorRow
+                        anchors.centerIn: parent
+                        spacing: 5 * d.u
+                        IconImage {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 14 * d.u
+                            height: 14 * d.u
+                            sourceSize: Qt.size(width, height)
+                            source: "qrc:/com/leftangle/AppLib/Icons/Panels/Panel_Properties.svg"
+                            color: UICore.Theme.textColor
+                        }
+                        UICore.Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "Inspector"
+                        }
+                    }
+                    MouseArea { id: inspectorArea; anchors.fill: parent; hoverEnabled: true; onClicked: d.backend.editInInspector(d.row.id) }
+                    UICore.ToolTip {
+                        visible: inspectorArea.containsMouse
+                        delay: 600
+                        text: "Edit this value in Autograph's own Inspector: it is selected there, and this panel\nswitches to the Inspector's own view when it sits in it (the 4D button brings it back)"
+                    }
+                }
                 ListAdd {
                     id: infoAdd
                     listPath: d.row.listPath ? d.row.listPath : []

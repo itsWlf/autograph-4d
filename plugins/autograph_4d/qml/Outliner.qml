@@ -1,7 +1,8 @@
 // Outliner panel: an alternative to Autograph's Timeline.
 // Left: the composition's layers as a tree (children sit below the layer they are parented
-// to) with the timeline's switches. Right: a strip per layer on the time axis; an opened key
-// folder adds a row per keyframed parameter. Created by init.py with
+// to) with the timeline's switches. Right: a strip per layer on the time axis; an opened
+// folder adds the layer's parameter tree (with the keyframes-only filter: a row per keyframed
+// parameter), keyframes on the strip side. Created by init.py with
 // createWithInitialProperties({backend}); all logic is ol_backend.Backend.
 //
 // Time to pixels is done here (tx / xt) from backend.viewStart / viewEnd. Dragging is
@@ -25,6 +26,13 @@ Rectangle {
     required property QtObject backend      // ol_backend.Backend
 
     property real debugWidth: 0             // test hook: lay out at this width (0 = off)
+    // Room kept free at the right end of the footer. Replace mode sets it (takeover/Host.qml):
+    // the switch between this panel and Autograph's own sits in that corner.
+    property real cornerInset: 0
+    // True when this panel is shown inside Autograph's own Timeline panel (replace mode sets
+    // it). The Timeline's tab bar then has the graph button and the Multi-Edit menu right
+    // above, so the header's own copies are left out and the Timeline's are followed.
+    property bool hosted: false
 
     readonly property real u: UICore.Theme.guiScaleFactor
     readonly property real contentWidth: debugWidth > 0 ? Math.min(debugWidth, width) : width
@@ -35,7 +43,8 @@ Rectangle {
     readonly property color onColor: "#2c4158"          // a button that is on (OpacityBox's fill)
     readonly property color listColor: "#151515"
     readonly property color stripeColor: "#1c1c1c"
-    readonly property color keyRowColor: "#101010"
+    readonly property color keyRowColor: "#090909"         // the rows of an open folder are darker than the layers, so the folder reads as one block; every other one...
+    readonly property color keyStripeColor: "#101010"      // ...is a little lighter, and still darker than a layer row
     readonly property color selectColor: "#183952"
     readonly property color fieldColor: "#080808"
     readonly property color fieldHoverColor: "#1d1d1d"
@@ -44,6 +53,7 @@ Rectangle {
     readonly property color playheadColor: "#3b7fd9"
 
     readonly property real rowHeight: 28 * u
+    readonly property real paramRowHeight: 24 * u
     readonly property real treeWidth: Math.max(370 * u, Math.min(contentWidth - 120 * u, contentWidth * backend.split))
     // The sections of a row's tree side (keys, tree, source, settings, switches), in the order set
     // in the section bar (backend.sections):
@@ -117,7 +127,13 @@ Rectangle {
         return backend.shortcutAction(event.key, event.modifiers) !== ""
             || arrowKey(event) !== "" || event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace
             || event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2
-            || (ctrl && event.key === Qt.Key_A)
+            || (ctrl && event.key === Qt.Key_A) || multiKeyNow(event)
+    }
+
+    // C, Up or Down while a bar or keyframes are dragged: the multi-edit mode (multiKey).
+    function multiKeyNow(event) {
+        return (keyDragOn || stripDragging)
+            && (event.key === Qt.Key_C || event.key === Qt.Key_Up || event.key === Qt.Key_Down)
     }
 
     // A tree drag moved to height y of the list: find the row under it and where a drop would go.
@@ -226,8 +242,11 @@ Rectangle {
     // without the prefix below); {menu} is one of Autograph's own sub-menus, kept as it is.
     // Whatever Autograph offers and this plan does not name ends up under "More".
     readonly property string addGenPrefix: "com.leftangle.AppLib."
+    // "Node Graph...": the entry that the plugin's Node Graph adds to the Timeline's menu
+    // (qml/nodegraph/LayerMenu.qml)
+    readonly property string nodeGraphEntry: "com.wolfnimations.nodegraph.newLayer"
     readonly property var addPlan: [
-        "newEmptyLayer", ["newAdjustmentLayer", 0], ["newAdjustmentLayer", 1], "-",
+        "newEmptyLayer", ["newAdjustmentLayer", 0], ["newAdjustmentLayer", 1], nodeGraphEntry, "-",
         addGenPrefix + "ShapeLayerRenderEffect",
         { label: "Shape", items: ["ConstantGenerator", "GradientGenerator", "MeshGradientGenerator", "CircleGenerator", "PolygonGenerator", "GridGenerator", "CheckerboardGenerator", "NoiseGenerator"] },
         addGenPrefix + "Designer",
@@ -343,10 +362,187 @@ Rectangle {
     // panel onto an input of the Attributes panel, without the selection changing first.
     property int pressUid: -1
 
-    // Keyframes being dragged: every selected keyframe is drawn moved by keyDragDt, with a
-    // dim ghost where it still is until the mouse is released.
+    // A gesture on keyframes: one dragged ("drag": the selected ones follow by the multi-edit
+    // ratios), or the box around the selection moved ("move") or one of its sides dragged
+    // ("left" / "right": the times are scaled). The backend says where each keyframe will land
+    // (keyPlan); they are drawn there, with a dim ghost where they still are, until the
+    // release carries it out (applyKeyPlan: one undo step).
     property bool keyDragOn: false
-    property real keyDragDt: 0
+    property string keyGesture: ""
+    property int keyGestureRid: -1
+    property real keyGestureT: 0
+    property real keyGestureValue: 0
+    property var keyPlanMap: ({})
+    property bool stripDragging: false      // a bar is being moved or trimmed
+
+    function keyGestureBegin(kind, rid, t, value) {
+        pushMulti()
+        keyGesture = kind
+        keyGestureRid = rid
+        keyGestureT = t
+        keyGestureValue = value
+        keyPlanMap = ({})
+        keyDragOn = true
+    }
+    function keyGestureMove(value) {
+        keyGestureValue = value
+        updateKeyPlan()
+    }
+    function updateKeyPlan() {
+        if (keyGesture === "")
+            return
+        var m = {}
+        try {
+            var list = JSON.parse(backend.keyPlan(keyGesture, keyGestureRid, keyGestureT, keyGestureValue))
+            for (var i = 0; i < list.length; ++i)
+                m[list[i][0] + ":" + Math.round(list[i][1] * 1e5)] = list[i][2]
+        } catch (e) {
+            m = {}
+        }
+        keyPlanMap = m
+    }
+    function keyGestureEnd(apply) {
+        var g = keyGesture, rid = keyGestureRid, t = keyGestureT, v = keyGestureValue
+        keyDragOn = false
+        keyGesture = ""
+        keyPlanMap = ({})
+        if (apply && g !== "")
+            backend.applyKeyPlan(g, rid, t, v)
+    }
+    // Where the keyframe of row rid at time t is drawn now: where the gesture puts it.
+    function plannedTime(rid, t) {
+        if (!keyDragOn)
+            return t
+        var v = keyPlanMap[rid + ":" + Math.round(t * 1e5)]
+        return v === undefined ? t : v
+    }
+
+    // ---------------------------------------------------------------- multi-edit (distribution)
+    // The Timeline's "Uniform" dropdown: how several selected bars or keyframes move when one is
+    // dragged. Its state lives in the Timeline's compositionPanel.multiEditController; the
+    // Outliner reads it from there (and hands it to the backend whenever it changes), so the
+    // mode shown in the Timeline's tab bar is the one used here. Without a Timeline the backend
+    // keeps its own copy.
+    readonly property var multiModeNames: ["Uniform", "Linear", "Delta", "Additive", "Multiply", "Periodic", "Random"]
+    readonly property QtObject multiCtl: {
+        var t = backend.nativeTimelineItem
+        try {
+            var p = t ? t.compositionPanel : null
+            return p && p.multiEditController ? p.multiEditController : null
+        } catch (e) {
+            return null
+        }
+    }
+    readonly property int multiMode: {
+        try {
+            if (multiCtl)
+                return multiCtl.mode
+        } catch (e) {
+            // the Timeline went away: the backend's copy below
+        }
+        return backend.multiEdit.mode !== undefined ? backend.multiEdit.mode : 0
+    }
+    function multiState() {
+        var c = multiCtl
+        if (!c)
+            return null
+        try {
+            return { mode: c.mode, proportional: c.proportional, multiplier: c.multiplier, frequency: c.frequency,
+                     seed: c.seed, signedRange: c.signedRange, amplitude: c.amplitude }
+        } catch (e) {
+            return null
+        }
+    }
+    function pushMulti() {
+        var s = multiState()
+        if (s)
+            backend.setMultiEdit(JSON.stringify(s))
+    }
+    function setMulti(name, value) {
+        var c = multiCtl
+        if (c) {
+            try { c[name] = value } catch (e) { backend.setMultiEditValue(name, value) }
+            pushMulti()
+        } else {
+            backend.setMultiEditValue(name, value)
+        }
+    }
+    function multiValue(name) {
+        var s = multiState()
+        return s ? s[name] : backend.multiEdit[name]
+    }
+    onMultiCtlChanged: pushMulti()
+    Connections {
+        target: root.multiCtl
+        ignoreUnknownSignals: true
+        function onModeChanged() { root.pushMulti() }
+        function onProportionalChanged() { root.pushMulti() }
+        function onMultiplierChanged() { root.pushMulti() }
+        function onFrequencyChanged() { root.pushMulti() }
+        function onSeedChanged() { root.pushMulti() }
+        function onSignedRangeChanged() { root.pushMulti() }
+        function onAmplitudeChanged() { root.pushMulti() }
+    }
+
+    // While a bar or keyframes are dragged, as in the Timeline: C goes to the next mode, Up /
+    // Down change the mode's main setting (Linear: proportional; Multiply: the multiplier;
+    // Periodic: the frequency; Random: the seed). The drag is shown again with the new ratios.
+    function multiKey(key) {
+        var m = multiMode
+        if (key === Qt.Key_C) {
+            setMulti("mode", (m + 1) % 7)
+        } else {
+            var up = key === Qt.Key_Up
+            if (m === 1)
+                setMulti("proportional", !multiValue("proportional"))
+            else if (m === 4)
+                setMulti("multiplier", Math.max(0.05, Number(multiValue("multiplier")) + (up ? 0.1 : -0.1)))
+            else if (m === 5)
+                setMulti("frequency", Math.max(0, Number(multiValue("frequency")) + (up ? 0.05 : -0.05)))
+            else if (m === 6)
+                setMulti("seed", Math.max(0, Number(multiValue("seed")) + (up ? 1 : -1)))
+        }
+        if (stripDragging)
+            backend.stripRedo()
+        else
+            updateKeyPlan()
+    }
+
+    // The Outliner's own mode dropdown (when it is not inside the Timeline, whose tab bar has
+    // Autograph's): the modes, then the setting of the chosen one.
+    function openMultiMenu(item) {
+        var entries = backend.multiModes()
+        var m = multiMode
+        var opts = []
+        if (m === 1) opts.push({ id: "opt:proportional", label: "Proportional", checked: !!multiValue("proportional") })
+        if (m === 4) opts.push({ id: "num:multiplier", label: "Multiplier: " + Number(multiValue("multiplier")).toFixed(2) + "…" })
+        if (m === 5) opts.push({ id: "num:frequency", label: "Frequency: " + Number(multiValue("frequency")).toFixed(2) + "…" })
+        if (m === 6) {
+            opts.push({ id: "num:seed", label: "Seed: " + multiValue("seed") + "…" })
+            opts.push({ id: "num:amplitude", label: "Amplitude: " + Number(multiValue("amplitude")).toFixed(2) + "…" })
+        }
+        if (m === 5 || m === 6) opts.push({ id: "opt:signedRange", label: "Signed range", checked: !!multiValue("signedRange") })
+        if (opts.length) {
+            entries.push({ id: "", label: "", icon: "", sep: true, sub: [] })
+            for (var i = 0; i < opts.length; ++i)
+                entries.push({ id: opts[i].id, label: opts[i].label, icon: "", sep: false, sub: [], checked: opts[i].checked })
+        }
+        openList(item, entries, String(m), function(id) {
+            id = String(id)
+            if (id.indexOf("opt:") === 0) {
+                root.setMulti(id.slice(4), !root.multiValue(id.slice(4)))
+            } else if (id.indexOf("num:") === 0) {
+                var name = id.slice(4)
+                root.openInput(item, String(root.multiValue(name)), function(text) {
+                    var v = parseFloat(String(text).replace(",", "."))
+                    if (!isNaN(v))
+                        root.setMulti(name, name === "seed" ? Math.round(v) : v)
+                })
+            } else if (id !== "") {
+                root.setMulti("mode", parseInt(id))
+            }
+        })
+    }
 
     // Right-click menus. The popup hangs below its parent item, so a small anchor is put
     // where the mouse is.
@@ -767,12 +963,26 @@ Rectangle {
                 }
                 BarButton {
                     objectName: "olCurves"
+                    visible: !root.hosted       // inside the Timeline, its own graph button does this
                     iconPath: "Timeline/Graph_Editor"
                     lit: root.backend.curveMode
                     tip: root.backend.curveMode ? "Back to the strips" : "Curve editor: the curves of the selected layers' keyframed values, in place of the strips"
                     enabled: root.backend.hasTimeline
                     opacity: enabled ? 1 : 0.5
                     onClicked: root.backend.setCurveMode(!root.backend.curveMode)
+                }
+                // How several selected bars or keyframes move together (the Timeline's
+                // "Uniform" dropdown; inside the Timeline its own one in the tab bar is used)
+                BarButton {
+                    id: multiBtn
+                    objectName: "olMulti"
+                    visible: !root.hosted
+                    // (Autograph names a "Uniform" icon its resources do not have: MultiEdit stands in)
+                    iconPath: "Params/MultiEditParams/" + (root.multiMode <= 0 ? "MultiEdit" : root.multiModeNames[Math.min(6, root.multiMode)])
+                    tip: "Several selected: " + (root.multiMode === 2 ? "Relative" : root.multiModeNames[Math.max(0, Math.min(6, root.multiMode))])
+                         + "\nHow the other selected bars and keyframes follow the dragged one (the Timeline's mode)"
+                         + "\nWhile dragging: C = next mode, Up / Down = its setting"
+                    onClicked: root.openMultiMenu(multiBtn)
                 }
                 Item { Layout.fillWidth: true }
             }
@@ -979,6 +1189,11 @@ Rectangle {
             // Autograph's.
             Keys.onShortcutOverride: function(event) { event.accepted = root.ownKey(event) }
             Keys.onPressed: function(event) {
+                if (root.multiKeyNow(event)) {      // during a drag: the multi-edit mode
+                    root.multiKey(event.key)
+                    event.accepted = true
+                    return
+                }
                 // the panel's own shortcuts first (ap_shortcuts.py: Alt + G groups under a null)
                 var command = root.backend.shortcutAction(event.key, event.modifiers)
                 if (command !== "") {
@@ -1095,6 +1310,122 @@ Rectangle {
                 color: Qt.rgba(0, 0, 0, 0.28)
             }
         }
+        // ------------------------------------------------------------ the keyframe selection box
+        // As in the Timeline: around the selected keyframes (two or more times), from the
+        // earliest to the latest, over their rows. A side dragged scales their times about the
+        // other side; a drag inside that does not start on a keyframe moves them all by the
+        // same amount. backend.keyBox gives the box; its rows are counted (tall / low rows above
+        // its top and bottom), since the heights are this file's.
+        Item {
+            id: boxClip
+            x: root.stripX
+            y: list.y
+            width: root.stripWidth
+            height: list.height
+            clip: true
+            readonly property var b: root.backend.keyBox
+            readonly property real fr: 1 / Math.max(1, root.backend.fps)
+            function snapT(t) { return Math.round(t / fr) * fr }
+            // the box's times now, a gesture of its own included
+            readonly property real t0: {
+                if (!b.on) return 0
+                if (root.keyGesture === "move") return b.t0 + snapT(root.keyGestureValue)
+                if (root.keyGesture === "left") return Math.min(snapT(root.keyGestureValue), b.t1 - fr)
+                return b.t0
+            }
+            readonly property real t1: {
+                if (!b.on) return 0
+                if (root.keyGesture === "move") return b.t1 + snapT(root.keyGestureValue)
+                if (root.keyGesture === "right") return Math.max(snapT(root.keyGestureValue), b.t0 + fr)
+                return b.t1
+            }
+            Rectangle {
+                id: keyBoxRect
+                objectName: "olKeyBox"
+                readonly property real pad: 7 * root.u
+                visible: !!boxClip.b.on && !root.backend.curveMode && root.keyGesture !== "drag"
+                x: root.tx(boxClip.t0) - pad
+                width: root.tx(boxClip.t1) - root.tx(boxClip.t0) + 2 * pad
+                y: (boxClip.b.tall0 || 0) * root.rowHeight + (boxClip.b.low0 || 0) * root.paramRowHeight - list.contentY + 2 * root.u
+                height: ((boxClip.b.tall1 || 0) - (boxClip.b.tall0 || 0)) * root.rowHeight
+                        + ((boxClip.b.low1 || 0) - (boxClip.b.low0 || 0)) * root.paramRowHeight - 4 * root.u
+                color: Qt.rgba(0.23, 0.5, 0.85, 0.08)
+                border.width: Math.max(1, Math.round(root.u))
+                border.color: root.playheadColor
+
+                // inside: moves them all, unless the press is on a keyframe (that one is then
+                // dragged as usual, by the row below)
+                MouseArea {
+                    id: boxMove
+                    objectName: "olKeyBoxMove"
+                    anchors.fill: parent
+                    anchors.leftMargin: keyBoxRect.pad
+                    anchors.rightMargin: keyBoxRect.pad
+                    preventStealing: true
+                    property real px: 0
+                    cursorShape: pressed ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                    onPressed: function(mouse) {
+                        var q = mapToItem(list, mouse.x, mouse.y)
+                        var it = list.itemAt(10, q.y + list.contentY)
+                        var tx = mapToItem(boxClip, mouse.x, mouse.y).x
+                        var times = it && it.st && it.st.times ? it.st.times : []
+                        for (var i = 0; i < times.length; ++i) {
+                            if (Math.abs(root.tx(times[i]) - tx) <= 7 * root.u) {
+                                mouse.accepted = false          // a keyframe: the row takes it
+                                return
+                            }
+                        }
+                        root.focusList()
+                        px = tx
+                        root.keyGestureBegin("move", -1, 0, 0)
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (pressed && root.keyGesture === "move")
+                            root.keyGestureMove(root.xt(mapToItem(boxClip, mouse.x, mouse.y).x) - root.xt(px))
+                    }
+                    onReleased: root.keyGestureEnd(Math.abs(root.keyGestureValue) > 1e-6)
+                    onCanceled: root.keyGestureEnd(false)
+                    onWheel: function(wheel) { wheel.accepted = false }
+                }
+                // the two sides: scale the times about the other one
+                Repeater {
+                    model: ["left", "right"]
+                    Rectangle {
+                        id: handle
+                        required property string modelData
+                        objectName: modelData === "left" ? "olKeyBoxLeft" : "olKeyBoxRight"
+                        x: modelData === "left" ? 0 : parent.width - width
+                        width: keyBoxRect.pad
+                        height: parent.height
+                        color: handleArea.containsMouse || handleArea.pressed ? root.playheadColor : Qt.rgba(0.23, 0.5, 0.85, 0.45)
+                        MouseArea {
+                            id: handleArea
+                            anchors.fill: parent
+                            anchors.leftMargin: -2 * root.u
+                            anchors.rightMargin: -2 * root.u
+                            hoverEnabled: true
+                            preventStealing: true
+                            cursorShape: Qt.SizeHorCursor
+                            property real px: 0
+                            property real from: 0
+                            onPressed: function(mouse) {
+                                root.focusList()
+                                px = mapToItem(boxClip, mouse.x, mouse.y).x
+                                from = handle.modelData === "left" ? boxClip.b.t0 : boxClip.b.t1
+                                root.keyGestureBegin(handle.modelData, -1, 0, from)
+                            }
+                            onPositionChanged: function(mouse) {
+                                if (pressed && root.keyGesture === handle.modelData)
+                                    root.keyGestureMove(from + root.xt(mapToItem(boxClip, mouse.x, mouse.y).x) - root.xt(px))
+                            }
+                            onReleased: root.keyGestureEnd(Math.abs(root.keyGestureValue - from) > 1e-6)
+                            onCanceled: root.keyGestureEnd(false)
+                        }
+                    }
+                }
+            }
+        }
+
         Rectangle {
             id: playhead
             objectName: "olPlayhead"
@@ -1153,6 +1484,8 @@ Rectangle {
             timelineItem: root.backend.nativeTimelineItem
             on: root.backend.curveMode
             onLost: root.backend.setCurveMode(false)
+            // The graph button in the Timeline's tab bar was pressed: show the editor here.
+            onGained: if (root.hosted) root.backend.adoptCurveMode()
         }
 
         // ------------------------------------------------------------ footer: filters | zoom bar
@@ -1197,7 +1530,7 @@ Rectangle {
                 objectName: "olZoomBar"
                 x: root.stripX + 4 * root.u
                 y: 6 * root.u
-                width: Math.max(20, root.stripWidth - 8 * root.u)
+                width: Math.max(20, root.stripWidth - 8 * root.u - root.cornerInset)
                 height: 16 * root.u
                 readonly property real lo: Math.min(root.backend.compStart - root.backend.compDuration * 0.1, root.backend.viewStart)
                 readonly property real hi: Math.max(root.backend.compStart + root.backend.compDuration * 1.3, root.backend.viewEnd)
@@ -1306,6 +1639,8 @@ Rectangle {
             required property int index
 
             readonly property bool isLayer: row.kind === "layer"
+            // a row of a layer's parameter tree (its folder open, keyframes-only view off)
+            readonly property bool isParam: row.kind === "param" || row.kind === "pgroup"
             readonly property bool selected: !!st.selected
             readonly property Item sourceSlotItem: sourceSlot
             // inside the tree section
@@ -1313,13 +1648,15 @@ Rectangle {
             readonly property bool dropHere: (root.dragging || root.extDrag) && root.dropWhere !== "" && root.dropRow === row.id
 
             width: ListView.view ? ListView.view.width : 200
-            height: root.rowHeight
+            // the rows of a parameter tree are a little lower, as in the Timeline
+            height: isParam ? root.paramRowHeight : root.rowHeight
 
             function startRename() { root.openInput(nameText, r.st.name, function(text) { root.backend.rename(r.row.uid, text) }) }
 
             Rectangle {
                 anchors.fill: parent
-                color: !r.isLayer ? root.keyRowColor
+                color: r.isParam && r.st.cursor ? Qt.darker(root.selectColor, 1.3)     // the arrow keys' mark
+                     : !r.isLayer ? (r.index % 2 ? root.keyStripeColor : root.keyRowColor)
                      : r.selected ? root.selectColor
                      : root.pressUid === r.row.uid ? Qt.darker(root.selectColor, 1.6)
                      : (r.index % 2 ? root.stripeColor : root.listColor)
@@ -1377,9 +1714,12 @@ Rectangle {
                         iconPath: "ProjectWindow/Folder"
                         lit: !!r.st.keyed
                         litColor: "#e5484d"     // keyframes are red
-                        opacity: r.st.keyed ? 1 : 0.4
-                        tip: r.st.keyed ? "Key folder: show or hide the keyframed parameters" : "This layer has no keyframes"
-                        onClicked: if (r.st.keyed || r.st.keysOpen) root.backend.toggleKeys(r.row.uid)
+                        // in the keyframes-only view a layer without keyframes has nothing to show
+                        readonly property bool usable: !!r.st.keyed || !!r.st.keysOpen || !root.backend.keyOnly
+                        opacity: r.st.keyed || r.st.keysOpen ? 1 : (usable ? 0.6 : 0.4)
+                        tip: root.backend.keyOnly ? (r.st.keyed ? "Key folder: show or hide the keyframed parameters" : "This layer has no keyframes")
+                                                  : "Folder: show or hide all of the layer's parameters" + (r.st.keyed ? " (red: it has keyframes)" : "")
+                        onClicked: if (usable) root.backend.toggleKeys(r.row.uid)
                     }
                     Rectangle {     // a small key on the folder
                         visible: !!r.st.keyed
@@ -1441,6 +1781,7 @@ Rectangle {
                 }
                 UICore.Text {
                     id: nameText
+                    visible: !r.isParam
                     x: r.isLayer ? dot.x + dot.width + 8 * root.u : r.indent + 36 * root.u
                     width: Math.max(20, (r.isLayer ? numberText.x : parent.width) - x - 6 * root.u)
                     anchors.verticalCenter: parent.verticalCenter
@@ -1453,7 +1794,7 @@ Rectangle {
                 // adds or takes away; a second click shows all again).
                 MouseArea {
                     objectName: "olCurvePick_" + r.row.id
-                    visible: !r.isLayer && root.backend.curveMode
+                    visible: r.row.kind === "key" && root.backend.curveMode
                     x: nameText.x - 6 * root.u
                     width: Math.min(nameText.implicitWidth, nameText.width) + 12 * root.u
                     height: parent.height
@@ -1693,6 +2034,233 @@ Rectangle {
                         onPaintEnd: root.flagPaintEnd()
                     }
                 }
+
+                // ------------------------------------------------ a row of the parameter tree
+                // It spans the whole tree side (the sections belong to layer rows): keyframe
+                // button, indent, fold arrow, icon and name, and on the right the value with its
+                // editor. Groups and generators / modifiers have no value. Made only for those
+                // rows (a Loader), so that layer rows do not carry its items.
+                Loader {
+                    active: r.isParam
+                    width: root.treeWidth
+                    height: parent.height
+                    sourceComponent: paramCellComp
+                }
+                Component {
+                    id: paramCellComp
+                Item {
+                    id: paramCell
+                    width: root.treeWidth
+                    height: r.height
+                    readonly property bool isValue: r.row.pkind === "value"
+                    readonly property real px: 26 * root.u + r.row.depth * 18 * root.u + (r.row.pdepth ? r.row.pdepth : 0) * 14 * root.u + 14 * root.u
+                    readonly property real valueW: Math.max(90 * root.u, Math.min(260 * root.u, root.treeWidth * 0.46))
+                    readonly property real valueX: root.treeWidth - valueW - 6 * root.u
+                    readonly property bool hasGen: !!(r.st && r.st.gen)
+
+                    KeyButton {
+                        objectName: "olParamKey_" + r.row.id
+                        x: 3 * root.u
+                        anchors.verticalCenter: parent.verticalCenter
+                        shown: !!r.row.canKey
+                        dragHint: false
+                        keyState: r.st.key ? r.st.key : 0
+                        onPaintBegin: root.backend.toggleParamKey(r.row.id)
+                        onJump: function(direction) { root.backend.jumpParamKey(r.row.id, direction) }
+                    }
+                    Tri {
+                        objectName: "olParamFold_" + r.row.id
+                        visible: !!r.row.hasKids
+                        x: paramCell.px - 17 * root.u
+                        anchors.verticalCenter: parent.verticalCenter
+                        collapsed: !r.row.open
+                        onClicked: root.backend.toggleParam(r.row.id)
+                    }
+                    IconImage {
+                        id: paramIcon
+                        visible: !!r.row.icon
+                        x: paramCell.px
+                        anchors.verticalCenter: parent.verticalCenter
+                        source: r.row.icon ? r.row.icon : ""
+                        sourceSize: Qt.size(14 * root.u, 14 * root.u)
+                        color: "transparent"
+                    }
+                    UICore.Text {
+                        id: paramName
+                        x: paramCell.px + (r.row.icon ? 18 * root.u : 0)
+                        width: Math.max(20, (paramCell.isValue || r.row.pkind === "info" ? paramCell.valueX : root.treeWidth) - x - 6 * root.u)
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: r.row.label ? r.row.label : ""
+                        elide: Text.ElideRight
+                        color: r.row.pkind === "info" ? UICore.Theme.disabledTextColor
+                             : (r.st.picked ? UICore.Theme.highlightColor : UICore.Theme.textColor)
+                        font.bold: r.row.pkind === "effect"
+                        CutTip {}
+                    }
+                    // Click on the name: a group folds or unfolds; a value takes the arrow keys'
+                    // mark (in curve mode: only its curve is drawn, Ctrl adds or takes away).
+                    MouseArea {
+                        objectName: "olParamName_" + r.row.id
+                        x: paramName.x - 4 * root.u
+                        width: Math.min(paramName.implicitWidth, paramName.width) + 8 * root.u
+                        height: parent.height
+                        onClicked: function(mouse) {
+                            root.focusList()
+                            if (root.backend.curveMode && r.row.kind === "param" && r.row.lane)
+                                root.backend.curvePick(r.row.id, (mouse.modifiers & Qt.ControlModifier) !== 0)
+                            else if (r.row.hasKids && !paramCell.isValue)
+                                root.backend.toggleParam(r.row.id)
+                            else
+                                root.backend.selectParam(r.row.id)
+                        }
+                    }
+                    Loader {
+                        x: paramCell.valueX
+                        width: paramCell.valueW
+                        height: parent.height
+                        active: r.isParam && (paramCell.isValue || r.row.pkind === "info")
+                        sourceComponent: !paramCell.isValue ? readOnlyEditor
+                                       : r.row.editor === "num" ? numEditor
+                                       : r.row.editor === "bool" ? boolEditor
+                                       : r.row.editor === "choice" || r.row.editor === "string" ? fieldEditor
+                                       : readOnlyEditor
+                    }
+                    Component {
+                        id: numEditor
+                        Row {
+                            id: numRow
+                            spacing: 3 * root.u
+                            readonly property int nd: Math.max(1, Math.min(4, r.row.nd ? r.row.nd : 1))
+                            readonly property real swatch: r.row.isColor ? 17 * root.u : 0
+                            Rectangle {     // a colour: its swatch in front of the fields
+                                visible: !!r.row.isColor
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 14 * root.u
+                                height: 14 * root.u
+                                radius: 2 * root.u
+                                border.width: 1
+                                border.color: root.fieldBorderColor
+                                color: {
+                                    var v = r.st.vals ? r.st.vals : [0, 0, 0, 1]
+                                    return Qt.rgba(Math.min(1, v[0] || 0), Math.min(1, v[1] || 0), Math.min(1, v[2] || 0), 1)
+                                }
+                            }
+                            Repeater {
+                                model: numRow.nd
+                                NumField {
+                                    required property int index
+                                    objectName: "olParamNum_" + r.row.id + "_" + index
+                                    anchors.verticalCenter: numRow.verticalCenter
+                                    width: Math.max(24 * root.u, (paramCell.valueW - numRow.swatch - (numRow.nd - 1) * 3 * root.u) / numRow.nd)
+                                    height: 20 * root.u
+                                    row: r.row
+                                    st: r.st
+                                    dim: index
+                                    backend: root.backend
+                                }
+                            }
+                        }
+                    }
+                    Component {
+                        id: boolEditor
+                        Item {
+                            Rectangle {
+                                objectName: "olParamBool_" + r.row.id
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 18 * root.u
+                                height: 18 * root.u
+                                radius: 3 * root.u
+                                readonly property bool on: !!(r.st && r.st.vals && r.st.vals[0])
+                                enabled: !paramCell.hasGen
+                                opacity: enabled ? 1 : 0.5
+                                color: on ? UICore.Style.checkbox_checked_background_color : root.fieldColor
+                                border.width: 1
+                                border.color: boolArea.containsMouse ? UICore.Theme.textColor : UICore.Style.checkbox_border_color
+                                IconImage {
+                                    anchors.centerIn: parent
+                                    visible: parent.on
+                                    source: "image://plugin-res/com.leftangle.UICore/Icons/Controls/Checked"
+                                    sourceSize: Qt.size(13 * root.u, 13 * root.u)
+                                    color: "transparent"
+                                }
+                                MouseArea {
+                                    id: boolArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: root.backend.setValue(r.row.id, 0, !(r.st && r.st.stored && r.st.stored[0]))
+                                }
+                            }
+                        }
+                    }
+                    // A dropdown (click: its list) or a text (click: a field to type in).
+                    Component {
+                        id: fieldEditor
+                        Item {
+                            Rectangle {
+                                id: field
+                                objectName: "olParamField_" + r.row.id
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                height: 20 * root.u
+                                radius: 2 * root.u
+                                enabled: !paramCell.hasGen
+                                opacity: enabled ? 1 : 0.5
+                                color: fieldArea.containsMouse ? root.fieldHoverColor : root.fieldColor
+                                border.width: 1
+                                border.color: root.fieldBorderColor
+                                UICore.Text {
+                                    x: 5 * root.u
+                                    width: parent.width - x - (r.row.editor === "choice" ? 16 * root.u : 5 * root.u)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: r.st.text !== undefined ? r.st.text : ""
+                                    elide: Text.ElideRight
+                                    CutTip {}
+                                }
+                                UICore.Text {
+                                    visible: r.row.editor === "choice"
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 5 * root.u
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "▾"
+                                    color: UICore.Theme.disabledTextColor
+                                }
+                                MouseArea {
+                                    id: fieldArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: {
+                                        var rid = r.row.id
+                                        var be = root.backend
+                                        if (r.row.editor === "choice")
+                                            root.openList(field, be.paramChoices(rid), r.st.stored ? String(r.st.stored[0]) : "",
+                                                          function(id) { if (id !== "") be.setValue(rid, 0, id) })
+                                        else
+                                            root.openInput(field, r.st.stored ? String(r.st.stored[0]) : "",
+                                                           function(text) { be.setValue(rid, 0, text) })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // What has no editor here (a curve, a gradient, a link, a code block, a file):
+                    // shown, edited in the Attributes panel or the Inspector.
+                    Component {
+                        id: readOnlyEditor
+                        Item {
+                            UICore.Text {
+                                objectName: "olParamText_" + r.row.id
+                                x: 5 * root.u
+                                width: parent.width - x
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: r.st.text !== undefined && r.st.text !== "" ? r.st.text : "…"
+                                elide: Text.ElideRight
+                                color: UICore.Theme.disabledTextColor
+                                CutTip { note: "Edit this in the Attributes panel or the Inspector" }
+                            }
+                        }
+                    }
+                }
+                }   // paramCellComp
             }
 
             // drop mark of a tree drag
@@ -1759,7 +2327,9 @@ Rectangle {
                                     return true
                             return false
                         }
-                        readonly property bool moving: root.keyDragOn && picked
+                        // where a gesture puts it (the multi-edit ratios, the box's scale)
+                        readonly property real planned: root.plannedTime(r.row.id, modelData)
+                        readonly property bool moving: root.keyDragOn && Math.abs(planned - modelData) > 1e-9
                         height: parent.height
                         Rectangle {     // ghost: where the keyframe still is while it is dragged
                             visible: keyItem.moving
@@ -1772,7 +2342,7 @@ Rectangle {
                             opacity: 0.3
                         }
                         Rectangle {
-                            x: root.tx(keyItem.modelData + (keyItem.moving ? root.keyDragDt : 0)) - width / 2
+                            x: root.tx(keyItem.planned) - width / 2
                             anchors.verticalCenter: parent.verticalCenter
                             width: (keyItem.picked ? 11 : 9) * root.u
                             height: width
@@ -1833,8 +2403,7 @@ Rectangle {
                                 keyNew = keyOld
                                 keyDrag = true
                                 root.backend.selectKey(r.row.id, keyOld, ctrlKey)
-                                root.keyDragDt = 0
-                                root.keyDragOn = true
+                                root.keyGestureBegin("drag", r.row.id, keyOld, 0)
                             } else {
                                 band = true
                                 root.marqueeBegin(laneArea, mouse.x, mouse.y, ctrlKey)
@@ -1849,6 +2418,8 @@ Rectangle {
                         }
                         if (!r.selected || ctrlKey)
                             root.backend.select(r.row.uid, ctrlKey, false)
+                        root.pushMulti()            // the Timeline's mode as it is now
+                        root.stripDragging = true
                         root.backend.stripBegin(r.row.uid, mode)
                     }
                     onPositionChanged: function(mouse) {
@@ -1858,7 +2429,7 @@ Rectangle {
                             root.marqueeMove(laneArea, mouse.x, mouse.y)
                         } else if (keyDrag) {
                             keyNew = keyOld + Math.round((root.xt(mouse.x) - root.xt(px)) * root.backend.fps) / root.backend.fps
-                            root.keyDragDt = keyNew - keyOld
+                            root.keyGestureMove(keyNew - keyOld)
                         } else if (mode !== "" && Math.abs(mouse.x - px) > 2) {
                             var snap = (mouse.modifiers & Qt.ShiftModifier) ? 8 * root.u / root.pxPerSec : 0
                             root.backend.stripDrag((mouse.x - px) / root.pxPerSec, snap)
@@ -1869,16 +2440,28 @@ Rectangle {
                             root.marqueeEnd()
                             band = false
                         } else if (keyDrag) {
-                            root.keyDragOn = false
-                            if (Math.abs(keyNew - keyOld) > 1e-6)
-                                root.backend.moveKey(r.row.id, keyOld, keyNew)
+                            root.keyGestureEnd(Math.abs(keyNew - keyOld) > 1e-6)
                             keyDrag = false
                         } else if (mode !== "") {
+                            root.stripDragging = false
                             root.backend.stripEnd()
                         }
                         mode = ""
                     }
-                    onCanceled: { if (band) root.marqueeEnd(); if (mode !== "") root.backend.stripEnd(); mode = ""; keyDrag = false; band = false; root.keyDragOn = false }
+                    onCanceled: {
+                        if (band) root.marqueeEnd()
+                        if (mode !== "") root.backend.stripEnd()
+                        if (keyDrag) root.keyGestureEnd(false)
+                        mode = ""; keyDrag = false; band = false; root.stripDragging = false
+                    }
+                    // The rows were rebuilt under a pressed mouse: no release will come, so the
+                    // panel's own drag state is put back here (the backend closes its side
+                    // itself when it rebuilds the rows).
+                    Component.onDestruction: {
+                        if (keyDrag) root.keyGestureEnd(false)
+                        if (mode !== "") root.stripDragging = false
+                        if (band) { root.marquee = false; root.marqueeMoved = false }
+                    }
                     onWheel: function(wheel) {
                         if (wheel.modifiers & Qt.ControlModifier) root.zoomAt(wheel.x, wheel.angleDelta.y > 0 ? 0.8 : 1.25)
                         else if (wheel.modifiers & Qt.ShiftModifier) root.pan(wheel.angleDelta.y)

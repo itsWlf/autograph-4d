@@ -8,6 +8,39 @@ How an agent can run Python inside Autograph 2027, look at the result, and quit 
 - Autograph rewrites `%LOCALAPPDATA%\Maxon\Autograph\Workspaces\Default.workspace` on quit, and it changed during test runs (window size, and opened panels added). Back the folder up before a test session and restore it afterwards. `tools/run-smoke-test.ps1` does this.
 - No standalone interpreter has the API: `bin\autograph-python.exe` is plain Python 3.14.5, and `import Autograph` fails there with `ModuleNotFoundError` (**tested**). Introspection has to happen inside Autograph.
 
+- **A run does not follow the user's replace mode.** `run-in-autograph.ps1` sets
+  `AG4D_TAKEOVER=0` unless the caller set that variable, so a panel's test runs on the panels of
+  its own whatever the user has switched on, and the takeover's two files are not read or
+  written. (Seen 2026-12-22: the user had switched replace mode on, and the next test run
+  started with all four native panels replaced.)
+- **Each run has disk caches of its own** (`set-test-env.ps1`: `AG_MAIN_DISK_CACHE_PATH`,
+  `AG_MEDIA_DISK_CACHE_PATH`, a new folder under `%TEMP%\ag_test_cache`). A picture that is only
+  right because Autograph still has it would hide a fault, and a test's pictures do not belong
+  in the user's cache. `AG_TEST_CACHE` names the folder; a script may call
+  `Autograph.app.clearCaches()` only when its caches are there (`probes/ng_common.py` `cold`).
+- **A run also changes Autograph's settings** (`Documents\Maxon\Autograph\Settings`): the name of
+  the layout used last (`lastUsedWorkspace` in `com.leftangle.AppLib.AutographAppSettings.json`),
+  the list of recent projects and the effect usage counts (**observed** 2026-12-22: after test
+  runs with the factory layout the user's "last used" layout had become "Default", and test
+  projects were in the recent list). `tools/run-in-autograph.ps1` copies that folder and the
+  workspace folder to `%TEMP%\ag4d_run_backup` before a run and puts them back afterwards (also
+  after a time-out, an error or Ctrl+C; a copy left by a killed run is put back at the start of
+  the next one, or by `-RestoreOnly`); `tools/run-all-factory.ps1` also names "Default" as the
+  layout for its runs, and puts back what a killed run of its own had set aside, at its next
+  start or by `tools\run-all-factory.ps1 -RestoreOnly`, which starts nothing (**tested**
+  2026-12-23 after a computer was shut down in the middle of a run: the layout files, the saved
+  layouts and the settings came back identical to a copy made before the runs). A copy of a
+  killed run that is put back later never deletes what the folders hold by then: that goes to
+  `%TEMP%\ag4d_run_replaced_<time>`, because the user may have worked in Autograph since. The
+  locks of both scripts hold the owner's PID and its start time: after a restart of the
+  computer the same PID belongs to another process.
+- **How long a test takes depends on the computer more than on the test.** The first start of
+  Autograph after a restart of the computer took 80 s to the window (**observed** 2026-12-23), and the Attributes test ran into its time limit at check 142 of
+  241. A run that stops part-way with `finished` empty in its report hit the launcher's limit:
+  look at the report's time before looking for a crash. A check on something a held mouse does
+  by itself (a list that scrolls at its edge) waits for it (`wait_for` in `test_outliner.py`)
+  and does not sample after a fixed pause: the pause was too short about one run in three.
+
 ## Run a script in a fresh Autograph: `--exe_script`
 
 ```

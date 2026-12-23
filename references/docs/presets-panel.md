@@ -207,3 +207,12 @@ opened the folder. The arrow now has `z: 2`. **A small item that must be clickab
 with a full-size MouseArea goes above that area** (declared after it, or with a higher `z`).
 Tested with a real (synthetic) click on `ppTri_all:mod`.
 
+
+## Presets dropped on a node graph (2026-12-22, **tested** with drop events sent by a script)
+
+The Node Graph's drop area takes the panel's drags too (`PRESET_MIME`), for modifier, generator
+and layer presets; what each becomes depends on where it is dropped, and is in
+[node-graph.md](node-graph.md) ("Layers from the Outliner, presets from the Presets panel").
+It reuses the engine of the layer presets (`_apply_engine`): `Catalog.make_like` for the
+effect, `_apply_snap` for its settings, with `_macro` set because the graph's own undo step is
+open. `ng_drops.preset_kind` is what the drop area asks while a drag is over it.

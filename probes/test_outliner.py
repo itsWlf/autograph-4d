@@ -16,6 +16,10 @@ from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
 from PySide6.QtQuick import QQuickItem  # noqa: F401
 
 PANEL_LABEL = "Outliner"
+# Replace mode (AG4D_TAKEOVER=1 in the environment): the panel is not opened from the Panels
+# menu, Autograph's own Timeline shows it (ap_takeover.py). The test then runs on that one.
+HOSTED = os.environ.get("AG4D_TAKEOVER", "") in ("1", "all")
+TAB_LABEL = "Timeline" if HOSTED else PANEL_LABEL
 ROOT_NAME = "outlinerRoot"
 OUT = os.path.join(os.environ.get("AG_PROBE_OUT") or os.path.dirname(os.path.abspath(__file__)), "outliner")
 shutil.rmtree(OUT, ignore_errors=True)
@@ -93,7 +97,7 @@ def find(object_name=None, text=None, menu_bar=None):
 
 def panel():
     for p in Autograph.app.getActiveProject().getPanels():
-        if p.displayName == PANEL_LABEL:
+        if p.displayName == TAB_LABEL:
             return p
     return None
 
@@ -144,8 +148,36 @@ def refresh(n=2):
         call("refreshNow")
 
 
+def wait_for(done, seconds=4.0):
+    """Let Autograph work (its timers, its drawing) until done() is true or the time is over.
+    For what a held mouse does by itself, like a list that scrolls at its edge: how long that
+    takes depends on the computer, so a fixed pause is sometimes too short."""
+    import time
+    end = time.monotonic() + seconds
+    while not done() and time.monotonic() < end:
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    return bool(done())
+
+
 def tree():
     return [(r["name"], r["depth"]) for r in layers()]
+
+
+def key_rows(text=None, layer=None):
+    """Rows with keyframes on the strip side: a value row of a layer's parameter tree, or a row of
+    the keyframes-only view; optionally only those whose label holds `text`, of one layer."""
+    return [r for r in rows() if r["kind"] in ("key", "param") and r.get("times")
+            and (text is None or text in r["label"]) and (layer is None or r["uid"] == uid(layer))]
+
+
+def param_rows(layer):
+    """The rows of a layer's parameter tree (its folder open)."""
+    return [r for r in rows() if r["kind"] in ("param", "pgroup") and r["uid"] == uid(layer)]
+
+
+def param_row(layer, label, pdepth=None):
+    return next((r for r in param_rows(layer) if r["label"] == label and (pdepth is None or r["pdepth"] == pdepth)), None)
 
 
 def segs(name):
@@ -304,8 +336,13 @@ def menu_entry(label, toggle):
 
 def s_open():
     p = panel()
+    if HOSTED:
+        # The Timeline is the front tab of its group in the factory layout. Its tab is not
+        # clicked: the viewer has a dropdown with the same text, which would open instead.
+        step("replace mode: the Timeline panel shows the Outliner (%s)" % p)
+        return
     if p is not None:
-        tab = find(text=PANEL_LABEL, menu_bar=False)
+        tab = find(text=TAB_LABEL, menu_bar=False)
         step("panel already in the workspace: clicking its tab %s" % tab)
         if tab is not None:
             pt = tab.mapToScene(QPointF(tab.width() / 2, tab.height() / 2))
@@ -338,7 +375,7 @@ def s_maximize():
     if p is None:
         raise RuntimeError("panel not found in project.getPanels()")
     p.maximized = True
-    check("panel_type", type(p).__name__ == "OutlinerPanel", type(p).__name__)
+    check("panel_type", type(p).__name__ == ("TimelinePanel" if HOSTED else "OutlinerPanel"), type(p).__name__)
     root = find(object_name=ROOT_NAME)
     check("qml_root_loaded", root is not None, "root %s" % ("found" if root else "missing: error panel?"))
     if root is not None:
@@ -704,13 +741,15 @@ def s_keys():
     check("keyed_flag", a["keyed"] is True and by_name("C")["keyed"] is False, "A=%s C=%s" % (a["keyed"], by_name("C")["keyed"]))
     call("toggleKeys", uid("A"))
     refresh()
-    keys = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]]
-    report["key_rows"] = [(r["label"], r["times"]) for r in keys]
+    # The folder opens the parameter tree; the group holding a keyframed value (Blend Mode, with
+    # Opacity) starts unfolded, so its row is there with its keyframes, as the key row was.
+    keys = key_rows("Opacity")
+    report["key_rows"] = [(r["kind"], r["label"], r["times"]) for r in keys]
     check("key_rows", len(keys) == 1 and "Opacity" in keys[0]["label"] and [round(t, 3) for t in keys[0]["times"]] == [1.0, 3.0], str(report["key_rows"]))
     if keys:
         call("moveKey", keys[0]["id"], 3.0, 4.0)
         refresh()
-        keys = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]]
+        keys = key_rows("Opacity")
         times = sorted(round(k.time, 3) for k in S["L"]["A"].param("opacity").getCurve(0).getKeyFrames())
         check("key_moved", [round(t, 3) for t in keys[0]["times"]] == [1.0, 4.0] and times == [1.0, 4.0], "%s | %s" % (keys[0]["times"], times))
         # two keyframes selected (as a rectangle would): dragging one moves both
@@ -718,11 +757,11 @@ def s_keys():
         call("marqueeBegin", False)
         call("marqueeSelect", [uid("A")], json.dumps([[rid, [1.0, 4.0]]]))
         call("marqueeEnd")
-        k = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]][0]
+        k = key_rows("Opacity")[0]
         check("keys_selected", [round(t, 3) for t in k["sel"]] == [1.0, 4.0], str(k.get("sel")))
         call("moveKey", rid, 1.0, 1.5)
         refresh()
-        k = [r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]][0]
+        k = key_rows("Opacity")[0]
         check("selected_keys_move_together", [round(t, 3) for t in k["times"]] == [1.5, 4.5] and [round(t, 3) for t in k["sel"]] == [1.5, 4.5],
               "%s sel %s" % (k["times"], k["sel"]))
     # a rectangle over layer rows selects those layers
@@ -767,7 +806,7 @@ def s_cap_keys():
           and parent_name(S["L"]["C"]) == "A", "%s parent of B: %s" % (tree(), parent_name(S["L"]["B"])))
     call("toggleKeys", uid("A"))
     refresh()
-    check("key_folder_closed", not any(r["kind"] == "key" for r in rows()), str([r["kind"] for r in rows()]))
+    check("key_folder_closed", not any(r["kind"] != "layer" for r in rows()), str([r["kind"] for r in rows()]))
     call("setFilter", "c")
     refresh()
     check("filter_name", tree() == [("A", 0), ("C", 1)], str(tree()))
@@ -818,8 +857,7 @@ def s_curves2():
           and not st.get("error"), str(st))
     check("curve_rows_selected", len(sel) >= 2 and by_name("A")["selected"], "%d rows of %s" % (len(sel), names))
     capture("04_curves.png")
-    key = next((r for r in rows() if r["kind"] == "key" and "Opacity" in r["label"]), None)
-    other = [r for r in rows() if r["kind"] == "key" and r is not key]
+    key = next(iter(key_rows("Opacity")), None)
     if key is None:
         check("curve_pick", False, "no Opacity key row")
         return
@@ -894,6 +932,515 @@ def s_curves3():
     refresh()
 
 
+def click_item(it, x=None, y=None):
+    """A left click with synthetic events in the middle of an item (or at x, y in it)."""
+    pt = it.mapToScene(QPointF(it.width() / 2 if x is None else x, it.height() / 2 if y is None else y))
+    win = it.window()
+    mouse(win, QEvent.MouseButtonPress, pt, Qt.LeftButton, Qt.LeftButton)
+    mouse(win, QEvent.MouseButtonRelease, pt, Qt.LeftButton, Qt.NoButton)
+
+
+def s_ptree1():
+    """The key folder opens the layer's whole parameter tree: groups that fold, value rows with
+    their value and an editor, the source's generator, keyframes on the strip side."""
+    L, tl = S["L"], S["tl"]
+    report["poll_before_tree"] = dict(call("pollStats", True))
+    report["outliner_roots"] = sum(1 for it in all_items() if it.objectName() == ROOT_NAME)
+    call("setKeyOnly", False)
+    call("select", uid("A"), False, False)
+    if by_name("A")["keysOpen"]:
+        call("toggleKeys", uid("A"))
+    call("toggleKeys", uid("A"))
+    call("setTime", 0.0)
+    refresh(2)
+    top = [r for r in param_rows("A") if r["pdepth"] == 0]
+    report["ptree_top"] = [(r["kind"], r["label"], r.get("hasKids"), r.get("open")) for r in top]
+    labels = [r["label"] for r in top]
+    tr, blend = param_row("A", "Transform", 0), param_row("A", "Blend Mode", 0)
+    check("ptree_groups", all(x in labels for x in ("Source", "Transform", "Blend Mode", "Retiming")) and "Transform 3D" not in labels
+          and tr is not None and tr["kind"] == "pgroup" and tr["hasKids"] and not tr["open"]
+          and blend is not None and blend["open"], str(report["ptree_top"]))
+    op = param_row("A", "Opacity", 1)
+    p_op = L["A"].param("opacity")
+    want = p_op.getValues(tl.mapTimelineToParamTime(p_op, 0.0))[0]
+    check("ptree_value", op is not None and op["kind"] == "param" and op["editor"] == "num" and op.get("scale") == 100.0
+          and abs(op["vals"][0] - want) < 1e-6 and [round(t, 3) for t in op["times"]] == [1.5, 4.5] and op["key"] == 1,
+          str(op and {k: op.get(k) for k in ("editor", "scale", "vals", "times", "key")}) + " want %s" % want)
+    # fold / unfold a group
+    call("toggleParam", tr["id"])
+    refresh()
+    pos = param_row("A", "Position", 1)
+    rot = param_row("A", "Rotation", 1)
+    unfolded = pos is not None and pos["editor"] == "num" and pos["nd"] == 2 and rot is not None and param_row("A", "Transform", 0)["open"]
+    call("toggleParam", tr["id"])
+    refresh()
+    check("ptree_fold", unfolded and param_row("A", "Position", 1) is None and not param_row("A", "Transform", 0)["open"],
+          "unfolded %s, then %s" % (unfolded, [r["label"] for r in param_rows("A")][:20]))
+    # edits through the rows' slots: a number, a checkbox, a dropdown
+    call("toggleParam", tr["id"])
+    refresh()
+    rot = param_row("A", "Rotation", 1)
+    p_rot = L["A"].param("transform").rotation
+    old = p_rot.getValues(INV)[0]
+    call("setValue", rot["id"], 0, 33.0)
+    refresh()
+    got = p_rot.getValues(INV)[0]
+    shown = param_row("A", "Rotation", 1)["vals"][0]
+    call("setValue", rot["id"], 0, old)
+    check("ptree_edit_num", abs(got - 33.0) < 1e-6 and abs(shown - 33.0) < 1e-6 and abs(p_rot.getValues(INV)[0] - old) < 1e-6,
+          "set %s shown %s back %s" % (got, shown, p_rot.getValues(INV)[0]))
+    tbm = param_row("A", "Transform Before Modifiers", 0)
+    p_tbm = L["A"].param("transformBeforeModifiers")
+    call("setValue", tbm["id"], 0, True)
+    refresh()
+    on = (p_tbm.getValues(INV)[0], param_row("A", "Transform Before Modifiers", 0)["vals"][0])
+    call("setValue", tbm["id"], 0, False)
+    check("ptree_edit_bool", on == (True, True) and p_tbm.getValues(INV)[0] is False and tbm["editor"] == "bool", "%s then %s" % (on, p_tbm.getValues(INV)[0]))
+    so = param_row("A", "Skew Order", 1)
+    choices = [dict(c)["id"] for c in call("paramChoices", so["id"])] if so else []
+    if so:
+        call("setValue", so["id"], 0, "YX")
+        refresh()
+    p_so = next(c for c in L["A"].param("transform").getParams() if c.getUniqueName() == "skewOrder")
+    K.extend([p_op, p_rot, p_tbm, p_so])
+    now = (p_so.getValues(INV)[0], param_row("A", "Skew Order", 1)["text"]) if so else None
+    if so:
+        call("setValue", so["id"], 0, "XY")
+    check("ptree_choice", so is not None and so["editor"] == "choice" and "XY" in choices and "YX" in choices and now == ("YX", "YX")
+          and p_so.getValues(INV)[0] == "XY", "%s %s" % (choices, now))
+    # the keyframe button of a value row: add at the current time, then remove
+    call("setTime", 2.0)
+    refresh()
+    rot = param_row("A", "Rotation", 1)
+    call("toggleParamKey", rot["id"])
+    refresh()
+    added = (p_rot.getCurve(0).getKeyFrameCount(), param_row("A", "Rotation", 1)["times"], param_row("A", "Rotation", 1)["key"])
+    call("toggleParamKey", rot["id"])
+    refresh()
+    check("ptree_key_toggle", added[0] == 1 and [round(t, 3) for t in added[1]] == [2.0] and added[2] == 2
+          and p_rot.getCurve(0).getKeyFrameCount() == 0 and param_row("A", "Rotation", 1)["times"] == [],
+          "added %s, then %d keys" % (added, p_rot.getCurve(0).getKeyFrameCount()))
+    # the source's generator and its values
+    src = param_row("A", "Source", 0)
+    call("toggleParam", src["id"])
+    refresh()
+    gen = next((r for r in param_rows("A") if r["pkind"] == "effect" and r["pdepth"] == 1), None)
+    check("ptree_source_gen", gen is not None and gen["label"] == "Constant" and gen["kind"] == "pgroup" and gen["hasKids"],
+          str([(r["label"], r["pkind"], r["pdepth"]) for r in param_rows("A") if r["pdepth"] <= 1]))
+    if gen is not None and not gen["open"]:
+        call("toggleParam", gen["id"])
+        refresh()
+    stats = dict(call("paramTreeStats", uid("A")))
+    report["ptree_stats"] = stats
+    report["ptree_stats_all"] = {r["name"]: dict(call("paramTreeStats", r["uid"])) for r in layers()}
+    check("ptree_walk_cost", stats.get("nodes", 0) > 50 and stats.get("ms", 1e9) < 150, str(stats))
+    call("setTime", 0.0)
+    refresh()
+
+
+def s_ptree2():
+    """Real (synthetic) clicks on a fold arrow and a checkbox of the tree, the screenshot, the
+    arrow keys in the tree, and the keyframes-only view."""
+    L = S["L"]
+    src = param_row("A", "Source", 0)
+    if src["open"]:         # the rows below it would push Transform out of sight (no delegate there)
+        call("toggleParam", src["id"])
+        refresh()
+    tr = param_row("A", "Transform", 0)
+    if tr["open"]:
+        call("toggleParam", tr["id"])
+        refresh()
+    for _ in range(4):
+        QCoreApplication.processEvents()
+    arrow = find(object_name="olParamFold_%d" % tr["id"])
+    if arrow is not None:
+        click_item(arrow)
+        refresh()
+    check("ptree_fold_click", arrow is not None and param_row("A", "Transform", 0)["open"] and param_row("A", "Position", 1) is not None,
+          "arrow %s" % arrow)
+    for _ in range(4):
+        QCoreApplication.processEvents()
+    tbm = param_row("A", "Transform Before Modifiers", 0)
+    box = find(object_name="olParamBool_%d" % tbm["id"]) if tbm else None
+    p_tbm = L["A"].param("transformBeforeModifiers")
+    if box is not None:
+        click_item(box)
+        refresh()
+    clicked = p_tbm.getValues(INV)[0]
+    call("setValue", tbm["id"], 0, False)
+    check("ptree_bool_click", box is not None and clicked is True and p_tbm.getValues(INV)[0] is False, "box %s value %s" % (box, clicked))
+    refresh()
+    for _ in range(6):
+        QCoreApplication.processEvents()
+    capture("06_param_tree.png")
+    # arrow keys: D has no children; right opens its folder, right again goes into the tree,
+    # down to the next row, left at the top level back to the layer
+    call("select", uid("D"), False, False)
+    if by_name("D")["keysOpen"]:
+        call("toggleKeys", uid("D"))
+    call("keyNav", "right", False)
+    refresh()
+    opened = by_name("D")["keysOpen"]
+    call("keyNav", "right", False)
+    refresh()
+    cur1 = next((r for r in rows() if r.get("cursor")), None)
+    call("keyNav", "down", False)
+    refresh()
+    cur2 = next((r for r in rows() if r.get("cursor")), None)
+    call("keyNav", "left", False)
+    refresh()
+    cur3 = next((r for r in rows() if r.get("cursor")), None)
+    first = param_rows("D")[0] if param_rows("D") else None
+    check("ptree_arrow_keys", opened and cur1 is not None and first is not None and cur1["id"] == first["id"]
+          and cur2 is not None and cur2["id"] != cur1["id"] and cur2["uid"] == uid("D") and cur3 is None
+          and [r["name"] for r in layers() if r["selected"]] == ["D"],
+          "opened %s, %s -> %s -> %s" % (opened, cur1 and cur1["label"], cur2 and cur2["label"], cur3 and cur3["label"]))
+    call("toggleKeys", uid("D"))
+    # the keyframes-only view: the flat rows as before the tree, with the same ids
+    op_tree = param_row("A", "Opacity", 1)
+    call("setKeyOnly", True)
+    refresh()
+    flat = [r for r in rows() if r["uid"] == uid("A") and r["kind"] != "layer"]
+    report["ptree_flat"] = [(r["kind"], r["label"]) for r in flat]
+    op_flat = next((r for r in flat if r["label"] == "Blend Mode > Opacity"), None)
+    check("ptree_keyonly_flat", flat and all(r["kind"] == "key" for r in flat) and op_flat is not None and op_tree is not None
+          and op_flat["id"] == op_tree["id"] and [round(t, 3) for t in op_flat["times"]] == [1.5, 4.5], str(report["ptree_flat"]))
+    call("setKeyOnly", False)
+    refresh()
+    check("ptree_back_to_tree", param_row("A", "Opacity", 1) is not None and all(r["kind"] in ("param", "pgroup") for r in param_rows("A")),
+          str([r["label"] for r in param_rows("A")][:8]))
+
+
+def s_ptree3():
+    # the polls while A's tree was open (A's walk every third poll, a value read per row shown)
+    report["poll_tree_open"] = dict(call("pollStats", True))
+    if by_name("A")["keysOpen"]:
+        call("toggleKeys", uid("A"))
+    call("clearSelection")
+    refresh()
+
+
+# ---------------------------------------------------------------- multi-edit (distribution modes)
+# The Timeline's "Uniform" dropdown sets compositionPanel.multiEditController; the Outliner reads
+# it from there. The test sets it the same way (as probes/probe_multiedit.py did) and compares
+# the bars' and keyframes' shifts with the measured rules (references/docs/outliner.md).
+
+_MULTI_HELPER = b"""
+import QtQuick
+QtObject {
+    property var item: null
+    property string out: ""
+    function set(name, value) {
+        try { item.compositionPanel.multiEditController[name] = value; out = "ok" } catch (e) { out = "ERR " + e }
+    }
+}
+"""
+
+
+def multi_set(**values):
+    """Set the Timeline's multi-edit controller (mode and the mode's settings)."""
+    from PySide6.QtCore import QByteArray, QUrl
+    from PySide6.QtQml import QQmlComponent
+    if "multi_helper" not in S:
+        comp = QQmlComponent(Autograph.app.getQmlEngine())
+        comp.setData(QByteArray(_MULTI_HELPER), QUrl("test_multi_helper.qml"))
+        h = comp.create()
+        K.extend([comp, h])
+        S["multi_helper"] = h
+    h = S["multi_helper"]
+    h.setProperty("item", backend().property("nativeTimelineItem"))
+    for name, value in values.items():
+        QMetaObject.invokeMethod(h, "set", Q_ARG("QVariant", name), Q_ARG("QVariant", value))
+    for _ in range(3):
+        QCoreApplication.processEvents()
+    return str(h.property("out"))
+
+
+def expected_ratio(st, n, e, i):
+    """The measured rules, written out again (independent of the plugin's code); None for
+    Random, whose numbers are the plugin's own."""
+    import math
+    if i == e:
+        return 1.0
+    k = abs(i - e)
+    m = st.get("mode", 0)
+    if m == 1:
+        span = (e if i < e else n - 1 - e) if st.get("proportional") else max(e, n - 1 - e)
+        return 1.0 - k / span
+    if m == 3:
+        return 1.0 + k
+    if m == 4:
+        return st["multiplier"] ** k
+    if m == 5:
+        c = math.cos(2 * math.pi * st["frequency"] * k)
+        return c if st["signedRange"] else (c + 1) / 2
+    if m == 6:
+        return None
+    return 1.0
+
+
+MULTI_CASES = [
+    ("uniform", dict(mode=0)),
+    ("linear", dict(mode=1, proportional=False)),
+    ("linear_prop", dict(mode=1, proportional=True)),
+    ("relative", dict(mode=2)),
+    ("additive", dict(mode=3)),
+    ("multiply_half", dict(mode=4, multiplier=0.5)),
+    ("multiply_two", dict(mode=4, multiplier=2.0)),
+    ("periodic", dict(mode=5, frequency=0.25, signedRange=False)),
+    ("periodic_signed", dict(mode=5, frequency=0.5, signedRange=True)),
+    ("random", dict(mode=6, seed=3, amplitude=1.0, signedRange=True)),
+]
+
+
+def s_multi1():
+    """A composition of six layers, all selected; a bar dragged under every mode."""
+    proj = S["proj"]
+    comp = proj.createComposition(None, True)
+    comp.setDisplayName("Multi")
+    comp.duration = 10.0
+    made = []
+    for i in range(6):
+        layer = Autograph.Layer2D()
+        comp.addLayer(layer, True)
+        layer.setDisplayName("M%d" % i)
+        made.append(layer)
+    K.extend([comp] + made)
+    S["multi_comp"], S["M"] = comp, {x.getDisplayName(): x for x in made}
+    refresh(7)          # the composition list is read again every few polls
+    set_comp(comp)
+    refresh(3)
+
+
+def s_multi2():
+    names = [r["name"] for r in layers()]
+    report["multi_rows"] = names
+    M = S["M"]
+    fps = backend().property("fps")
+    tol = 0.5 / fps + 1e-6
+    # selected in another order than the rows: the order of the rows is what counts
+    for k, name in enumerate(reversed(names)):
+        call("select", uid(name), k > 0, False)
+    out = {}
+    pushed = []
+    for label, st in MULTI_CASES:
+        full = dict(mode=0, proportional=False, multiplier=0.5, frequency=0.5, seed=0, signedRange=True, amplitude=1.0)
+        full.update(st)
+        multi_set(**full)
+        got = dict(backend().property("multiEdit"))
+        pushed.append(got.get("mode") == full["mode"] and all(abs(float(got[k]) - float(v)) < 1e-6 for k, v in st.items()))
+        for e in (0, 2):
+            lead = names[e]
+            off0 = {n: float(M[n].param("time_offset").getValues(INV)[0]) for n in names}
+            call("stripBegin", uid(lead), "move")
+            call("stripDrag", 1.0, 0.0)
+            call("stripEnd")
+            shifts = [off0[n] - float(M[n].param("time_offset").getValues(INV)[0]) for n in names]
+            want = [expected_ratio(full, len(names), e, i) for i in range(len(names))]
+            plugin = [call("multiRatio", len(names), e, i) for i in range(len(names))]
+            ok = True
+            for i, s in enumerate(shifts):
+                w = want[i] if want[i] is not None else plugin[i]
+                if abs(s - round(w * fps) / fps) > tol and not (i == e and abs(s - 1.0) < 1e-6):
+                    ok = False
+            if full["mode"] == 6:       # random: the dragged one exactly, the same k on both sides
+                ok = ok and abs(shifts[e] - 1.0) < 1e-6 and (e == 0 or abs(plugin[e - 1] - plugin[e + 1]) < 1e-9)
+            out["%s_e%d" % (label, e)] = (ok, [round(s, 4) for s in shifts], [None if w is None else round(w, 4) for w in want])
+            for n in names:     # back to where they were
+                M[n].param("time_offset").setValue(off0[n], INV, 0, True)
+            refresh(1)
+    report["multi_bars"] = out
+    check("multi_pushed_from_timeline", all(pushed), str(pushed))
+    for label, _st in MULTI_CASES:
+        res = [out["%s_e%d" % (label, e)] for e in (0, 2)]
+        check("multi_bars_" + label, all(r[0] for r in res), str(res))
+    multi_set(mode=0)
+
+
+def s_multi3():
+    """Keyframes: on several layers, each layer is one item; on several rows of one layer,
+    each row is one."""
+    M = S["M"]
+    for n in ("M0", "M1", "M2"):
+        op = M[n].param("opacity")
+        op.setValue(0.5, 1.0, 0, True)
+        op.setValue(1.0, 2.0, 0, True)
+        K.append(op)
+    rot = M["M3"].param("transform").rotation
+    op3 = M["M3"].param("opacity")
+    rot.setValue(0.0, 1.0, 0, True)
+    rot.setValue(30.0, 2.0, 0, True)
+    op3.setValue(0.5, 1.0, 0, True)
+    op3.setValue(1.0, 2.0, 0, True)
+    K.extend([rot, op3])
+    call("setKeyOnly", True)        # the flat rows: one per keyframed value
+    refresh(6)
+    for n in ("M0", "M1", "M2", "M3"):
+        if not by_name(n)["keysOpen"]:
+            call("toggleKeys", uid(n))
+    refresh(2)
+
+    def keyrow(n, text):
+        return next((r for r in rows() if r["kind"] == "key" and r["uid"] == uid(n) and text in r["label"]), None)
+
+    def times(p):
+        return [round(k.time, 3) for k in p.getCurve(0).getKeyFrames()]
+    # across layers, Additive: the dragged layer (M1) by the drag, its neighbours by twice that
+    multi_set(mode=3)
+    rows3 = [keyrow(n, "Opacity") for n in ("M0", "M1", "M2")]
+    call("marqueeBegin", False)
+    call("marqueeSelect", [], json.dumps([[r["id"], [1.0, 2.0]] for r in rows3 if r]))
+    call("marqueeEnd")
+    call("moveKey", rows3[1]["id"], 1.0, 1.5)
+    refresh()
+    got = [times(M[n].param("opacity")) for n in ("M0", "M1", "M2")]
+    check("multi_keys_layers", got == [[2.0, 3.0], [1.5, 2.5], [2.0, 3.0]], "%s rows %s" % (got, [bool(r) for r in rows3]))
+    # the selection follows the keyframes
+    sel_now = [r for r in rows() if r["kind"] == "key" and r.get("sel")]
+    check("multi_keys_stay_selected", len(sel_now) == 3 and all(len(r["sel"]) == 2 for r in sel_now), str([(r["label"], r["sel"]) for r in sel_now]))
+    # across rows of one layer, Additive: Rotation (row above) by twice the drag of Opacity
+    r_rot, r_op = keyrow("M3", "Rotation"), keyrow("M3", "Opacity")
+    call("marqueeBegin", False)
+    call("marqueeSelect", [], json.dumps([[r_rot["id"], [1.0, 2.0]], [r_op["id"], [1.0, 2.0]]]))
+    call("marqueeEnd")
+    plan = json.loads(call("keyPlan", "drag", r_op["id"], 1.0, 0.5))
+    call("moveKey", r_op["id"], 1.0, 1.5)
+    refresh()
+    check("multi_keys_rows", times(rot) == [2.0, 3.0] and times(op3) == [1.5, 2.5] and len(plan) == 4,
+          "rotation %s opacity %s plan %s" % (times(rot), times(op3), plan))
+    multi_set(mode=0)
+    S["key_rows_multi"] = (r_rot["id"], r_op["id"])
+
+
+def s_box1():
+    """The keyframe box: shown around the selected keyframes, its sides scale, inside moves."""
+    M = S["M"]
+    rot, op3 = M["M3"].param("transform").rotation, M["M3"].param("opacity")
+    op3.setValue(0.8, 3.5, 0, True)         # opacity 1.5, 2.5, 3.5; rotation 2.0, 3.0
+    refresh(3)
+    r_rot = next(r for r in rows() if r["kind"] == "key" and r["uid"] == uid("M3") and "Rotation" in r["label"])
+    r_op = next(r for r in rows() if r["kind"] == "key" and r["uid"] == uid("M3") and "Opacity" in r["label"])
+    call("marqueeBegin", False)
+    call("marqueeSelect", [], json.dumps([[r_rot["id"], [2.0, 3.0]], [r_op["id"], [1.5, 2.5, 3.5]]]))
+    call("marqueeEnd")
+    refresh()
+    box = dict(backend().property("keyBox"))
+    report["key_box"] = box
+    check("box_shown", box.get("on") and abs(box["t0"] - 1.5) < 1e-6 and abs(box["t1"] - 3.5) < 1e-6 and box["count"] == 5, str(box))
+
+    def times(p):
+        return [round(k.time, 4) for k in p.getCurve(0).getKeyFrames()]
+    # right side to 5.5: scaled about 1.5 by 2
+    call("applyKeyPlan", "right", -1, 0.0, 5.5)
+    refresh()
+    a = (times(op3), times(rot))
+    # left side to 3.5: scaled about 5.5 by a half
+    call("applyKeyPlan", "left", -1, 0.0, 3.5)
+    refresh()
+    b = (times(op3), times(rot))
+    # inside: all of them by -1 s
+    call("applyKeyPlan", "move", -1, 0.0, -1.0)
+    refresh()
+    c = (times(op3), times(rot))
+    check("box_scale_right", a == ([1.5, 3.5, 5.5], [2.5, 4.5]), str(a))
+    check("box_scale_left", b == ([3.5, 4.5, 5.5], [4.0, 5.0]), str(b))
+    check("box_move", c == ([2.5, 3.5, 4.5], [3.0, 4.0]), str(c))
+    box = dict(backend().property("keyBox"))
+    check("box_follows", box.get("on") and abs(box["t0"] - 2.5) < 1e-6 and abs(box["t1"] - 4.5) < 1e-6, str(box))
+    # squeezed to almost nothing: the keyframes of a row keep a frame between them, in order
+    fps = backend().property("fps")
+    call("applyKeyPlan", "left", -1, 0.0, 4.49)
+    refresh()
+    d = times(op3)
+    gaps_ok = all(d[i + 1] - d[i] >= 1.0 / fps - 1e-4 for i in range(len(d) - 1))
+    check("box_squeeze_keeps_order", len(d) == 3 and gaps_ok and abs(d[-1] - 4.5) < 1e-6, str(d))
+    S["box_rows"] = (r_rot["id"], r_op["id"])
+
+
+def s_box2():
+    """The box with synthetic mouse events: its right side dragged, then a drag inside."""
+    M = S["M"]
+    op3 = M["M3"].param("opacity")
+    r_rot, r_op = S["box_rows"]
+    # a clean selection: opacity 1.5 / 2.5 / 3.5 again
+    for k in list(op3.getCurve(0).getKeyFrames()):
+        op3.getCurve(0).removeKeyFrame(k.time)
+    for t, v in ((1.5, 0.5), (2.5, 1.0), (3.5, 0.8)):
+        op3.setValue(v, t, 0, True)
+    refresh(3)
+    call("marqueeBegin", False)
+    call("marqueeSelect", [], json.dumps([[r_op, [1.5, 2.5, 3.5]]]))
+    call("marqueeEnd")
+    refresh()
+    for _ in range(4):
+        QCoreApplication.processEvents()
+    capture("09_key_box.png")
+    S["box_before"] = [round(k.time, 4) for k in op3.getCurve(0).getKeyFrames()]
+
+
+def s_box3():
+    M = S["M"]
+    op3 = M["M3"].param("opacity")
+    handle = find(object_name="olKeyBoxRight")
+    box = find(object_name="olKeyBox")
+    px = 0.0
+    if handle is not None and handle.isVisible():
+        root = find(object_name=ROOT_NAME)
+        pps = float(root.property("pxPerSec"))
+        win = handle.window()
+        p0 = handle.mapToScene(QPointF(handle.width() / 2, handle.height() / 2))
+        p1 = QPointF(p0.x() + pps * 1.0, p0.y())       # 1 s to the right
+        mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+        for t in (0.3, 0.7, 1.0):
+            mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+        mouse(win, QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton)
+        px = pps
+    refresh()
+    after = [round(k.time, 4) for k in op3.getCurve(0).getKeyFrames()]
+    check("box_mouse_scale", handle is not None and box is not None and box.isVisible() and px > 0
+          and after[0] == S["box_before"][0] and abs(after[-1] - 4.5) < 0.1 and after == sorted(after) and len(after) == 3,
+          "before %s after %s (handle %s)" % (S["box_before"], after, handle))
+    S["box_after_scale"] = after
+
+
+def s_box4():
+    """A drag inside the box, on no keyframe: they all move."""
+    op3 = S["M"]["M3"].param("opacity")
+    box = find(object_name="olKeyBox")
+    before = [round(k.time, 4) for k in op3.getCurve(0).getKeyFrames()]
+    if box is not None and box.isVisible():
+        root = find(object_name=ROOT_NAME)
+        pps = float(root.property("pxPerSec"))
+        win = box.window()
+        # between the first two keyframes, half way
+        t_mid = (before[0] + before[1]) / 2.0
+        pad = 7 * float(root.property("u"))           # the box reaches this far past its keyframes
+        p0 = box.mapToScene(QPointF(pad + (t_mid - before[0]) * pps, box.height() / 2))
+        p1 = QPointF(p0.x() - pps * 0.5, p0.y())       # half a second to the left
+        mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+        for t in (0.3, 0.7, 1.0):
+            mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+        mouse(win, QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton)
+    refresh()
+    after = [round(k.time, 4) for k in op3.getCurve(0).getKeyFrames()]
+    check("box_mouse_move", box is not None and len(after) == 3 and all(abs((a - b) + 0.5) < 0.05 for a, b in zip(after, before)),
+          "before %s after %s" % (before, after))
+
+
+def s_multi_done():
+    multi_set(mode=0)
+    # Close the folders opened here: the Outliner keeps open folders by the layers' unique
+    # names, which repeat across compositions (B of Main would stay open otherwise).
+    for n in ("M0", "M1", "M2", "M3"):
+        r = by_name(n)
+        if r is not None and r["keysOpen"]:
+            call("toggleKeys", r["uid"])
+    call("setKeyOnly", False)
+    call("clearSelection")
+    set_comp(S["comp"])
+    refresh(3)
+
+
 def s_link():
     b = backend()
     viewers = [dict(v)["id"] for v in b.property("viewers")]
@@ -946,6 +1493,17 @@ def s_mouse():
     """Real mouse drags: a strip to the right, and a layer onto another in the tree."""
     root = find(object_name=ROOT_NAME)
     b = backend()
+    # what the panel was in before the drags, for reading a failure in the report
+    try:
+        report["state_before_mouse"] = {
+            "timeline": S["tl"].activeComposition.getDisplayName() if S["tl"].activeComposition else None,
+            "outliner": b.property("compName"), "link": b.property("link"), "keyOnly": b.property("keyOnly"),
+            "selected_tl": [r.model[0].getDisplayName() for r in S["tl"].getSelectedRows() if r.model and r.model[0] is not None],
+            "rows": [(r["kind"], r.get("name") or r.get("label")) for r in rows()][:12],
+            "keyDragOn": root.property("keyDragOn"), "stripDragging": root.property("stripDragging"),
+            "hosted": root.property("hosted"), "curve": b.property("curveMode")}
+    except Exception as e:      # only a note: the step's checks must not depend on it
+        report["state_before_mouse"] = "not read: %r" % e
     pps = root.property("pxPerSec")
     strip_x = root.property("stripX")
     a = by_name("A")
@@ -994,7 +1552,7 @@ def s_mouse():
     # the order the user asked for; Light and Mesh, and three groups of generators, as lists beside the entry
     tops = [e["label"] for e in entries if not e["sep"]]
     subs = {e["label"]: [x["label"] for x in e["sub"]] for e in entries if e.get("sub")}
-    check("add_menu_order", tops == ["Null (Empty Layer)", "Adjustment Layer", "Adjustment Layer (Infinite)", "Shapes", "Shape", "Text", "Generator",
+    check("add_menu_order", tops == ["Null (Empty Layer)", "Adjustment Layer", "Adjustment Layer (Infinite)", "Node Graph...", "Shapes", "Shape", "Text", "Generator",
                                      "Layer Image", "Utility", "Camera", "3D Asset", "Material", "Light", "Mesh"], str(tops))
     check("add_menu_groups", subs.get("Shape") in (["Constant", "Gradient", "Circle", "Polygon", "Grid", "Noise"],      # Autograph 2027.0
                                               ["Constant", "Gradient", "Mesh Gradient", "Circle", "Polygon", "Grid", "Checkerboard", "Noise"])
@@ -1187,9 +1745,19 @@ def s_round4c():
     if not by_name("B")["keysOpen"]:
         call("toggleKeys", uid("B"))
     refresh(2)
+    # the keyframes-only view: the flat key rows, "Visible" first
+    call("setKeyOnly", True)
+    refresh(2)
     keys = [r for r in rows() if r["kind"] == "key" and r["uid"] == uid("B")]
     check("visibility_key_row", by_name("B")["keyed"] is True and len(keys) >= 1 and keys[0]["label"] == "Visible"
           and len(keys[0]["times"]) == n_keys + 2, "%d keys before, rows %s" % (n_keys, [(r["label"], r["times"]) for r in keys]))
+    # the parameter tree: the Visible row sits in Blend Mode, unfolded because it has more keys
+    # than the strip's two
+    call("setKeyOnly", False)
+    refresh(2)
+    vis_row = param_row("B", "Visible")
+    check("visibility_tree_row", vis_row is not None and keys and vis_row["id"] == keys[0]["id"] and len(vis_row["times"]) == n_keys + 2,
+          str(vis_row and (vis_row["id"], vis_row["times"], keys and keys[0]["id"])))
     # arrow keys on a layer without children: left closes its key rows, right opens them
     if not by_name("B")["hasKids"]:
         call("select", uid("B"), False, False)
@@ -1199,6 +1767,8 @@ def s_round4c():
         call("keyNav", "right", False)
         refresh()
         check("arrow_keys_key_rows", closed is False and by_name("B")["keysOpen"] is True, "%s then %s" % (closed, by_name("B")["keysOpen"]))
+    if by_name("B")["keysOpen"]:
+        call("toggleKeys", uid("B"))     # its parameter tree would push the rows of later steps down
     # Shift-drag: the time it snaps to is published (the strips colour that edge)
     call("setTime", 5.0)
     snap_uid = uid("A")
@@ -1213,7 +1783,7 @@ def s_round4c():
 
 
 def s_switch_drag():
-    """2026-12-05: a press on a switch and a drag down gives the same switch of the layers
+    """A press on a switch and a drag down gives the same switch of the layers
     passed the same value; the other switches stay."""
     ls = layers()[:3]
     names = [r["name"] for r in ls]
@@ -1261,7 +1831,7 @@ def _press(item, mods=Qt.NoModifier, release=True):
 
 
 def s_guide():
-    """2026-12-05: Alt + click on the eye makes a guide layer, again a normal one; a plain
+    """Alt + click on the eye makes a guide layer, again a normal one; a plain
     click on a guide layer hides it. Ctrl + click takes the layer's children along."""
     call("clearSelection")
     refresh()
@@ -1341,7 +1911,7 @@ def _shdr(sid):
 
 
 def s_sections1():
-    """2026-12-05: the titles above the rows (Keys, Tree, Source, Switches) reorder the rows'
+    """The titles above the rows (Keys, Tree, Source, Switches) reorder the rows'
     sections; a right click hides and shows them in a list that stays open."""
     check("sections_default", _secs() == ["keys", "tree", "source", "settings", "switches"], str(_secs()))
     first = layers()[0]
@@ -1434,7 +2004,7 @@ def s_sections3():
 
 
 def s_ext_drop_end():
-    """2026-12-06: something dropped from the Project panel below the last row goes to the end
+    """Something dropped from the Project panel below the last row goes to the end
     of the rows = the bottom of the stack (it stayed on top). The Timeline's part of the drop
     is played by addLayer."""
     set_comp(S["comp"])
@@ -1485,6 +2055,7 @@ def s_scroll2():
 
 def s_scroll3():
     lst = _list()
+    wait_for(lambda: lst.property("contentY") > S["scroll_y0"] + 5)
     y1 = lst.property("contentY")
     mouse(lst.window(), QEvent.MouseButtonRelease, S["scroll_pt"], Qt.LeftButton, Qt.NoButton)
     refresh()
@@ -1521,6 +2092,7 @@ def s_scroll4():
 
 def s_scroll5():
     lst = _list()
+    wait_for(lambda: lst.property("contentY") > S["scroll_y0"] + 50)
     y1 = lst.property("contentY")
     root = find(object_name=ROOT_NAME)
     mark = (root.property("dropWhere"), root.property("dragging"))
@@ -1818,9 +2390,10 @@ def s_add_keys_done():
         QCoreApplication.processEvents()
     was = shown("olMenu_sub:Shape") is not None
     press_key(find(object_name=ROOT_NAME).window(), Qt.Key_Escape)
-    for _ in range(20):
-        QCoreApplication.processEvents()
-    check("menu_escape_closes", was and shown("olMenu_sub:Shape") is None and len(layers()) == S["add_n"] + len(new), "open %s" % was)
+    wait_for(lambda: shown("olMenu_sub:Shape") is None, 2.0)
+    check("menu_escape_closes", was and shown("olMenu_sub:Shape") is None and len(layers()) == S["add_n"] + len(new),
+          "open %s, still open after Escape %s, layers %d (expected %d)" % (
+              was, shown("olMenu_sub:Shape") is not None, len(layers()), S["add_n"] + len(new)))
     call("select", uid("C"), False, False)
     refresh()
 
@@ -1877,6 +2450,7 @@ def s_cap_final():
 
 
 def s_cap_docked():
+    report["poll_after_tree"] = dict(call("pollStats", False))
     root = find(object_name=ROOT_NAME)
     root.setProperty("debugWidth", 0)
     report["docked_size"] = [root.width(), root.height()]
@@ -1888,6 +2462,18 @@ def s_finish():
     for child in (root.findChildren(QObject) if root is not None else []):
         if child.metaObject().indexOfMethod("close()") >= 0 and child.metaObject().className().startswith("Popup"):
             QMetaObject.invokeMethod(child, "close")
+    # the plugin's QML warnings of this run, read before another run can replace the log
+    try:
+        with open(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Maxon", "Autograph.log"), encoding="utf-8", errors="replace") as f:
+            report["qml_warnings"] = [ln.strip()[:300] for ln in f if "autograph_4d/qml" in ln][:40]
+    except OSError as e:
+        report["qml_warnings"] = ["log not read: %s" % e]
+    # and what the Outliner logged (a failure it caught and went on from)
+    try:
+        with open(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Maxon", "Autograph-autograph_4d.log"), encoding="utf-8", errors="replace") as f:
+            report["outliner_log"] = [ln.rstrip()[:300] for ln in f if "outliner:" in ln][:40]
+    except OSError as e:
+        report["outliner_log"] = ["log not read: %s" % e]
     report["finished"] = True
     flush()
     try:
@@ -1899,7 +2485,8 @@ def s_finish():
 
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
-         (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys), (400, s_curves1), (1200, s_curves2), (600, s_curves3),
+         (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys), (400, s_curves1), (1200, s_curves2), (600, s_curves3), (500, s_ptree1), (800, s_ptree2), (400, s_ptree3),
+         (500, s_multi1), (600, s_multi2), (500, s_multi3), (500, s_box1), (500, s_box2), (800, s_box3), (600, s_box4), (500, s_multi_done),
          (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (600, s_group), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
 
 

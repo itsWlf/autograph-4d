@@ -433,3 +433,197 @@ the text beside a menu entry. To add a command: a line in `COMMANDS`, a line in 
 - [inferred] Alt + a letter is also how Windows opens a menu of the menu bar by its
   underlined letter. The list claims the key in `ShortcutOverride`, which a script can check
   only by sending that event itself; a real keyboard has not been tried.
+
+## The folder opens the whole parameter tree (2026-12-20, Autograph 2027.1)
+
+Until then the key folder of a layer listed one flat row per keyframed value ("Blend Mode >
+Opacity"). It now unfolds the layer the way Autograph's Timeline does: every Param, in groups
+that fold, with a value editor per row and the keyframes on the strip side. The flat rows are
+still there: the footer's keyframes-only filter (`setKeyOnly`) shows them instead of the tree
+(and, as before, hides the layers without keyframes). [tested by `test_outliner.py`
+`s_ptree1` / `s_ptree2`, real (synthetic) clicks on a fold arrow and a checkbox]
+
+**How the tree is walked** (`ol_backend.Backend._walk_layer`, one walk gives both views):
+
+- The layer's forms in their order (`getForms()`, then `ap_backend._children` of each form);
+  an object with several forms gets a group per form. A Layer2D leaves out the transform it does
+  not use (`transform` when `enable3D` is on, else `transform3D`), as the Attributes panel does.
+  `ap_hints.HIDDEN` is left out.
+- The Attributes panel's rules decide what a Param is (`ap_backend._add_param`): a class in
+  `ap_backend.VALUE_CLASSES` is a value; anything with children is a group (down to
+  `ap_backend.MAX_PARAM_DEPTH`); anything else (a curve, a gradient, a link to a layer, a list
+  without entries) is an "info" row without editor.
+- Below a Param that takes a generator or modifiers and has **one** dimension (the source, an
+  image input such as the mask, a transform, a single number, a checkbox, a text): the
+  generator and each modifier, as groups of their own with their Params, down to
+  `MAX_SLOT_DEPTH` = 3 levels (a modifier's modifier is level 2). So the source shows its
+  generator ("Constant" with its values) and its modifiers, and a parented layer's Transform
+  shows its Parent Transform modifier.
+- **Not read: the generator and the modifier lists of a Param with several dimensions** (a
+  Position, a Scale, a colour). Reading a modifier list of such a Param passively pins how many
+  lists it has (see attributes-panel.md, `_mod_dims`); the Attributes panel only reads them after
+  the user touched them. A Wiggle on a Position is therefore not listed in the tree.
+- Not walked: a Shapes generator's list of shapes (`content` is outside its forms; the Attributes
+  panel adds it by hand), the hierarchy of a 3D asset (not reachable at all).
+- A layer holds at most `MAX_PARAM_NODES` = 3000 entries. A Layer2D with a Constant generator
+  gave 158 (140 values, 13 groups, 1 effect, 4 info), walked in about 11 ms.
+
+**Which keyframes count.** As for the key rows before: the visibility's two default keyframes
+(the strip's ends) do not make a layer "keyed", more than two do; the default curve of a time
+remap that is off (`enableTimeRemap`) is not drawn. In the tree the Visible row (in Blend Mode)
+draws all its keyframes, which are the strip's ends. A group starts unfolded when a value that
+counts is somewhere below it, otherwise folded; what the user folds or unfolds is kept for the
+session (`_pfold`, by composition, layer and path), not saved.
+
+**Row ids.** A layer row is `uid * ROW_ID_STRIDE` (100,000); every parameter path of the layer
+("/compOpts/opacity", "/source/@gen/color", "/transform/@mod0/amount") gets the next number the
+first time it is seen (`_pid`), kept for the session. So a row keeps its id while its folder is
+open, folded around it, walked again, or shown in the keyframes-only view: the keyframe selection
+(`_key_sel`), the picked curves (`_curve_pick`) and the moves (`moveKey`) hold ids. A value row
+is kind "param" (a group or a generator / modifier: "pgroup"), a row of the keyframes-only view
+is "key"; everything that worked on key rows (drag, rectangle selection, selected keys moving
+together, `curvePick` in curve mode) works on "param" rows with keyframes.
+
+**Cost.** A layer whose folder is open is walked every `OPEN_WALK_EVERY` = 3 polls (and at once
+after an edit); every poll reads the value of each row shown. The other layers are not walked:
+the search for keyframes (`_scan_keys`, `KEY_SCAN_PER_POLL` layers per poll) only asks
+`_any_keys`, which stops at the first keyframe that counts and does not look at the generators
+and modifiers of single values (those of the source, an image input, a transform it does). A
+keyframe that sits only on such a modifier makes the folder red once the folder has been
+opened. Each Python call into a Param costs microseconds: a full walk of a layer of about 160
+entries took 11 to 37 ms, `_any_keys` 3 to 10 ms, so walking every layer on every poll (as the
+first version of this did for the search) slowed the whole panel down. Measured in
+`test_outliner.py` (`pollStats`, average per poll): 38 ms with all folders closed, as before
+this change (39 ms), 47 ms with one layer's tree open. [tested]
+
+- A layer's `trackers` Param is an `Autograph.TrackerList`, which has no `hasKeyFrames` (it
+  raises AttributeError). Logging that on every poll for every layer doubled the poll time;
+  `_has_keys` treats such Params as having no keyframes. [tested]
+- The QML of a parameter row is made by a Loader only for those rows, so that layer rows do
+  not carry its items (a tooltip per row is costly when the model is reset). [inferred: done
+  together with the fix above, its share was not measured apart]
+
+**Editing in a row** (`setValue`, `toggleParamKey`; written as the Attributes panel writes,
+`ap_backend._write` / `_set_key`): numbers with one to four dimensions (`NumField.qml`, the
+Attributes panel's units from `ap_hints.numeric_hint`, a colour also gets a swatch), checkboxes,
+dropdowns (the Outliner's list popup with the Param's own entries) and single-line texts (a
+small text field). On a dimension with keyframes an edit sets a key at the current time,
+otherwise the constant. One undo step each; a drag on a number field is one step
+(`beginEdit` / `endEdit`). A locked layer refuses edits. The keyframe button in front of a value
+adds a key at the current time in every dimension or removes the one there; right / middle click
+on it goes to the previous / next key. **Read-only** (the value is shown, "…" where it has no
+short text): texts with line breaks and code (`ap_hints.CODE_PARAMS`), files, curves, gradients,
+links to layers, lists, `enable3D` (a 2D / 3D switch must go through `ap_parent`, use the row's
+Settings switch). A text cannot be emptied from the row (the field ignores an empty entry). A
+value with a generator on it shows its result and cannot be edited. Not done: the separated
+dimension mode (a Position in Separated mode still shows one row with its fields), the summary
+diamonds of a group, the enable switch of a generator / modifier, the keyframe drag over
+several buttons (the Attributes panel has it).
+
+**Arrow keys.** On a layer without children, Right opens its folder; Right again puts a mark on
+the first parameter row (`_pcur`). Then Up / Down move it within the layer (Up from the first
+row goes back to the layer), Right unfolds a group and then goes into it, Left folds it and then
+goes to the group above (from the top level back to the layer). A click on a value's name puts
+the mark there too. [tested by calling `keyNav`]
+
+## Distribution modes and the keyframe box (2026-12-22, Autograph 2027.1)
+
+The Timeline's tab bar has a dropdown that reads "Uniform" (Autograph's
+`MultiParamEditPopUp.qml`). It decides how several selected bars or keyframes move when one of
+them is dragged. It sets `compositionPanel.multiEditController` on the Timeline's panel item;
+every property has a change signal: `mode`, `proportional`, `multiplier`, `frequency`, `seed`,
+`signedRange`, `amplitude`. Mode numbers (`AppLib.MultiParamsEditingController`): Uniform 0,
+Linear 1, Delta 2 (the dropdown calls it "Relative"), Additive 3, Multiply 4, Periodic 5,
+Random 6. The icons are `Params/MultiEditParams/<name>`; the "Uniform" icon that Autograph's
+QML names is not among the resources (`MultiEdit` is). While dragging in the Timeline, C goes to
+the next mode and Up / Down change the mode's main setting (its tooltip says so).
+
+**The arithmetic is inside Autograph, so it was measured** [tested 2026-12-21,
+`probes/probe_multiedit.py`]: six layers in a composition, all selected, one bar dragged in the
+native dope sheet with synthetic mouse events for every mode and setting, each layer's shift read
+back from its `time_offset`. The selected layers are taken in **list order** (top row first; the
+order in which they were selected does not matter; unselected layers do not count). With n
+selected, e the place of the dragged one and k = |i - e|, every layer i shifts by the dragged
+layer's shift times:
+
+| Mode | Ratio |
+|---|---|
+| Uniform, Delta ("Relative") | 1 |
+| Linear | 1 - k / max(e, n-1-e); with `proportional`: 1 - k/e before the dragged one, 1 - k/(n-1-e) after it (each side reaches 0 at its own end) |
+| Additive | 1 + k |
+| Multiply | multiplier ** k |
+| Periodic | c = cos(2 pi frequency k); `signedRange` on: c, off: (c + 1) / 2 (`amplitude` is not used) |
+| Random | amplitude * r(seed, k), r in [0, 1) with `signedRange` off, 2r - 1 with it on |
+
+The dragged one always moves by exactly the mouse's shift. Random's r depends only on the seed
+and k (the same number k steps above and below the dragged one); Autograph's generator could not
+be identified (seed 0, k = 1..5: 0.806, 0.0954, 0.8145, 0.4874, 0.4331), so **the Outliner uses
+a hash of its own and its Random numbers differ from the Timeline's**.
+
+**In the Outliner** (`ol_backend.multi_ratio`, `Outliner.qml` "multi-edit"):
+
+- The state is read from the Timeline's controller in QML (`multiCtl`, every access guarded:
+  the Timeline may be missing) and handed to the backend whenever a property changes
+  (`setMultiEdit`), and again when a drag starts. So the Outliner uses whatever the Timeline's
+  dropdown shows. Without a Timeline the backend keeps its own copy (`setMultiEditValue`).
+- Inside the Timeline panel (`hosted`) the Timeline's own dropdown is used; otherwise the
+  Outliner's header has a button `olMulti` with the modes and the chosen mode's setting
+  (proportional, multiplier, frequency, seed, amplitude, signed range). It sets the Timeline's
+  controller, so the two stay the same.
+- **Bars**: a "move" drag of several selected layers gives each layer its ratio, the result
+  rounded to a frame (`stripBegin` / `stripDrag`, `_strip_ratios`). Trims are as before: every
+  end by the same amount.
+- **Keyframes** (`_key_plan` "drag", `moveKey`): one item per layer when the selected
+  keyframes sit on more than one layer (all of a layer's keyframes shift together: that is how
+  an animation is staggered across layers), else one item per row when on more than one row of
+  that layer, else they all move together; items in list order. On a row the keyframes are
+  moved in the direction of that row's shift, the far end first, so that none lands on one that
+  has yet to move. QML draws each keyframe where the plan puts it while dragging (`keyPlan`,
+  `plannedTime`); the release carries it out as one undo step (`applyKeyPlan`).
+- C / Up / Down during a drag do what they do in the Timeline (`multiKey`): next mode; Linear
+  proportional on / off, multiplier +-0.1, frequency +-0.05, seed +-1. The drag is shown again
+  with the new ratios (`stripRedo`, the plan asked again).
+
+**The keyframe box** (as in the Timeline): around the selected keyframes when they are on two
+or more different times, from the earliest to the latest and over their rows
+(`Backend.keyBox`; the rows are given as counts of tall and low rows above its top and bottom,
+QML turns them into pixels). Its left / right side scales the times about the other side
+(`_key_plan` "left" / "right"): every time is put on a frame, a side cannot cross the other one,
+and two keyframes of one row keep at least a frame between them, in their order. A drag inside
+the box that does not start on a keyframe moves all of them by the same amount (a plain move,
+not by the ratios); one that starts on a keyframe drags that keyframe as usual. One undo step per
+gesture, locked layers' keyframes are left out with a message, live preview. Not in curve mode.
+
+**Tested** by `test_outliner.py` (`s_multi*`, `s_box*`): every mode's ratios on bars against
+the table (the mode set through the Timeline's controller, as the probe did), keyframes across
+layers and across the rows of a layer, the box shown, scaled by each side, moved, squeezed to
+almost nothing, and one synthetic-mouse drag of a side and one inside it. Not tested: the undo
+steps (no API reads the undo stack), C / Up / Down under a real keyboard, the `olMulti` menu by
+a real click.
+
+Found on the way [tested]: the open folders (`_keys_open`) and folded layers (`_collapsed`) are kept
+by the layers' unique names, which repeat across compositions: opening the folder of a layer in
+one composition opened the folder of the layer with the same unique name in another one.
+Fixed the same day: each composition has its own pair of sets (`Backend._fold`, by the
+composition's unique name; `_collapsed` and `_keys_open` are the pair of the composition shown),
+and the project keeps the folded layers per composition (`collapsedBy`; a project saved before
+still loads its one list for the composition it names).
+
+## Layers that show a node graph (2026-12-22, Autograph 2027.1, **tested**)
+
+- **Double click** (`openLayer`): a layer whose source is a node graph (`ng_plugin.graph_of`)
+  opens that graph in the Node Graph panel (`ng_plugin.open_graph`: the panel is opened or its
+  tab brought to the front) and the Outliner stays in its composition. Going into the graph's
+  composition would show its nodes as a stack of hidden layers. Without a Node Graph panel
+  (Autograph 2027.0) the double click goes into the composition as before.
+- **Icon**: `ap_backend.source_icon` gives such a source the Node Graph's icon.
+- **Add-layer list**: "Node Graph..." is an entry that the plugin itself puts into the
+  Timeline's new-layer menu (`qml/nodegraph/LayerMenu.qml`, entryID
+  `com.wolfnimations.nodegraph.newLayer`). `addPlan` names it after the adjustment layers; an
+  entry the plan does not name lands under "More", which is where this one was while Node
+  Graph was a plug-in of its own. The entry comes into the menu a second or so after the
+  Timeline exists, so a list opened in that first moment does not have it yet.
+- How a panel is opened and brought to the front by script: [node-graph.md](node-graph.md).
+- **A drag onto a node graph** (same day): `beginExternalDrag` now also notes the composition
+  the dragged layers are in (`ap_backend.DRAGGED["comp"]`); the Node Graph copies them from
+  there ([node-graph.md](node-graph.md), "Layers from the Outliner...").

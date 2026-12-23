@@ -24,6 +24,8 @@
 !/probes/
 /probes/*
 !/probes/test_*.py
+# what the Node Graph tests (test_ng_*.py) share
+!/probes/ng_common.py
 
 # notes on building Autograph plugins, for people and agents (the example plugins and tools
 # beside them are not published)

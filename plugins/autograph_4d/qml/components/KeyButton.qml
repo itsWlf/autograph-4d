@@ -10,6 +10,7 @@ Item {
     id: key
     property int keyState: 0
     property bool shown: true
+    property bool dragHint: true        // the tooltip offers the drag over the buttons below
     signal jump(int direction)
     // The left button acts on the press; a drag from it is reported (window coordinates), so
     // that the panel can give the keyframe buttons of the rows below the same state.
@@ -66,7 +67,7 @@ Item {
         visible: area.containsMouse
         delay: 900
         text: (key.keyState === 2 ? "Remove the keyframe at the current time" : "Add a keyframe at the current time")
-              + "\nDrag up or down: the same for the values there"
+              + (key.dragHint ? "\nDrag up or down: the same for the values there" : "")
               + (key.keyState > 0 ? "\nRight click: previous keyframe   Middle click: next keyframe" : "")
     }
 }

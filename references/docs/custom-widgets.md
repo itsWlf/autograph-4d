@@ -82,4 +82,4 @@ Sparkline { values: backend.samples; lineColor: "#4fb3ff"; onPointClicked: (i, v
 
 - `QtQuick.Controls.ItemDelegate` as a `ListView` delegate drew nothing in this host, although the delegates existed, were visible and had their text set. Setting `palette.text` did not help, and `Label` delegates draw fine (**observed**; cause unknown).
 - Autograph's own `UICore` controls are not interchangeable with Qt Quick Controls of the same name (`UICore.ScrollView`, `UICore.ComboBox`, `UICore.LinkButton`); see qml-uicore-controls.md.
-- A widget cannot be added to Autograph's own panels (Inspector, Timeline) through the documented API. Only your own panel's QML is yours (**inferred** from the API reference: there is no hook for it).
+- The documented API has no hook for adding a widget to Autograph's own panels (Inspector, Timeline). A script can do it all the same, by giving the native panel's content item a child of its own (**tested** 2026-12-20 on 2027.1.0; how, and what to watch out for, is in [takeover.md](takeover.md)).

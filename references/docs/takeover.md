@@ -1,0 +1,232 @@
+# Replacing Autograph's own panels ("replace mode")
+
+How `plugins/autograph_4d` makes Autograph's own Timeline, Inspector, Project panel and Render
+Manager show the plugin's panels, what else was tried to get there, and what a plugin can and
+cannot do to a native panel. Everything marked **tested** was run inside Autograph 2027.1.0 on
+Windows 11 on 2026-12-20 / 22 (Python 3.14, PySide6 6.11, Qt 6.11); the evidence labels are those
+of [AGENTS.md](../AGENTS.md).
+
+Code: `plugins/autograph_4d/ap_takeover.py` (the hub), `qml/takeover/Host.qml` (the item put
+into a native panel), the hooks at the end of `init.py`. Test: `tools\test-takeover.ps1`
+(`probes/test_takeover.py`, 46 checks).
+
+## What a plugin can do to a native panel
+
+| Route | Result | Label |
+|---|---|---|
+| Register a Python panel under a native panel's plugin ID (`registerPanelClass(f, "com.leftangle.AppLib.CompositionPanel", ...)`) | Refused: `ValueError: Another Panel class with pluginID ... is already registered` | tested |
+| Put an item of the plugin's own into the native panel's content item | Works; this is what replace mode uses | tested |
+| Change the QML file a native panel is built from while it loads (a `QQmlAbstractUrlInterceptor` on the engine) | Works, and hangs Autograph when written in Python: see "The URL interceptor" | tested |
+| Replace the native content file with a different root (a wrapper, or any other item) through the same interceptor | Autograph crashed (0xC0000005) right after the redirect, twice out of two | tested |
+| A web panel bundle (`manifest.json`, HTML / JS) | A new panel only, cannot take a native ID; not loaded from disk in the 2027.1.0 release | observed / tested, see the last section |
+
+The plugin IDs of the native panels, as the workspace files spell them: `com.leftangle.AppLib.`
++ `CompositionPanel` (Timeline), `PropertiesPanel` (Inspector), `ProjectPanel`, `ExportPanel`
+(Render Manager), `ViewerPanel`, `StudioPanel` (**observed**).
+
+## How replace mode works
+
+Each native panel builds its content from one QML file inside Autograph's resources, and the
+root item of that content is found in the main window by its QML type name (**tested**):
+
+| Panel | Content file under `qrc:/com/leftangle/AppLib/QtResources/qml/` | Type name starts with |
+|---|---|---|
+| Timeline | `CompositionPanelContent.qml` | `CompositionPanelContent` |
+| Inspector | `PropertiesPanel/PropertiesPanelContent.qml` | `PropertiesPanelContent` |
+| Project panel | `ProjectPanel/ProjectPanelContent.qml` | `ProjectPanelContent` |
+| Render Manager | `ExportPanel/ExportPanelContent.qml` | `ExportPanelContent` |
+
+1. `ap_takeover.Hub._scan` runs on a timer (every 100 ms for the first 15 s after the window
+   exists, then every second). A small QML helper walks the window's items and tells the hub
+   each content item of the four kinds that has no host among its children; for each, the hub
+   creates `Host.qml` with `QQmlComponent.createWithInitialProperties` and makes the content
+   item both its visual parent (`setParentItem`) and its QObject parent (`setParent`, so the
+   host dies with the panel). **The walk is in QML because the same walk in Python cost 129 ms**
+   for the 8,569 items of the factory layout (PySide makes a wrapper per item); the QML one
+   does not look inside a native panel, where most of those items are (**tested**; its cost is
+   the takeover test's `scan_ms`).
+2. `Host.qml` fills its parent with a high `z`. It asks the hub for the backend of its kind
+   (`attach`) and loads the plugin's panel QML over an opaque rectangle that also swallows
+   hover, clicks and the wheel. The native panel is untouched below it.
+3. A **"4D" button in the panel's tab bar** flips that one panel between the plugin's view (on)
+   and Autograph's own (off); entries in the menu bar's "Autograph 4D" menu flip every panel of
+   a kind (`setClassic`). In Autograph's view the host is transparent to the mouse and the
+   plugin's panel is hidden, which pauses its polling where the panel binds `backend.active` to
+   its visibility. The button is `takeover/TabToggle.qml`, put into the row at the right end of
+   the tab bar (`WorkspacePanelTabViewTabBarRightArea`, a `RowLayout`: a child given to it takes
+   part in the layout, and `stackBefore` its first child puts it left of the sandwich button;
+   **tested**). The tab bar belongs to a group of panels, so the button looks at the panel in
+   front (`tabView.currentTabContent`) and shows only when that one has a host with a backend.
+   A host hides its own corner switch (the first version of the control) while its tab bar has
+   the button.
+4. **Every native panel gets a host and a backend of its own** (there can be several
+   Timelines, Inspectors and Project panels; the Render Manager cannot be opened twice). The
+   backend is told which native panel it sits in before anything is loaded into it
+   (`bind_native(item, label_of)`): the Outliner then works through that Timeline, Attributes
+   takes Autograph's own editors from that Inspector, Sources drives that Project panel. The
+   first living panel of a kind is its main one: only its state goes to the files.
+5. The hub's second timer (2 s) notices a host whose wrapper has gone (the native panel was
+   closed) and shuts that backend down.
+   It is done on a timer and not from the dying item: at quit, QML items are destroyed after
+   Python has shut down, so a call into Python from `Component.onDestruction` would crash.
+
+Why this is safe to leave on: the native panel's own items, models and controllers are never
+changed, hidden or re-parented by it. The plugin's panels need those native panels as their
+engines anyway (see building-panels.md "Using a native panel as an engine"), and in replace mode
+the engine is always there, in the same panel.
+
+**Tested**: with replace mode on, the complete tests of the four panels were run against the
+hosted panels and pass (Attributes 241 checks, Outliner 222, Sources 101, Render Queue 136; the
+tests pick the hosted panel when `AG4D_TAKEOVER=1`), plus the takeover test itself: hosts made
+in all four panels of the factory layout, the panels working on a scene, flipping by the hub and
+by a (synthetic) click on the "4D" button in the tab bar, a second Timeline with a host and an
+Outliner of its own, the Timeline's graph button switching the hosted Outliner, a native panel
+closed and opened again, state written.
+
+### Traps met on the way (each cost a run or more)
+
+- **A PySide wrapper of a child ends with its parent's wrapper.** After `host.setParent(native)`
+  the Python wrapper of `host` became invalid ("was closed" in the log) a second later, although
+  both items lived on: the wrapper of `native` was a temporary from the window walk, and when
+  Python collected it, Shiboken ended the wrappers of its children. Keep the parent's wrapper
+  referenced for as long as the child's is used (`Hub._hosts` holds pairs). **tested**
+- **A wrapper handed to a slot as an argument is no reference to keep.** `attach(kind, host)` is
+  called from the host's `Component.onCompleted`, before `createWithInitialProperties` has
+  returned; the hub stores the wrapper that call returns, not the argument. **tested**
+- **A copy of a QML file must keep the file's base name.** A QML type is named after its file
+  (`PropertiesPanelContent_QMLTYPE_283`), and this plugin finds Autograph's items by those names.
+  A patched copy saved as `PropertiesPanel_PropertiesPanelContent.qml` made every finder miss.
+  **tested** (only matters for the interceptor route below)
+- **A `TapHandler` over Autograph's view loses its tap.** The first version of the corner switch
+  worked over the plugin's panel and not over the native one: an item below takes the press and
+  the tap handler gives up. A `MouseArea` gets it. **tested** (synthetic clicks)
+- **A native panel that can be open several times has a sub-menu in the Panels menu**
+  ("Project" > "New Project Panel"); its entry has no `trigger()` or `toggle()` of its own.
+  A tab is closed as its close button does it: the tab view's `workspace.closePanel(panel)`,
+  with the `panel` of the `Panel` item the content sits in (`closeAbove` in the takeover test;
+  it is not always obeyed, see "Not done, not tried"). The `closeRequested()` signal of the
+  `WorkspacePanelTabButton` whose `text` is the panel's label leads there too. **tested**
+
+### Which Python panel belongs to a native QML panel (tested 2026-12-22, 2027.1.0)
+
+`Project.getPanels()` gives Python objects (`TimelinePanel`, `ViewerPanel`, plain `Panel`), the
+window holds QML items; nothing links the two by reference. They are matched by name: **a
+Python panel's `displayName` is the `label` of the native panel object**, which QML reaches from
+a content item as `content.parent.panel.label` (the content's parent is the `Panel` item of the
+tab). Seen with two of each: "Timeline" / "Timeline 1", "Inspector" / "Inspector 1", "Project" /
+"Project 1"; Autograph keeps labels unique, and the user can rename a tab, so the label is read
+again whenever the panel object is looked up. The Panels menu shows which panels can be open
+more than once: their entry is a sub-menu with "New ... Panel" (`new-com.leftangle.AppLib.CompositionPanel.1.0`),
+the Render Manager's is a plain toggle.
+
+### A value Attributes cannot edit
+
+An info row ("Edit in the Inspector", or one drawn by Autograph's own editor) has an
+**Inspector** button (`ap_backend.editInInspector`): it selects the value's row in the Timeline
+(`getRow`, `revealItem`, `setSelectedRows`), which makes Autograph's Inspector show it, and in
+replace mode flips the panel it sits in to Autograph's own view (`Hub.show_classic`). **Tested**
+by script: one row selected in the Timeline, the Inspector showing its own view.
+
+## State of a hosted panel
+
+A hosted panel is not an `Autograph.CustomPanel`, so Autograph never calls `saveInWorkspace` /
+`saveInProject` for it. The hub does both itself, into two JSON files of the plugin's own in
+`%LOCALAPPDATA%\Maxon`:
+
+- `Autograph-autograph_4d-takeover.json`: whether replace mode is on, per kind whether it is
+  replaced and which view it shows, and each hosted panel's `save_state()` (what would go into
+  the workspace). One state per kind for all layouts, not one per workspace.
+- `Autograph-autograph_4d-takeover-projects.json`: each hosted panel's `save_project()` per
+  project **file path** (the newest 300). Written when it changes and the project has a file;
+  loaded when a project is opened (`onProjectLoaded`) and when a host attaches.
+
+Consequences, all **inferred** from the design and not from a test: a project copied to another
+machine arrives without that data (the Outliner's tree places of layers without a real parent,
+the Render Queue's folders, the Sources panel's order); data is written when it changes, also if
+the project itself is then closed without saving; a project moved or renamed outside Autograph
+loses its entry. Putting this data into the project file needs a panel of the plugin's own in
+the workspace, or an API for project metadata, which Autograph does not have.
+
+## The URL interceptor: works, and must not be written in Python
+
+`QQmlEngine.addUrlInterceptor` is in the bundled PySide6, and
+`Autograph.app.getQmlEngine()` works while a start-up script is imported on 2027.1.0, which is
+before Autograph builds its window (a timer started there fires only after the window and all
+panels of the layout exist). **Tested**, with a probe plugin:
+
+- An interceptor that only logged saw about 4,000 URLs during start-up, among them every native
+  QML file (`...PanelContent.qml`, `LayerStackHeader.qml`, `Layer2DStackRowLabel.qml`,
+  `PropertiesDock.qml`); roughly half the calls came from the engine's type loader thread.
+  Autograph ran and quit cleanly.
+- Redirecting `CompositionPanelContent.qml` to a copy on disk (Autograph's own text read from
+  `QFile(":/com/leftangle/...")`, two properties changed, one `import "qrc:/..."` line added for
+  the folder the file left) gave a Timeline with the change in it, a clean run and a clean
+  quit. The same for the two sub-components. So Autograph's own QML can be patched as it loads.
+- Redirecting it to a file with another root (a plain item, or a wrapper that loads the
+  original through a `Loader`) crashed Autograph at once: the native side expects the items of
+  its own file.
+- **The hang.** With the interceptor installed, a Python call into the Autograph API that makes
+  the engine load QML (`Project.createComposition`, with a Timeline open) never returned; the
+  process had to be killed. The calling thread holds Python's lock while it waits for the type
+  loader thread, and the loader thread waits for that lock to call the interceptor. Calls made
+  through PySide (`QQmlComponent(...)` from a panel's `createMainItem`) did not hang, because
+  PySide gives the lock up around them; the Autograph module (pybind11) does not. Nothing in a
+  plugin can prevent this, since any plugin's API call can be the one.
+
+So: **never install a Python `QQmlAbstractUrlInterceptor` in Autograph.** An interceptor in C++
+(a small DLL built against the same Qt and loaded by the plugin) would have no lock to wait
+for; that was not built. It would be the way to change how a native panel looks from the
+inside (its rows, its header) instead of covering it.
+
+## Web panel bundles (2027.1)
+
+Autograph 2027.1 carries a third kind of extension next to Python scripts and OFX: panels made
+of HTML and JavaScript, shown in a web view, described by a `manifest.json` (**observed** in
+`AppLib.dll`'s texts and in `Autograph.log`, where the built-in "Maxon Review" panel logs
+`Web extension net.maxon.internal.maxon.review asks for: host=project.read,project.write,render
+network=... filesystem=none clipboard=yes notifications=no panels=no nativeAddon=no (not
+enforced in this build)`):
+
+- A bundle is a folder with `manifest.json` at its root: `schemaVersion`, `id` (like
+  `com.yourname.mypanel`), `version`, `name`, `panels` (each with `id`, `title`, `entry` = an
+  HTML file in the bundle, optional `menuCategory`, `defaultSize`, `view`), `permissions`
+  (`host` scopes such as `project.read` / `project.write` / `render`, `network` origins,
+  `filesystem` = none / pluginDir / userPicked / full, `clipboard`, `notifications`, `panels`,
+  `nativeAddon`), `devTools`.
+- The page gets an `autograph` object (the SDK script is in Autograph's resources as
+  `:/com/leftangle/AppLib/WebPanel/autograph.js`): a proxy of the host's classes, batched
+  calls with one undo label, and project data of its own.
+- Folders are looked up through the environment variable `AG_WEB_EXTENSIONS_PATH` and a folder
+  under `ProgramData`. Registered panel IDs get the prefix `com.leftangle.AppLib.webpanel.`,
+  and an ID that "belongs to an internal Autograph panel" is refused, so a bundle cannot take
+  the place of a native panel either.
+- **Tested**: a minimal bundle in a folder named by `AG_WEB_EXTENSIONS_PATH` was not loaded by
+  the 2027.1.0 release, and the log has no "Web extensions: looking in" line. The binary names a
+  feature switch `autograph.webpanels.disk.loading`; loading from disk appears to be off in
+  release builds.
+
+For this plugin the route would be a step back even when it opens: a web page cannot reach the
+QML items of the native panels, which is what every panel here is built on.
+
+## Not done, not tried
+
+- Several panels of a kind: tested with two Timelines (two backends, each resolving its own
+  `TimelinePanel`, one flipped without the other). Two Inspectors and two Project panels go
+  the same way in the code and were not run. The Attributes panel in a second Inspector follows
+  the Timeline that had the focus last, as before; a second Sources panel has its own order of
+  items until the project is saved through the first.
+- **Closing a panel from a script does not always work.** `workspace.closePanel(panel)` (what a
+  tab's close button calls) was ignored in most runs with the factory layout, which holds the
+  Maxon Studio panel, and never in a layout without it (**observed**, 2026-12-22; the project's
+  owner had seen the Studio panel get in the way of closing before). The takeover test asks up
+  to four times and says so when Autograph still has the panel.
+- Switching workspaces, opening a project that brings its own workspace, a second window: the
+  scan should pick the new content items up, not run.
+- A real mouse and keyboard on any hosted panel: everything above was driven by script.
+- Drags that end on an empty part of a hosted panel fall through to the native panel's drop
+  areas below (files dropped on the Project panel still import); whether that is wanted
+  everywhere was not looked at.
+- The tools a native panel keeps in its tab bar (the Timeline's snapping, curve and fit buttons)
+  stay visible in replace mode and act on the native panel below. For the graph button that is
+  meant: the hosted Outliner follows the Timeline into curve mode and back, and hides its own
+  graph button (`timeline_graph_button_*` in the takeover test). The others were not looked at.

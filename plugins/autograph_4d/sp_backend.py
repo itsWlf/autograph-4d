@@ -29,6 +29,7 @@ import Autograph
 from PySide6.QtCore import QByteArray, QMetaObject, QObject, Property, Qt, QTimer, QUrl, Signal, Slot, Q_ARG
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 
+import ap_backend
 import ap_native
 from ap_backend import Row, RowModel
 from ap_log import log
@@ -164,6 +165,8 @@ class Backend(QObject):
         self._rows = RowModel(self)
         self._row_sig = None
         self._active = True
+        self._ng_kinds = {}         # unique name -> what Node Graph says a composition is (ng_plugin.kinds)
+        self._bound_item = None     # replace mode: the Project panel's content item this panel sits in (bind_native)
         self._items = {}            # unique name -> _Item
         self._kids = None           # folder unique name -> its items in order (see _children)
         self._by_uid = {}
@@ -237,6 +240,12 @@ class Backend(QObject):
     itemCount = Property(int, lambda self: len(self._items), notify=changed)
 
     # ------------------------------------------------------------------ lifetime and persistence
+
+    def bind_native(self, item, label_of):
+        """Replace mode: this panel sits inside the Project panel whose content item is `item`,
+        and works through that one (its bridge takes it instead of the first Project panel of
+        the window)."""
+        self._bound_item = item
 
     def release_handles(self):
         """Drop everything that belongs to the project (called when it closes): items,
@@ -415,7 +424,10 @@ class Backend(QObject):
         if now < self._content_at:
             return
         self._content_at = now + CONTENT_RETRY_SECONDS
-        content = next((it for it in ap_native.window_items() if ap_native.class_name(it).startswith("ProjectPanelContent")), None)
+        if ap_native.alive(self._bound_item):
+            content = self._bound_item      # replace mode: the Project panel this panel sits in
+        else:
+            content = next((it for it in ap_native.window_items() if ap_native.class_name(it).startswith("ProjectPanelContent")), None)
         self._content = content
         self._bridge.setProperty("content", content)
         self._header = {}
@@ -461,6 +473,8 @@ class Backend(QObject):
         if project.loadingSerialization:
             return          # true for the turn after a duplicate; wait, do not reset
         self._ensure_bridge()
+        ng = ap_backend.node_graph()
+        self._ng_kinds = ng.kinds(project) if ng is not None else {}
         if self._pending_project is not None:
             data, self._pending_project = self._pending_project, None
             self._order = {}
@@ -621,7 +635,7 @@ class Backend(QObject):
             if len(sel) == 1:
                 it = sel[0]
                 lines, aspect = self._preview_details(it)
-                info.update(title=it.name, icon=it.icon, lines=lines, aspect=aspect)
+                info.update(title=it.name, icon=self._icon_of(it), lines=lines, aspect=aspect)
                 if not it.folder:
                     key = (it.u, it.parent, self._col(it, "File Path"), self._col(it, "Resolution"))
             elif sel:
@@ -731,6 +745,14 @@ class Backend(QObject):
         v = it.cols[i] if i is not None and i < len(it.cols) else ""
         return "" if v == "-" else v
 
+    def _icon_of(self, it):
+        """An item's icon: the Project panel's, or Node Graph's for a composition that is a node
+        graph or belongs to a node folder (the Project panel's model has no icon for those)."""
+        kind = self._ng_kinds.get(it.u) if it.comp else None
+        if kind:
+            return ap_backend.node_graph().KIND_ICONS[kind]
+        return it.icon
+
     def _row_state(self, it):
         """What a row shows right now: name, type, size, icon, selection, and the line of
         details for its tooltip."""
@@ -740,7 +762,7 @@ class Backend(QObject):
         kind = it.cols[0] if it.cols else {"folder": "Folder", "comp": "Composition"}.get(it.kind, "")
         cells = {t: (kind if t == "Type" else self._col(it, t)) for t, _w in self._cols if t != "Name"}
         return {"name": it.name, "type": kind, "cells": cells,
-                "size": self._col(it, "File Size"), "icon": it.icon, "kind": it.kind,
+                "size": self._col(it, "File Size"), "icon": self._icon_of(it), "kind": it.kind,
                 "selected": it.uid in self._sel, "primary": bool(self._sel) and self._sel[-1] == it.uid,
                 "expanded": it.folder and (filtering or it.u in self._expanded), "hasKids": bool(it.kids), "info": "   ".join(info)}
 
@@ -1349,6 +1371,12 @@ class Backend(QObject):
             self.toggleExpanded(uid)
             return
         if it.comp:
+            # a node graph opens in the Node Graph panel: in the Timeline it is a stack of
+            # hidden layers
+            ng = ap_backend.node_graph()
+            if ng is not None and self._ng_kinds.get(it.u) in (ng.GRAPH, ng.FOLDER) and ng.open_graph(it.u):
+                return
+
             def run():
                 project = Autograph.app.getActiveProject()
                 comp = self._project_item(it).getMainEffectInstance()

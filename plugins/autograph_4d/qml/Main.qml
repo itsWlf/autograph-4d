@@ -16,6 +16,9 @@ Rectangle {
 
     // Test hook: lay the content out at this width instead of the panel's (0 = off).
     property real debugWidth: 0
+    // Room kept free at the right end of the bottom bar. Replace mode sets it (takeover/Host.qml):
+    // the switch between this panel and Autograph's own sits in that corner.
+    property real cornerInset: 0
 
     // Every size below is multiplied by the UI scale set in Autograph's preferences.
     readonly property real u: UICore.Theme.guiScaleFactor
@@ -1488,7 +1491,7 @@ Rectangle {
                     RowLayout {
                         x: 4 * root.u
                         y: 3 * root.u
-                        width: parent.width - 8 * root.u
+                        width: parent.width - 8 * root.u - root.cornerInset
                         height: 22 * root.u
                         spacing: 4 * root.u
                         UICore.TextLineInput {

@@ -15,6 +15,10 @@ from PySide6.QtGui import QGuiApplication, QKeyEvent
 from PySide6.QtQuick import QQuickItem  # noqa: F401
 
 PANEL_LABEL = "Attributes"
+# Replace mode (AG4D_TAKEOVER=1 in the environment): the panel is not opened from the Panels
+# menu, Autograph's own Inspector shows it (ap_takeover.py). The test then runs on that one.
+HOSTED = os.environ.get("AG4D_TAKEOVER", "") in ("1", "all")
+TAB_LABEL = "Inspector" if HOSTED else PANEL_LABEL
 OUT = os.path.join(os.environ.get("AG_PROBE_OUT") or os.path.dirname(os.path.abspath(__file__)), "panel")
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT, exist_ok=True)
@@ -87,7 +91,7 @@ def find(object_name=None, text=None, menu_bar=None):
 
 def panel():
     for p in Autograph.app.getActiveProject().getPanels():
-        if p.displayName == PANEL_LABEL:
+        if p.displayName == TAB_LABEL:
             return p
     return None
 
@@ -107,12 +111,12 @@ def capture(name):
 def to_front():
     """Click the panel's tab title. Since Autograph 2027.0.1, selecting a text layer opens
     Autograph's own Text panel as a tab in the container that holds it, in front of this
-    panel; a hidden panel does not poll (2026-12-04, probes/probe_text_layer.py)."""
+    panel; a hidden panel does not poll (probes/probe_text_layer.py)."""
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QMouseEvent
     for it in all_items():
         try:
-            if it.property("text") != PANEL_LABEL or not it.isVisible():
+            if it.property("text") != TAB_LABEL or not it.isVisible():
                 continue
             x, tabbed = it, False
             for _ in range(8):
@@ -160,6 +164,10 @@ def call(name, *args):
 # ---------------------------------------------------------------- steps
 
 def s_scene():
+    # The presets this test saves go to a file of its own, from the first step on: every panel
+    # shares one store (ap_presets.shared()), and steps run alone with AG_ONLY save presets too.
+    import ap_presets
+    ap_presets.shared().use_file(os.path.join(OUT, "presets_test.json"))
     proj = Autograph.app.getActiveProject()
     comp = proj.createComposition(None, True)
     a = Autograph.Layer2D()
@@ -263,7 +271,7 @@ def s_maximize():
     if p is None:
         raise RuntimeError("panel not found in project.getPanels()")
     p.maximized = True
-    check("panel_type", type(p).__name__ == "AttributesPanel", type(p).__name__)
+    check("panel_type", type(p).__name__ == ("Panel" if HOSTED else "AttributesPanel"), type(p).__name__)
     root = find(object_name="attributesPanelRoot")
     check("qml_root_loaded", root is not None, "attributesPanelRoot %s" % ("found" if root else "missing: error panel?"))
     if root is not None:
@@ -1290,7 +1298,8 @@ def s_parenting_done():
 def s_presets():
     import ap_presets
     b = backend()
-    b._presets = ap_presets.Presets(os.path.join(OUT, "presets_test.json"))     # not the user's file
+    ap_presets.shared().use_file(os.path.join(OUT, "presets_test.json"))     # not the user's file (s_scene did it already)
+    b._presets = ap_presets.shared()
     # a fresh layer: Constant with a Blur, a Math on Rotation
     tl = S["tl"]
     a = Autograph.Layer2D()
@@ -1369,7 +1378,7 @@ def s_cap_presets():
     root = find(object_name="attributesPanelRoot")
     pop = [c for c in root.findChildren(QObject) if c.objectName() == "presetPopup"]
     # A popup is "opened" only once it has been shown on screen, which may take longer than the
-    # step's delay (seen 2026-12-04: the check failed in about half the runs). Wait for it.
+    # step's delay (the check failed in about half the runs without this). Wait for it.
     import time
     for _ in range(100):
         if not pop or pop[0].property("opened"):
@@ -2607,7 +2616,7 @@ def _adders(row_id):
 
 
 def s_inputs1():
-    """2026-12-08: a code editor for the Shadertoy's source, a field with the layer list for links
+    """A code editor for the Shadertoy's source, a field with the layer list for links
     to a layer (the Transition's Before / After), a plus for lists (the Switch's inputs, the
     Shadertoy's uniform parameters)."""
     proj, tl = S["proj"], S["tl"]
@@ -2820,7 +2829,7 @@ def s_cap_inputs4():
 
 
 def s_multi_menu():
-    """Round of 2026-12-05: an entry of the value menu chosen on one of several selected values
+    """An entry of the value menu chosen on one of several selected values
     runs on all of them."""
     tl = S["tl"]
     tr = S["c"].param("transform")
@@ -2888,7 +2897,7 @@ def _drag(a, b, mods=Qt.NoModifier):
 
 
 def s_paint_keys():
-    """2026-12-05: a press on a keyframe button and a drag down gives the keyframe buttons of
+    """A press on a keyframe button and a drag down gives the keyframe buttons of
     the values passed the same state."""
     to_front()
     tl = S["tl"]

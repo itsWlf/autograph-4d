@@ -47,6 +47,24 @@ def window_items():
     return out
 
 
+def items_below(root):
+    """Every QQuickItem below one item (the item itself included): the walk for a panel that
+    works through one native panel only."""
+    out = []
+    try:
+        stack = [root] if root is not None else []
+        while stack:
+            it = stack.pop()
+            out.append(it)
+            try:
+                stack.extend(it.childItems())
+            except Exception:
+                pass
+    except Exception as e:
+        _log_once("walking a panel", e)
+    return out
+
+
 def class_name(item):
     """The class name of a QML item ("" for a wrapper whose item is gone)."""
     try:

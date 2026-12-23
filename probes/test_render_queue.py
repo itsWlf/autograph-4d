@@ -17,6 +17,10 @@ from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
 from PySide6.QtQuick import QQuickItem  # noqa: F401
 
 PANEL_LABEL = "Render Queue"
+# Replace mode (AG4D_TAKEOVER=1 in the environment): the panel is not opened from the Panels
+# menu, Autograph's own Render Manager shows it (ap_takeover.py). The test then runs on that one.
+HOSTED = os.environ.get("AG4D_TAKEOVER", "") in ("1", "all")
+TAB_LABEL = "Render Manager" if HOSTED else PANEL_LABEL
 OUT = os.path.join(os.environ.get("AG_PROBE_OUT") or os.path.dirname(os.path.abspath(__file__)), "rq")
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT, exist_ok=True)
@@ -91,7 +95,7 @@ def find(object_name=None, text=None, menu_bar=None):
 
 def panel():
     for p in Autograph.app.getActiveProject().getPanels():
-        if p.displayName == PANEL_LABEL:
+        if p.displayName == TAB_LABEL:
             return p
     return None
 
@@ -191,8 +195,8 @@ def files_in(directory):
 # ---------------------------------------------------------------- steps
 
 def s_scene():
-    # the output presets this test saves go to a file of its own, not the user's (since
-    # 2026-12-04 every panel shares one store, rq_presets.shared())
+    # the output presets this test saves go to a file of its own, not the user's (every
+    # panel shares one store, rq_presets.shared())
     import rq_presets
     rq_presets.shared().use_file(os.path.join(OUT, "rq_presets_test.json"))
     proj = Autograph.app.getActiveProject()
@@ -266,7 +270,7 @@ def s_open():
     if p is not None:
         # The saved workspace already holds the panel, maybe as a tab behind another one, and
         # a hidden panel does not poll. Click its tab title (Panel.visible is read-only).
-        tab = find(text=PANEL_LABEL, menu_bar=False)
+        tab = find(text=TAB_LABEL, menu_bar=False)
         step("panel already in the workspace (visible=%s): clicking its tab %s" % (p.visible, tab))
         if tab is not None:
             pt = tab.mapToScene(QPointF(tab.width() / 2, tab.height() / 2))
@@ -299,7 +303,7 @@ def s_maximize():
     if p is None:
         raise RuntimeError("panel not found in project.getPanels()")
     p.maximized = True
-    check("panel_type", type(p).__name__ == "RenderQueuePanel", type(p).__name__)
+    check("panel_type", type(p).__name__ == ("Panel" if HOSTED else "RenderQueuePanel"), type(p).__name__)
     root = find(object_name="renderQueueRoot")
     check("qml_root_loaded", root is not None, "renderQueueRoot %s" % ("found" if root else "missing: error panel?"))
     if root is not None:
@@ -372,7 +376,7 @@ def s_outputs():
     refresh()
     check("file_name_own", outs()[0]["name"] == "master.mov", outs()[0]["name"])
     call("setFileName", "$comp")
-    # 2026-12-06: the list beside the field holds tokens; one goes to the cursor, or to the end
+    # the list beside the field holds tokens; one goes to the cursor, or to the end
     refresh()
     toks = [dict(t)["arg"] for t in call("nameTokens")]
     check("name_tokens", toks[:2] == ["$comp", "####"] and "$project" in toks and "$date" in toks, str(toks))
@@ -762,7 +766,7 @@ def s_after_quick():
     check("marks_restored", [x["mark"] for x in rows()] == S["marks_before_quick"], "%s vs %s" % ([x["mark"] for x in rows()], S["marks_before_quick"]))
     call("cancel")
     check("progress_bar", 0.0 <= backend().property("progress") <= 1.0, str(backend().property("progress")))
-    # 2026-12-06: the Render Manager counts in percent; the bar wants 0..1 (it showed 100 % at 1 %)
+    # the Render Manager counts in percent; the bar wants 0..1 (it showed 100 % at 1 %)
     import rq_backend
     fr = [rq_backend._fraction(v) for v in (-1.0, 0.0, 1.5, 50.0, 100.0, 120.0, None)]
     check("progress_is_percent", fr == [-1.0, 0.0, 0.015, 0.5, 1.0, 1.0, -1.0], str(fr))
@@ -925,7 +929,7 @@ def s_drag():
     if src is None or dst is None or plus is None:
         check("drag_items_found", False, "%s %s %s" % (src, dst, plus))
         return
-    # press on the composition dropdown (the free part right of it draws a rectangle since 2026-12-05)
+    # press on the composition dropdown (the free part right of it draws a rectangle)
     press = QPointF(90, src.height() / 2)
     seen = drag(src, press, dst, QPointF(press.x(), 3))
     refresh()
@@ -1001,7 +1005,7 @@ def s_marquee():
         refresh()
         sel = [x["id"] for x in rows() if x.get("selected")]
         check("click_on_free_part_selects_row", sel == [all_rows[1]["id"]], "%s kind %s" % (sel, all_rows[1]["kind"]))
-    # 2026-12-06: an arrow on one of several selected rows opens / closes them all
+    # an arrow on one of several selected rows opens / closes them all
     cs = comps()
     if len(cs) >= 2:
         call("select", cs[0]["id"], False, False)
@@ -1022,7 +1026,7 @@ def s_marquee():
         check("arrow_outside_selection_folds_one", alone == [back[0], not back[1]], "%s -> %s" % (back, alone))
         call("toggleExpanded", cs[1]["id"])
         refresh()
-    # 2026-12-07: a press on a render marker switches it, a drag from it does the same for the
+    # a press on a render marker switches it, a drag from it does the same for the
     # rows it passes. First by the slots, then by a real press and drag.
     rws = rows()
     if len(rws) >= 3:
@@ -1076,7 +1080,7 @@ def _detail():
 
 
 def s_relative1():
-    """2026-12-06: export folders relative to the project file, as in Cinema 4D."""
+    """Export folders relative to the project file, as in Cinema 4D."""
     b = backend()
     proj = Autograph.app.getActiveProject()
     c = comps()[0]

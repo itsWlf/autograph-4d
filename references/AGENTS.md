@@ -9,6 +9,8 @@ Autograph has two extension routes:
 - **Python + QML** for dockable panels, menu items, start-up scripts and project automation.
 - **OFX (C++)** for image effects. An OFX plugin adds a modifier with host-drawn parameters; panels and other interface elements belong to the Python route.
 
+Autograph 2027.1 also carries a third route, **web panel bundles** (HTML / JavaScript with a `manifest.json`), which its release build does not load from disk yet; what is known about it is at the end of [docs/takeover.md](docs/takeover.md).
+
 Target Autograph 2027 unless the task says otherwise.
 
 ## Making a new panel plugin
@@ -56,9 +58,11 @@ Read the one that matches the task before writing code.
 - [docs/sources-panel.md](docs/sources-panel.md): changing the Sources panel, or anything that lists, moves, duplicates, selects or drags project items, or that changes the Panels menu.
 - [docs/presets-panel.md](docs/presets-panel.md): changing the Presets panel or the preset stores, reading Autograph's Generators / Modifiers menus, making effects or layers from presets, one panel acting on another (`ap_live`), or testing several panels at once.
 - [docs/release-0.1.0.md](docs/release-0.1.0.md): what the published GitHub release (folder `plugins/autograph_4d`) changed against the earlier local `plugins/attributes_panel`, and why; read it before relying on older notes about saved panel state or drags from the Project panel.
-- [docs/review-prep.md](docs/review-prep.md): before cleaning up or reviewing `plugins/autograph_4d`: what the review pass of 2026-12-06 changed, and the findings it left open.
+- [docs/review-prep.md](docs/review-prep.md): before cleaning up or reviewing `plugins/autograph_4d`: what the review passes of 2026-12-06 and 2026-12-23 changed, and the findings they left open.
 - [docs/autograph-2027.1.md](docs/autograph-2027.1.md): moving a plugin to Autograph 2027.1, or wondering whether a call exists there: what broke, the new API calls and what they replace, the built-in assets, and a crash on quit that is Autograph's own.
 - [docs/autograph-2026.md](docs/autograph-2026.md): anyone asks for Autograph 2026 support, or something has to run in 2026 (what it lacks, what was decided, how to start it).
+- [docs/node-graph.md](docs/node-graph.md): changing the Node Graph panel (`ng_*.py`, `qml/nodegraph`), or wiring layers with Layer Image and Merge, moving or sharing modifiers, feeding different pictures into several layers that show one composition, pasting layers by script or moving them into another composition, finding links between values, adding to the Timeline's new-layer menu, changing icons in the Project panel, or opening a panel and bringing its tab to the front by script.
+- [docs/takeover.md](docs/takeover.md): changing replace mode (Autograph's own Timeline, Inspector, Project panel and Render Manager showing the plugin's panels), or wondering what a plugin can do to a native panel: putting an item into one, patching Autograph's QML while it loads and why that hangs from Python, the panel registry, web panel bundles.
 - [docs/outliner.md](docs/outliner.md): changing the Outliner panel, or anything that reads or edits layer timing (strips), parenting, the timeline's time or selection, or a viewer's composition.
 
 ## Evidence labels

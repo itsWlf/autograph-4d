@@ -63,6 +63,9 @@ Rectangle {
     readonly property real nameWidth: nameCol.width
 
     property string notice: ""
+    // Room kept free at the right end of the bottom bar. Replace mode sets it (takeover/Host.qml):
+    // the switch between this panel and Autograph's own sits in that corner.
+    property real cornerInset: 0
 
     color: listColor
     clip: true
@@ -865,7 +868,7 @@ Rectangle {
         RowLayout {
             x: 4 * root.u
             y: parent.height - 25 * root.u
-            width: parent.width - 8 * root.u
+            width: parent.width - 8 * root.u - root.cornerInset
             height: 22 * root.u
             spacing: 4 * root.u
             UICore.TextLineInput {

@@ -24,6 +24,10 @@ from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
 from PySide6.QtQuick import QQuickItem  # noqa: F401
 
 PANEL_LABEL = "Sources"
+# Replace mode (AG4D_TAKEOVER=1 in the environment): the panel is not opened from the Panels
+# menu, Autograph's own Project shows it (ap_takeover.py). The test then runs on that one.
+HOSTED = os.environ.get("AG4D_TAKEOVER", "") in ("1", "all")
+TAB_LABEL = "Project" if HOSTED else PANEL_LABEL
 ROOT_NAME = "sourcesRoot"
 OUT = os.path.join(os.environ.get("AG_PROBE_OUT") or os.path.dirname(os.path.abspath(__file__)), "sources")
 shutil.rmtree(OUT, ignore_errors=True)
@@ -97,7 +101,7 @@ def find(object_name=None, text=None, menu_bar=None):
 
 def panel():
     for p in Autograph.app.getActiveProject().getPanels():
-        if p.displayName == PANEL_LABEL:
+        if p.displayName == TAB_LABEL:
             return p
     return None
 
@@ -327,7 +331,7 @@ def menu_entry(label, toggle):
 def s_open():
     p = panel()
     if p is not None:
-        tab = find(text=PANEL_LABEL, menu_bar=False)
+        tab = find(text=TAB_LABEL, menu_bar=False)
         step("panel already in the workspace: clicking its tab %s" % tab)
         if tab is not None:
             pt = tab.mapToScene(QPointF(tab.width() / 2, tab.height() / 2))
@@ -360,7 +364,7 @@ def s_ready():
     if p is None:
         raise RuntimeError("panel not found in project.getPanels()")
     p.maximized = True
-    check("panel_type", type(p).__name__ == "SourcesPanel", type(p).__name__)
+    check("panel_type", type(p).__name__ == ("Panel" if HOSTED else "SourcesPanel"), type(p).__name__)
     root = find(object_name=ROOT_NAME)
     check("qml_root_loaded", root is not None, "root %s" % ("found" if root else "missing: error panel?"))
     where = menu_entry(PANEL_LABEL, False)
@@ -910,7 +914,7 @@ def s_ownership():
 
 
 def s_multi():
-    """Round of 2026-12-05: the composition and folder buttons with several items selected,
+    """The composition and folder buttons with several items selected,
     "Add to New Folder", a composition from a composition."""
     call("setFilter", "")
     call("setFilterType", "")
@@ -1236,7 +1240,7 @@ def s_preview7():
 
 
 def s_columns1():
-    """2026-12-05: the column titles are reordered by dragging; a right click opens a list
+    """The column titles are reordered by dragging; a right click opens a list
     with check marks that stays open."""
     call("goHome")
     refresh()
@@ -1314,7 +1318,7 @@ def s_columns3():
 
 
 def s_scroll1():
-    """2026-12-05: the list scrolls while an item is dragged at its lower edge."""
+    """The list scrolls while an item is dragged at its lower edge."""
     call("setFilter", "")
     call("goHome")
     for i in range(45):

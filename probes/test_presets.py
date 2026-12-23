@@ -1129,7 +1129,7 @@ def s_cap_tags():
 
 
 def s_multi():
-    """Round of 2026-12-05: several selected presets used at once."""
+    """Several selected presets used at once."""
     import copy
     ap = S["ap"]
     soft, box = "a:%d" % S["blur_pid"], "a:%d" % S["blur2_pid"]

@@ -1,8 +1,10 @@
 """Backend of the Outliner panel, an alternative to Autograph's Timeline.
 
 Left: the layers of one composition as a tree (a layer sits below the layer it is parented
-to), with the timeline's per-layer switches. Right: one strip per layer on a time axis, and
-below an opened "key folder" one row per keyframed parameter with its keyframes.
+to), with the timeline's per-layer switches. Right: one strip per layer on a time axis. An
+opened folder shows the layer's whole parameter tree below it (groups that fold, values with an
+editor, their keyframes on the strip side; _walk_layer), or with the keyframes-only filter one
+row per keyframed parameter.
 
 Everything goes through the Python API:
 - the strip is the layer's ``animatedVisibility`` Param (keyframes on / off) shifted by
@@ -20,6 +22,7 @@ reorder in the Outliner rewrites the composition's stack so that it reads like t
 row first (``_apply_order``). The number on a row is the layer's place in the render order.
 """
 import json
+import math
 import time
 import traceback
 
@@ -61,6 +64,62 @@ def _move_key(curve, old, new):
 _made = []      # layers the Outliner made itself, kept referenced
 
 
+# ---------------------------------------------------------------------- multi-edit (distribution)
+# The Timeline's "Uniform" dropdown (compositionPanel.multiEditController) decides how several
+# selected things move when one of them is dragged. The arithmetic is Autograph's own and not
+# reachable; it was measured by dragging bars in the native Timeline (probes/probe_multiedit.py,
+# outliner.md "Distribution modes"). Items are taken in list order; e is the dragged one.
+MULTI_MODES = ["Uniform", "Linear", "Delta", "Additive", "Multiply", "Periodic", "Random"]
+MULTI_LABELS = {"Delta": "Relative"}       # what the Timeline's dropdown calls it
+MULTI_DEFAULT = {"mode": 0, "proportional": False, "multiplier": 0.5, "frequency": 0.5, "seed": 0,
+                 "signedRange": True, "amplitude": 1.0}
+
+
+def _rand01(seed, k):
+    """A number in [0, 1) that depends only on seed and k (Random mode). Autograph's own
+    generator could not be identified, so the numbers differ from the Timeline's."""
+    x = (int(seed) * 374761393 + int(k) * 668265263 + 1442695041) & 0xFFFFFFFF
+    x = ((x ^ (x >> 13)) * 1274126177) & 0xFFFFFFFF
+    x = (x ^ (x >> 16)) & 0xFFFFFFFF
+    return x / 4294967296.0
+
+
+def multi_ratio(st, n, e, i):
+    """How far item i of n moves when item e is dragged by 1, under the multi-edit state st
+    (MULTI_DEFAULT's keys). The dragged item always moves by exactly the drag. Always a finite
+    number: a ratio that cannot be worked out (a multiplier to a power too large for a float)
+    is 1."""
+    try:
+        r = _multi_ratio(st, n, e, i)
+    except (OverflowError, ValueError, TypeError, ZeroDivisionError):
+        return 1.0
+    return r if math.isfinite(r) else 1.0
+
+
+def _multi_ratio(st, n, e, i):
+    if i == e or n <= 1:
+        return 1.0
+    k = abs(i - e)
+    mode = int(st.get("mode", 0))
+    if mode == 1:                       # Linear: down to 0 at the far end
+        if st.get("proportional"):
+            span = e if i < e else (n - 1 - e)      # each side reaches 0 at its own end
+        else:
+            span = max(e, n - 1 - e)
+        return 1.0 - k / float(span) if span > 0 else 1.0
+    if mode == 3:                       # Additive
+        return 1.0 + k
+    if mode == 4:                       # Multiply
+        return float(st.get("multiplier", 0.5)) ** k
+    if mode == 5:                       # Periodic (the amplitude is not used)
+        c = math.cos(2.0 * math.pi * float(st.get("frequency", 0.5)) * k)
+        return c if st.get("signedRange", True) else (c + 1.0) / 2.0
+    if mode == 6:                       # Random
+        r = _rand01(st.get("seed", 0), k)
+        return float(st.get("amplitude", 1.0)) * ((2.0 * r - 1.0) if st.get("signedRange", True) else r)
+    return 1.0                          # Uniform, Delta ("Relative")
+
+
 LM_EDIT = ["copy", "paste", "pasteShared", "duplicate", "duplicateShared", "unshare", "reset", "remove"]
 LM_ACTIONS = ["resetTimeOffset", "moveLayersUp", "moveLayersDown", "reverseLayers", "createLayerGroupFromSelection",
               "removeMask", "maskFromActive", "parentFromActive", "followActiveTrack"]
@@ -75,11 +134,20 @@ LM_SUBCOMP = "createSubCompositionFromSelection"
 # its own bookkeeping (the tree places, the ghost parents after a 2D / 3D switch).
 LM_OWN = {"remove": "remove", "toggle3D": "threeD"}
 KEY_SCAN_PER_POLL = 4       # layers whose params are searched for keyframes per poll
+OPEN_WALK_EVERY = 3         # polls between two walks of the parameters of a layer whose folder is open
 CURVE_PUSH_GAP = 4          # polls between two pushes of the curve rows (curve mode)
-MAX_KEY_ROWS = 60
-# Row ids: a layer row is uid * ROW_ID_STRIDE, its key rows follow it (+ 1 + index), so
-# MAX_KEY_ROWS must stay below the stride.
-ROW_ID_STRIDE = 1000
+MAX_KEY_ROWS = 60           # rows of the keyframes-only view per layer
+# The parameter tree of an open folder: how much of a layer is walked.
+MAX_PARAM_NODES = 3000      # groups, values and effects per layer
+MAX_SLOT_DEPTH = 3          # generators / modifiers followed below a value (a modifier's modifier: 2)
+# Row ids: a layer row is uid * ROW_ID_STRIDE; the rows of its parameters follow it, one id per
+# parameter path, handed out once per layer and session (_pid), so an id stays the same while a
+# folder is open, folded or shown in the keyframes-only view. ROW_ID_STRIDE * the highest uid must
+# stay below 2**31 (QML slots take a 32-bit int): about 21,000 layers per session.
+ROW_ID_STRIDE = 100000
+LANE_KINDS = ("key", "param")       # rows with keyframes on the strip side
+PARAM_KINDS = ("param", "pgroup")   # rows of the parameter tree
+EDITABLE = ("num", "bool", "choice", "string")
 # Waits counted in polls (POLL_MS each).
 LISTS_EVERY = 6             # the composition and viewer lists are read again every 6th poll (~0.9 s)
 GHOST_WATCH_TICKS = 14      # after a 2D / 3D switch, ghost parent links are undone for ~2 s
@@ -96,11 +164,29 @@ def _val(p, default=None):
         return default
 
 
+def _has_keys(p):
+    """Whether a Param has keyframes. Some list Params have no such call (a layer's Trackers is
+    an Autograph.TrackerList): they have none."""
+    try:
+        return bool(p.hasKeyFrames())
+    except Exception:
+        return False
+
+
+_failed_once = set()        # what the polls could not read, logged once per session
+
+
+def _log_once(what, key):
+    if key not in _failed_once:
+        _failed_once.add(key)
+        log("outliner: %s (logged once):\n%s" % (what, traceback.format_exc()))
+
+
 class _Layer:
     """One layer of the shown composition as the Outliner sees it: its tree place, real
     parent, strip and keyframed values (rebuilt by _refresh_layers)."""
     __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "unlinked", "kids", "depth", "index", "keyed", "keyed_params",
-                 "a", "scale", "segs", "local_keys", "last")
+                 "pnodes", "a", "scale", "segs", "local_keys", "last")
 
     def __init__(self, uid, layer):
         self.uid = uid
@@ -114,12 +200,38 @@ class _Layer:
         self.depth = 0
         self.index = 0              # place in the composition's stack, 0 = bottom
         self.keyed = False
-        self.keyed_params = []      # [(label, Param)]
+        self.keyed_params = []      # [(label, Param, path)]: the keyframes-only view
+        self.pnodes = []            # [_PNode]: the whole parameter tree (Backend._walk_layer)
         self.a = 0.0                # comp time of layer time 0
         self.scale = 1.0            # comp seconds per layer second
         self.segs = []              # visible ranges in comp time
         self.local_keys = []        # [(layer time, bool)] of animatedVisibility
         self.last = False
+
+
+class _PNode:
+    """One entry of a layer's parameter tree, as Backend._walk_layer finds it.
+
+    kind: "group" (a Param with Params below it), "effect" (a generator or modifier applied to
+    the Param above it), "value" (a Param that holds a value) or "info" (any other Param: a
+    curve, a gradient, a link to a layer, a list without entries). path: the unique names from
+    the layer down ("/compOpts/opacity", "/source/@gen/color", "/transform/@mod0/amount"); it
+    names the row's id (Backend._pid)."""
+    __slots__ = ("kind", "path", "label", "obj", "depth", "parent", "pcls", "counts", "lane", "kids", "keyed_below", "flat")
+
+    def __init__(self, kind, path, label, obj, depth, parent, pcls=""):
+        self.kind = kind
+        self.path = path
+        self.label = label
+        self.obj = obj              # the Param (the Effect for "effect")
+        self.depth = depth          # 0 = directly below the layer
+        self.parent = parent        # index of the node above it in the list, -1 = the layer
+        self.pcls = pcls            # class of the Param above (units of a transform's values)
+        self.counts = False         # has keyframes that count (makes the layer "keyed")
+        self.lane = False           # its keyframes are drawn (not the default curve of an unused time remap)
+        self.kids = False           # has nodes below it
+        self.keyed_below = False    # a node below it counts: the group starts unfolded
+        self.flat = label           # its label in the keyframes-only view ("Blend Mode > Opacity")
 
 
 # The sections of a layer's row on the tree side, in their default order: id, title, width in
@@ -153,6 +265,8 @@ class Backend(QObject):
     message = Signal(str)
     catalogChanged = Signal(str)    # for the generator popup shared with the Attributes panel
     snapChanged = Signal()
+    multiChanged = Signal()     # the multi-edit (distribution) state
+    keyBoxChanged = Signal()    # the box around the selected keyframes
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -175,6 +289,10 @@ class Backend(QObject):
         self._row_sig = None
         self._collapsed = set()     # layer names
         self._keys_open = set()     # layer names
+        # Both are per composition: layer names repeat from one composition to the next, so
+        # each composition has its own pair, kept here by the composition's unique name. The
+        # two attributes above are the pair of the composition shown.
+        self._fold = {"": (self._collapsed, self._keys_open)}
         self._sel = []
         self._anchor = -1
         self._time = 0.0
@@ -207,6 +325,11 @@ class Backend(QObject):
         self._engine = None         # an Attributes backend, used for its generator popup slots
         self._keep = []             # layers made from layer presets, kept referenced: a collected wrapper of an object Autograph still uses crashes it
         self._timeline_item = None  # the Timeline's QML item (drops from the Project panel)
+        # Replace mode: the Timeline panel this Outliner is shown in (its content item, and a
+        # function that gives that panel's label). The Outliner then works through that
+        # Timeline and no other.
+        self._bound_item = None
+        self._bound_label = None
         self._history = []          # composition ids to go back to (double click on a composition layer)
         self._menu_unknown = ()     # entries of Autograph's layer menu the plan did not name, as last logged
         self._snap_time = NO_SNAP   # comp time a Shift-drag of a strip is snapped to (NO_SNAP: none)
@@ -223,6 +346,16 @@ class Backend(QObject):
         self._curve_seen = -1       # how many rows the Timeline had selected right after our last push
         self._curve_pushed = 0      # poll tick of that push
         self._curve_hold = False    # another panel put a curve into the editor: leave the Timeline's selection alone
+        self._pids = {}             # uid -> {parameter path: number}: the ids of a layer's parameter rows
+        self._pfold = {}            # (composition, layer unique name, parameter path) -> unfolded, as the user left it
+        self._pcur = None           # id of the parameter row the arrow keys are on (None: on the layers)
+        self._walk_now = set()      # uids whose parameters are walked again on the next poll
+        self._prow = {}             # id -> Row of the parameter rows shown
+        self._choice_cache = {}     # id -> the entries of a dropdown value
+        self._edit_macro = False    # a drag on a number field opened an undo step (beginEdit)
+        self._poll_stats = (0, 0.0, 0.0)    # polls, their total and longest time in ms (pollStats)
+        self._multi = dict(MULTI_DEFAULT)   # the Timeline's multi-edit state, as QML hands it over
+        self._key_box = {"on": False}       # the box around the selected keyframes (keyBox)
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_MS)
         self._timer.timeout.connect(self._poll)
@@ -243,6 +376,8 @@ class Backend(QObject):
     canGoBack = Property(bool, lambda self: bool(self._history), notify=changed)
     curveMode = Property(bool, lambda self: self._curve_mode, notify=changed)
     snapTime = Property(float, lambda self: self._snap_time, notify=snapChanged)
+    multiEdit = Property("QVariantMap", lambda self: dict(self._multi), notify=multiChanged)
+    keyBox = Property("QVariantMap", lambda self: dict(self._key_box), notify=keyBoxChanged)
 
     def _set_snap(self, t):
         if abs(t - self._snap_time) > 1e-9:
@@ -289,6 +424,9 @@ class Backend(QObject):
         self._tl_comp_prev = None
         self._comp = None
         self._comp_id = ""
+        # the folds belong to the project's compositions
+        self._collapsed, self._keys_open = set(), set()
+        self._fold = {"": (self._collapsed, self._keys_open)}
         self._comp_objs = {}
         self._compositions = []
         self._layers = []
@@ -301,6 +439,15 @@ class Backend(QObject):
         self._drag = None
         self._keep = []
         self._row_sig = None
+        self._prow = {}
+        self._pcur = None
+        self._choice_cache = {}
+        self._walk_now = set()
+        self._edit_macro = False    # the project that held it is gone
+        self._pfold = {}
+        self._pids = {}
+        self._key_box = {"on": False}
+        self.keyBoxChanged.emit()
         self._rows.reset([])
         self.changed.emit()
 
@@ -423,7 +570,8 @@ class Backend(QObject):
         """What the project file keeps: the tree places that are not the real parents (shared
         with the Attributes panel, ap_parent.PLACES), the folded layers, and the composition
         shown. (The layer order is the render order, which the project holds itself.)"""
-        state = {"collapsed": sorted(self._collapsed)}
+        state = {"collapsed": sorted(self._collapsed),
+                 "collapsedBy": {cid: sorted(c) for cid, (c, _k) in self._fold.items() if cid and c}}
         state.update(ap_parent.save())      # "organised", "resetParent", "inheritDimension", "unlinked"
         if self._comp_id:
             state["composition"] = self._comp_id
@@ -479,7 +627,11 @@ class Backend(QObject):
 
     def _poll(self):
         if self._active:
+            t0 = time.perf_counter()
             self._guard("poll", self._poll_impl)
+            ms = (time.perf_counter() - t0) * 1000.0
+            n, total, top = self._poll_stats
+            self._poll_stats = (n + 1, total + ms, max(top, ms))
 
     def _poll_impl(self):
         """One tick of the timer: wait while the project loads, drop everything when it is gone,
@@ -510,7 +662,14 @@ class Backend(QObject):
             self._refresh_lists()
         if self._pending_project is not None and self._comp_objs:
             data, self._pending_project = self._pending_project, None
-            self._collapsed = set(str(x) for x in data.get("collapsed") or [])
+            by = data.get("collapsedBy")
+            self._fold = {}
+            if isinstance(by, dict):
+                for cid, names in by.items():
+                    self._fold[str(cid)] = (set(str(x) for x in names or []), set())
+            else:   # a project saved before the folds were kept per composition
+                self._fold[str(data.get("composition") or self._comp_id)] = (set(str(x) for x in data.get("collapsed") or []), set())
+            self._collapsed, self._keys_open = self._fold.setdefault(self._comp_id, (set(), set()))
             want = self._comp_objs.get(str(data.get("composition") or ""))
             if want is not None and not self._link:
                 self._use_composition(want)
@@ -526,6 +685,12 @@ class Backend(QObject):
         self._scan_keys()
         self._refresh_rows()
 
+    def bind_native(self, item, label_of):
+        """Replace mode: this Outliner sits inside the Timeline panel whose content item is
+        `item`; label_of(item) gives that panel's label, which is the displayName of its
+        TimelinePanel object. Called before anything is loaded into the backend."""
+        self._bound_item, self._bound_label = item, label_of
+
     def _find_add_button(self):
         """The Timeline's "new layer" button. Its menu model lists every kind of layer and
         each entry can be triggered, so the Outliner's plus shows the same list."""
@@ -537,8 +702,9 @@ class Backend(QObject):
         self._next_add_search = time.monotonic() + 3.0
         found = panel_item = None
         try:
-            for win in QGuiApplication.topLevelWindows():
-                root = win.property("contentItem")
+            bound = self._bound_item if self._bound_item is not None and _is_valid(self._bound_item) else None
+            # bound: only this Timeline's own items; else the first Timeline of the windows
+            for root in ([bound] if bound is not None else [w.property("contentItem") for w in QGuiApplication.topLevelWindows()]):
                 stack = [root] if root is not None else []
                 while stack and (found is None or panel_item is None):
                     it = stack.pop()
@@ -588,7 +754,11 @@ class Backend(QObject):
             found = None
             try:
                 tls = [p for p in project.getPanels() if isinstance(p, Autograph.TimelinePanel)]
-                if tls:
+                if tls and self._bound_item is not None and _is_valid(self._bound_item):
+                    # replace mode: the Timeline this Outliner sits in, told by its label
+                    label = self._bound_label(self._bound_item)
+                    found = next((p for p in tls if str(p.displayName) == label), None)
+                if tls and found is None:
                     found = min(tls, key=lambda p: (len(str(p.displayName)), str(p.displayName)))
             except Exception:
                 log("outliner: looking for the first Timeline failed:\n" + traceback.format_exc())
@@ -672,11 +842,13 @@ class Backend(QObject):
         the new one too."""
         self._comp = comp
         self._comp_id = comp.getUniqueName() if comp is not None else ""
+        self._collapsed, self._keys_open = self._fold.setdefault(self._comp_id, (set(), set()))
         self._layers, self._by_uid, self._uids, self._sel = [], {}, {}, []
         self._key_sel = set()
         self._3d_prev, self._parents_prev, self._ghost_watch = {}, None, None
         self._row_sig = None
-        self._drag = None
+        self._drop_drag()
+        self._pids = {}             # the layers get new uids, so the old ids are never asked for again
         # The Timeline is the engine for time and selection, so it shows the same composition.
         self._show_in_timeline(comp)
         self.changed.emit()
@@ -914,10 +1086,9 @@ class Backend(QObject):
                 continue
             if L.layer.getUniqueName() not in self._keys_open:
                 # closed key rows are only rescanned now and then
-                L.keyed_params = self._guard("keyed params", self._keyed_params, L.layer) or []
-                L.keyed = bool(L.keyed_params)
-            for k, (_label, p) in enumerate(L.keyed_params[:MAX_KEY_ROWS]):
-                if self._curve_pick and L.uid * ROW_ID_STRIDE + 1 + k not in self._curve_pick:
+                self._walk_soft(L)
+            for _label, p, path in L.keyed_params[:MAX_KEY_ROWS]:
+                if self._curve_pick and self._pid(L.uid, path) not in self._curve_pick:
                     continue
                 if p.getUniqueName() == "animatedVisibility":
                     continue    # on / off: nothing to draw
@@ -959,6 +1130,31 @@ class Backend(QObject):
         self._refresh_rows()
 
     @Slot()
+    def adoptCurveMode(self):
+        """The Timeline this Outliner sits in went into curve mode by itself: its own graph
+        button was pressed, or another panel put a curve there (the Attributes panel's curve
+        button). Show the editor here. When values are selected in the Timeline, they are the
+        curves somebody asked for and stay selected; with layers selected, or nothing, the
+        Outliner selects the curves of its layers as its own button would."""
+        if self._curve_mode:
+            return
+        values = False
+        try:
+            values = self._tl is not None and any(r.model[1] is not None for r in self._tl.getSelectedRows())
+        except Exception:
+            values = False
+        if not values:
+            self.setCurveMode(True)
+            return
+        self._curve_mode = True
+        self._curve_pick = set()
+        self._curve_hold = True
+        self._curve_seen = self._selected_count(self._tl)
+        self.changed.emit()
+        self._row_sig = None
+        self._refresh_rows()
+
+    @Slot()
     def showCurveEditor(self):
         """Another panel is about to put a curve into Autograph's curve editor (the Attributes
         panel's button on a curve value such as a Color Curves channel): show the editor here,
@@ -988,75 +1184,258 @@ class Backend(QObject):
 
     # ------------------------------------------------------------------ keyframes
 
-    def _walk_keyed(self, owner, prefix, out, depth=0):
-        """Collect (label, Param) of every keyframed value below an Effect."""
-        if owner is None or depth > 6 or len(out) >= MAX_KEY_ROWS:
-            return
-        remap = bool(_val(owner.param("enableTimeRemap"), False))
+    def _pid(self, uid, path):
+        """The row id of a layer's parameter: uid * ROW_ID_STRIDE + a number given to the path the
+        first time it is seen and kept for the session, so that the id survives a folder being
+        folded, re-walked or shown as the keyframes-only view (the keyframe selection and the
+        picked curves hold ids)."""
+        known = self._pids.setdefault(uid, {})
+        n = known.get(path)
+        if n is None:
+            n = len(known) + 1
+            if n >= ROW_ID_STRIDE:
+                log("outliner: more than %d parameter paths seen on one layer; its row ids start again" % ROW_ID_STRIDE)
+                known.clear()
+                n = 1
+            known[path] = n
+        return uid * ROW_ID_STRIDE + n
 
-        def visit(p, label, d):
-            """Collect p when it has keyframes, else look at the Params below it."""
-            if len(out) >= MAX_KEY_ROWS or d > 8:
-                return
-            name = p.getUniqueName()
-            if name == "animatedVisibility" or (name == "timeRemap" and not remap):
-                return      # the strip itself; the default curve of a time remap that is off
+    def _walk_layer(self, L):
+        """Walk a layer's parameters, as Autograph's Timeline unfolds a layer: the Params of its
+        forms in their order (groups with their Params below them), and below a Param that takes
+        a generator or modifiers (the source, an image input, a transform, a value with one
+        dimension) the generator and each modifier with their own Params. The rules are the
+        Attributes panel's (ap_backend._add_param): what holds a value is a value, what has
+        children a group, anything else is shown but not edited; ap_hints.HIDDEN is left out, and
+        so is the transform a 2D layer does not use (transform or transform3D).
+
+        Sets L.pnodes (the whole tree, [_PNode] in display order), L.keyed_params (the
+        keyframes-only view: [(label, Param, path)]) and L.keyed.
+
+        Not read: the modifier lists of a Param with several dimensions (reading one pins how
+        many lists it has, see ap_backend._mod_dims), so a modifier on a Position is not listed;
+        the generator of such a Param is not listed either."""
+        nodes = []
+        layer = L.layer
+        vis_path = [None]
+
+        def add(kind, path, label, obj, depth, parent, pcls=""):
+            nodes.append(_PNode(kind, path, label, obj, depth, parent, pcls))
+            return len(nodes) - 1
+
+        def walk_effect(eff, prefix, depth, parent, eff_depth):
+            """The Params of a layer, generator or modifier, form by form (an object with
+            several forms gets a group per form)."""
             try:
-                keyed = bool(p.hasKeyFrames())
+                forms = list(eff.getForms())
             except Exception:
-                keyed = False
-            here = (label + " > " if label else "") + (p.getDisplayName() or name)
-            if keyed:
-                out.append((here, p))
+                log("outliner: forms of %s not read:\n%s" % (_cls(eff), traceback.format_exc()))
                 return
-            for kid in _children(p):
-                visit(kid, here if _cls(p) not in ("FormParam",) else label, d + 1)
-        for form in owner.getForms():
-            for p in _children(form):
-                visit(p, prefix, 0)
-
-    def _keyed_params(self, layer):
-        """Every keyframed value of a layer, as (label, Param): its own Params, and those of its
-        source generator and of the modifiers on its source."""
-        out = []
-        self._walk_keyed(layer, "", out)
-        src = layer.param("source")
-        if src is not None:
             try:
-                gen = src.getGeneratorEffect(0)
+                remap = bool(_val(eff.param("enableTimeRemap"), False))
+                skip = set()
+                if isinstance(eff, Autograph.Layer2D):
+                    skip = {"transform"} if bool(_val(eff.param("enable3D"), False)) else {"transform3D"}
+            except Exception:
+                log("outliner: switches of %s not read:\n%s" % (_cls(eff), traceback.format_exc()))
+                remap, skip = False, set()
+            several = len(forms) > 1
+            for form in forms:
+                fprefix, fdepth, fparent = prefix, depth, parent
+                if several:
+                    fname = form.getUniqueName() or "form"
+                    flabel = form.getDisplayName() or hints.humanize(fname)
+                    fprefix = "%s/#%s" % (prefix, fname)
+                    fparent = add("group", fprefix, flabel, form, depth, parent)
+                    fdepth = depth + 1
+                for p in _children(form):
+                    try:
+                        if p.getUniqueName() in skip:
+                            continue
+                    except Exception:
+                        continue
+                    walk_param(p, fprefix, fdepth, fparent, _cls(form), remap, eff_depth)
+
+        def walk_param(p, prefix, depth, parent, pcls, remap, eff_depth):
+            """One Param: a value, a group with its Params, or an "info" entry."""
+            if len(nodes) >= MAX_PARAM_NODES:
+                return
+            try:
+                name = p.getUniqueName()
+            except Exception:
+                return
+            if not name or name in hints.HIDDEN:
+                return
+            cls = _cls(p)
+            path = "%s/%s" % (prefix, name)
+            label = p.getDisplayName() or name
+            if cls in ap_backend.VALUE_CLASSES:
+                i = add("value", path, label, p, depth, parent, pcls)
+                # the default curve of a time remap that is off is not drawn; the visibility's
+                # two default keyframes are the strip's ends, which do not count
+                nodes[i].lane = not (name == "timeRemap" and not remap)
+                if name == "animatedVisibility":
+                    try:
+                        nodes[i].counts = p.getCurve(0).getKeyFrameCount() > 2
+                    except Exception:
+                        nodes[i].counts = False
+                    if eff_depth == 0 and vis_path[0] is None:
+                        vis_path[0] = path
+                else:
+                    nodes[i].counts = nodes[i].lane and _has_keys(p)
+                if cls in ap_backend.NUMERIC_CLASSES or cls in ("BoolParamBase", "StringParamBase"):
+                    walk_slot(p, path, depth + 1, i, eff_depth)
+                return
+            kids = _children(p) if depth < ap_backend.MAX_PARAM_DEPTH else []
+            slot = ap_backend._dtype(p) in ap_backend.SLOT_TYPES
+            if not kids and not slot:
+                i = add("info", path, label, p, depth, parent, pcls)
+                nodes[i].lane = True
+                nodes[i].counts = _has_keys(p)
+                return
+            i = add("group", path, label, p, depth, parent, pcls)
+            if slot:
+                walk_slot(p, path, depth + 1, i, eff_depth)
+            for k in kids:
+                walk_param(k, path, depth + 1, i, cls, remap, eff_depth)
+
+        def walk_slot(p, path, depth, parent, eff_depth):
+            """The generator and the modifiers applied to a Param with one dimension."""
+            if eff_depth >= MAX_SLOT_DEPTH or len(nodes) >= MAX_PARAM_NODES:
+                return
+            try:
+                if int(p.numDimensions) != 1:
+                    return      # its modifier lists must not be read passively (ap_backend._mod_dims)
+                gen = p.getGeneratorEffect(0)
                 if gen is not None and gen.getDisplayName():
-                    self._walk_keyed(gen, gen.getDisplayName(), out, 1)
-                for mod in src.getModifiersList(0).getModifiers():
-                    self._walk_keyed(mod, mod.getDisplayName(), out, 1)
+                    i = add("effect", path + "/@gen", gen.getDisplayName(), gen, depth, parent)
+                    walk_effect(gen, path + "/@gen", depth + 1, i, eff_depth + 1)
+                lst = p.getModifiersList(0)
+                for k, mod in enumerate(lst.getModifiers() if lst is not None else []):
+                    mpath = "%s/@mod%d" % (path, k)
+                    i = add("effect", mpath, mod.getDisplayName() or "Modifier", mod, depth, parent)
+                    walk_effect(mod, mpath, depth + 1, i, eff_depth + 1)
             except Exception:
-                log("outliner: keyed params of the source failed:\n" + traceback.format_exc())
+                log("outliner: generator / modifiers of %s not read:\n%s" % (path, traceback.format_exc()))
+
+        walk_effect(layer, "", 0, -1, 0)
+        # what is below what: folds, and the labels of the keyframes-only view
+        for n in reversed(nodes):
+            if n.parent >= 0:
+                up = nodes[n.parent]
+                up.kids = True
+                if n.counts or n.keyed_below:
+                    up.keyed_below = True
+        for n in nodes:
+            # an effect starts the label afresh ("Constant > Color", "Parent Transform >
+            # Amount"), and the group of a form is not named (as in the key rows before the tree)
+            base = nodes[n.parent].flat if n.parent >= 0 else ""
+            if n.kind == "effect":
+                n.flat = n.label
+            elif n.path.rsplit("/", 1)[-1].startswith("#"):
+                n.flat = base
+            else:
+                n.flat = "%s > %s" % (base, n.label) if base else n.label
+        keyed = [(n.flat, n.obj, n.path) for n in nodes
+                 if n.counts and not (n.kind == "value" and n.path == vis_path[0])][:MAX_KEY_ROWS]
         # The layer's visibility. Its two default keyframes are just the strip's ends, so alone
         # they do not make the layer "keyframed"; with other rows, or more keys, it is listed.
         try:
             vis = layer.param("animatedVisibility")
             n = vis.getCurve(0).getKeyFrameCount() if vis is not None else 0
-            if n > 2 or (n > 0 and out):
-                out.insert(0, ("Visible", vis))
+            if n > 2 or (n > 0 and keyed):
+                keyed.insert(0, ("Visible", vis, vis_path[0] or "/@visible"))
         except Exception:
-            pass
-        return out
+            log("outliner: visibility keyframes not read:\n" + traceback.format_exc())
+        L.pnodes = nodes
+        L.keyed_params = keyed
+        L.keyed = bool(keyed)
+
+    def _any_keys(self, layer):
+        """Whether a layer has keyframes that count (the red folder), by the rules of
+        _walk_layer, without building its tree: it stops at the first one found, and it does not
+        look at the generators and modifiers of single values (those of the source, an image
+        input or a transform it does)."""
+        try:
+            vis = layer.param("animatedVisibility")
+            if vis is not None and vis.getCurve(0).getKeyFrameCount() > 2:
+                return True
+        except Exception:
+            # runs for a few layers on every poll: one line is enough
+            _log_once("visibility keyframes not read", "visibility")
+
+        def found(owner, depth):
+            """True when a Param below this layer / generator / modifier counts."""
+            try:
+                remap = bool(_val(owner.param("enableTimeRemap"), False))
+                forms = list(owner.getForms())
+                skip = set()        # the transform a 2D layer does not use, as in _walk_layer
+                if isinstance(owner, Autograph.Layer2D):
+                    skip = {"transform"} if bool(_val(owner.param("enable3D"), False)) else {"transform3D"}
+            except Exception:
+                return False
+            stack = [p for form in forms for p in reversed(_children(form))]
+            while stack:
+                p = stack.pop()
+                try:
+                    name = p.getUniqueName()
+                    if (not name or name in hints.HIDDEN or name in skip or name == "animatedVisibility"
+                            or (name == "timeRemap" and not remap)):
+                        continue
+                    if _cls(p) in ap_backend.VALUE_CLASSES:
+                        if _has_keys(p):
+                            return True
+                        continue
+                    kids = _children(p)
+                    if not kids and _has_keys(p):
+                        return True
+                    stack.extend(reversed(kids))
+                    if depth < MAX_SLOT_DEPTH and ap_backend._dtype(p) in ap_backend.SLOT_TYPES and int(p.numDimensions) == 1:
+                        gen = p.getGeneratorEffect(0)
+                        if gen is not None and gen.getDisplayName() and found(gen, depth + 1):
+                            return True
+                        lst = p.getModifiersList(0)
+                        if any(found(m, depth + 1) for m in (lst.getModifiers() if lst is not None else [])):
+                            return True
+                except Exception:
+                    # runs for a few layers on every poll: one line per kind of failure is enough
+                    _log_once("keyframes of a %s not read" % _cls(p), _cls(p))
+            return False
+        return found(layer, 0)
 
     def _scan_keys(self):
-        """Searching every layer for keyframes each poll is too slow: a few layers per poll,
-        and the layers whose key folder is open every time."""
+        """Searching every layer for keyframes each poll is too slow: a few layers per poll, the
+        layers whose folder is open every OPEN_WALK_EVERY polls, and those an edit asked for. A
+        layer whose folder is closed is only asked whether it has keyframes (_any_keys); its
+        tree is walked when the folder opens."""
         if not self._layers or self._drag is not None:
             return
-        todo = [L for L in self._layers if L.layer.getUniqueName() in self._keys_open]
+        is_open = {L.uid for L in self._layers if L.layer.getUniqueName() in self._keys_open}
+        todo = [L for L in self._layers if L.uid in self._walk_now]
+        if self._tick % OPEN_WALK_EVERY == 0:
+            todo += [L for L in self._layers if L.uid in is_open and L not in todo]
+        self._walk_now = set()
         n = len(self._layers)
         for k in range(min(KEY_SCAN_PER_POLL, n)):
             L = self._layers[(self._scan_at + k) % n]
-            if L not in todo:
+            # an open folder is walked on its own beat above, not by this round as well
+            if L.uid not in is_open and L not in todo:
                 todo.append(L)
         self._scan_at = (self._scan_at + KEY_SCAN_PER_POLL) % max(1, n)
         for L in todo:
-            found = self._guard("keyed params", self._keyed_params, L.layer) or []
-            L.keyed_params = found
-            L.keyed = bool(found)
+            if L.uid in is_open:
+                self._walk_soft(L)
+            else:
+                L.keyed = bool(self._guard("keyframes", self._any_keys, L.layer))
+
+    def _walk_soft(self, L):
+        """_walk_layer for the polls and the rows: a layer whose parameters cannot be walked
+        keeps what it had, and each kind of failure is logged once (it would come again every
+        few polls)."""
+        try:
+            self._walk_layer(L)
+        except Exception as e:
+            _log_once("parameters of a layer not read", "walk %s: %s" % (type(e).__name__, e))
 
     def _key_times(self, L, p):
         """The composition times of a Param's keyframes (all dimensions together), for the
@@ -1214,10 +1593,34 @@ class Backend(QObject):
                 hidden_below = L.depth
         return out
 
+    def _open(self, L, node):
+        """Whether a group of the parameter tree is unfolded: as the user left it (kept per
+        composition: layer unique names repeat from one to the next), else unfolded when
+        keyframed values are below it."""
+        return self._pfold.get((self._comp_id, L.layer.getUniqueName(), node.path), node.keyed_below)
+
+    def _param_rows(self, L):
+        """The parameter rows of an open folder: (kind, node, id) for every node whose groups
+        above it are unfolded. In the keyframes-only view: one "key" row per keyframed value."""
+        if self._key_only:
+            return [("key", (label, p, path), self._pid(L.uid, path)) for label, p, path in L.keyed_params[:MAX_KEY_ROWS]]
+        out = []
+        hide_below = None
+        for node in L.pnodes:
+            if hide_below is not None:
+                if node.depth > hide_below:
+                    continue
+                hide_below = None
+            out.append(("pgroup" if node.kind in ("group", "effect") else "param", node, self._pid(L.uid, node.path)))
+            if node.kids and not self._open(L, node):
+                hide_below = node.depth
+        return out
+
     def _refresh_rows(self):
-        """Build the rows: one per visible layer, followed by one per keyframed value when the
-        layer's key rows are open. The model is reset only when the rows themselves changed;
-        otherwise each row just gets its new state."""
+        """Build the rows: one per visible layer, followed, when its folder is open, by its
+        parameter tree (or, in the keyframes-only view, one row per keyframed value). The model
+        is reset only when the rows themselves changed; otherwise each row just gets its new
+        state."""
         flat = []
         for L in self._visible_layers():
             # tree lines: for each ancestor level, whether a line continues below this row
@@ -1227,39 +1630,242 @@ class Backend(QObject):
                 p = p.parent
             flat.append(("layer", L, None, L.uid * ROW_ID_STRIDE, tuple(reversed(lines))))
             if L.layer.getUniqueName() in self._keys_open:
-                for k, (label, p) in enumerate(L.keyed_params[:MAX_KEY_ROWS]):
-                    flat.append(("key", L, (label, p), L.uid * ROW_ID_STRIDE + 1 + k, ()))
-        sig = tuple((kind, rid, L.depth, L.last, lines, extra[0] if extra else "") for kind, L, extra, rid, lines in flat)
+                for kind, extra, rid in self._param_rows(L):
+                    flat.append((kind, L, extra, rid, ()))
+        # what makes the rows different ones: the state (values, keyframes) is not in it
+        sig = []
+        for kind, L, extra, rid, lines in flat:
+            if kind in PARAM_KINDS:
+                sig.append((kind, rid, L.depth, L.last, lines, extra.label, extra.kind, extra.depth, extra.kids,
+                            bool(extra.kids and self._open(L, extra)), _cls(extra.obj)))
+            else:
+                sig.append((kind, rid, L.depth, L.last, lines, extra[0] if extra else ""))
+        sig = tuple(sig)
         if sig != self._row_sig:
             self._row_sig = sig
             rows = []
+            self._prow = {}
+            self._choice_cache = {}
             for kind, L, extra, rid, lines in flat:
                 static = {"id": rid, "kind": kind, "uid": L.uid, "depth": L.depth, "last": L.last, "lines": list(lines),
-                          "label": extra[0] if extra else ""}
+                          "label": extra[0] if kind == "key" else ""}
+                if kind in PARAM_KINDS:
+                    static.update(self._guard("parameter row", self._param_static, L, extra) or {"label": extra.label})
                 row = Row(rid, kind, L.depth, None, str(rid), static)
-                row.params = [L, extra[1] if extra else None]
+                row.params = self._row_params(L, kind, extra)
                 row.state = self._row_state(row)
                 rows.append(row)
+                if kind in PARAM_KINDS:
+                    self._prow[rid] = row
+            if self._pcur is not None and self._pcur not in self._prow:
+                self._pcur = None
+            # A reset makes every row's items anew: a number field or a bar that was being
+            # dragged is gone and will not report its release, so its undo step is closed here.
+            if self._edit_macro:
+                self.endEdit()
+            self._drop_drag()
             self._rows.reset(rows)
             self.changed.emit()
+            self._update_key_box()
             return
         for i, row in enumerate(self._rows.rows):
-            _kind, L, extra, _rid, _lines = flat[i]
-            row.params = [L, extra[1] if extra else None]
+            kind, L, extra, _rid, _lines = flat[i]
+            row.params = self._row_params(L, kind, extra)
             state = self._row_state(row)
             if state != row.state:
                 row.state = state
                 self._rows.touch(i, RowModel.StateRole)
+        self._update_key_box()
+
+    def _update_key_box(self):
+        """The box around the selected keyframes (as the Timeline draws one): from the earliest
+        to the latest selected keyframe in time, over the rows they are on. Shown when they are
+        on two or more different times. Its rows are given as counts of the tall (layer, key)
+        and low (parameter) rows above its top and its bottom, since only QML knows the
+        heights in pixels."""
+        box = {"on": False}
+        if self._key_sel and not self._curve_mode:
+            times = {}
+            for i, r in enumerate(self._rows.rows):
+                if r.kind not in LANE_KINDS:
+                    continue
+                got = [t for t in (r.state or {}).get("sel") or []]
+                if got:
+                    times[i] = got
+            allt = [t for ts in times.values() for t in ts]
+            if allt and max(allt) - min(allt) > 1e-6:
+                first, last = min(times), max(times)
+                tall = lambda rows: sum(1 for r in rows if r.kind not in PARAM_KINDS)      # noqa: E731
+                low = lambda rows: sum(1 for r in rows if r.kind in PARAM_KINDS)          # noqa: E731
+                above, upto = self._rows.rows[:first], self._rows.rows[:last + 1]
+                box = {"on": True, "t0": min(allt), "t1": max(allt), "count": len(allt),
+                       "tall0": tall(above), "low0": low(above), "tall1": tall(upto), "low1": low(upto)}
+        if box != self._key_box:
+            self._key_box = box
+            self.keyBoxChanged.emit()
+
+    @staticmethod
+    def _row_params(L, kind, extra):
+        """A row's [layer, Param] (the Effect of a generator / modifier row; None for a layer row)."""
+        if kind == "key":
+            return [L, extra[1]]
+        if kind in PARAM_KINDS:
+            return [L, extra.obj]
+        return [L, None]
+
+    def _param_static(self, L, node):
+        """What a parameter row shows that does not change while it exists: its name, place in
+        the tree, fold, icon, and for a value the editor it gets (with the Attributes panel's
+        units: ap_hints.numeric_hint)."""
+        p = node.obj
+        st = {"label": node.label, "pdepth": node.depth, "pkind": node.kind, "hasKids": node.kids,
+              "open": bool(node.kids and self._open(L, node)), "icon": "", "editor": "", "nd": 1, "canKey": False,
+              "lane": node.lane, "path": node.path}
+        if node.kind == "effect":
+            st["icon"] = ap_backend.source_icon(p) if node.path.endswith("/@gen") else ap_backend._eff_icon("mod", p)
+            return st
+        if node.kind != "value":
+            return st
+        cls = _cls(p)
+        name = p.getUniqueName()
+        nd = int(p.numDimensions or 1)
+        st["nd"] = nd
+        st["canKey"] = True
+        if cls in ap_backend.NUMERIC_CLASSES:
+            st["editor"] = "num"
+            st.update(hints.numeric_hint(name, node.pcls, nd))
+            labels = None
+            if nd > 1:
+                try:
+                    got = [str(x).strip() for x in p.getDimensionLabels()]     # Autograph 2027.1
+                    labels = [g[:1].upper() for g in got] if len(got) == nd and all(got) else None
+                except Exception:
+                    labels = None
+            st["dimLabels"] = labels or hints.dim_labels(name, node.label, nd, node.pcls)
+            st["isColor"] = hints.is_color(name, node.label, nd)
+        elif cls == "BoolParamBase":
+            st["editor"] = "bool"
+        elif cls == "ChoiceParam":
+            st["editor"] = "choice"
+        elif cls == "StringParamBase" and name not in hints.CODE_PARAMS and "\n" not in str(_val(p, "")):
+            st["editor"] = "string"
+        else:
+            st["editor"] = "text"           # code, a file: shown, edited in the Inspector / Attributes
+        if name == "enable3D":
+            st["editor"] = "text"           # a 2D / 3D switch goes through ap_parent (the Settings switch)
+        return st
 
     def _row_state(self, row):
-        """The state of a row: a layer's, or for a key row the times of its keyframes and which
-        are selected."""
+        """The state of a row: a layer's; for a key row or a value row the times of its
+        keyframes and which are selected; a value row also its value now."""
         L, p = row.params
         if row.kind == "layer":
             return self._guard("layer state", self._layer_state, L) or {}
-        times = self._guard("key times", self._key_times, L, p) or []
-        return {"times": times, "selected": L.uid in self._sel, "picked": row.id in self._curve_pick,
-                "sel": [t for t in times if (row.id, round(t, 5)) in self._key_sel]}
+        if row.kind == "pgroup":
+            return {"selected": L.uid in self._sel, "cursor": row.id == self._pcur}
+        if row.kind == "param" and not ap_backend._alive(p):
+            self._walk_now.add(L.uid)       # removed meanwhile: walk the layer again
+            return {"times": [], "sel": [], "selected": L.uid in self._sel, "cursor": False}
+        times = []
+        if row.kind == "key" or row.static.get("lane"):
+            times = self._guard("key times", self._key_times, L, p) or []
+        state = {"times": times, "selected": L.uid in self._sel, "picked": row.id in self._curve_pick,
+                 "sel": [t for t in times if (row.id, round(t, 5)) in self._key_sel]}
+        if row.kind == "param":
+            state["cursor"] = row.id == self._pcur
+            if row.static.get("pkind") == "value":
+                try:
+                    state.update(self._value_state(row, p))
+                except Exception:
+                    # read on every poll for every row shown: one line per class is enough
+                    _log_once("value of a %s not read" % _cls(p), "value " + _cls(p))
+            else:
+                state["text"] = "…"
+        return state
+
+    def _ptime(self, p):
+        """The current time in a Param's own time (a layer's offset and speed shift it)."""
+        try:
+            if self._tl is not None:
+                return self._tl.mapTimelineToParamTime(p, self._time)
+        except Exception:
+            log("outliner: time of a value not mapped:\n" + traceback.format_exc())
+        return self._time
+
+    def _value_state(self, row, p):
+        """A value row's value now, as the Attributes panel reads it (ap_backend._value_state):
+        vals (after generators and modifiers) and stored (what an edit changes), the keyframe
+        state (0 none, 1 animated, 2 a key now), the generator's name, and for a dropdown or a
+        text the text it shows."""
+        editor = row.static.get("editor")
+        t = self._ptime(p)
+        vals = list(p.getValues(t))
+        nd = len(vals)
+        stored, keys, onkey = [], 0, 0
+        for d in range(nd):
+            curve = p.getCurve(d)
+            stored.append(curve.getValueAtTime(t))
+            if curve.getKeyFrameCount() > 0:
+                keys += 1
+                if curve.hasKeyFrameAtTime(t):
+                    onkey += 1
+        gen = ""
+        try:
+            g = p.getGeneratorEffect(0)
+            gen = g.getDisplayName() if g is not None else ""
+            if g is not None and not gen:
+                gen = "Link"
+        except Exception:
+            gen = ""
+        state = {"key": 2 if (keys and onkey == keys) else (1 if keys else 0), "gen": gen}
+        if editor == "num":
+            vals = [float(v) for v in vals]
+            stored = [float(v) for v in stored]
+            if nd > 1 and p.getDimensionMode() == ap_backend.DM.Single:
+                stored = [stored[0]] * nd       # one value drives every dimension
+            state["driven"] = any(abs(a - b) > 1e-9 for a, b in zip(vals, stored))
+            state["vals"], state["stored"] = vals, stored
+        elif editor == "bool":
+            state["vals"], state["stored"] = [bool(vals[0])], [bool(stored[0])]
+            state["driven"] = state["vals"] != state["stored"]
+        elif editor == "choice":
+            cur = str(vals[0]) if vals else ""
+            state["text"] = next((e["label"] for e in self._choices(row.id, p) if e["id"] == cur), hints.humanize(cur))
+            state["stored"] = [cur]
+        else:
+            text = str(vals[0]) if vals else ""
+            state["text"] = (text.split("\n", 1)[0] + (" …" if "\n" in text else ""))[:120] or ("…" if editor == "text" else "")
+            state["stored"] = [text if editor == "string" else ""]
+        return state
+
+    def _choices(self, rid, p):
+        """The entries of a dropdown value, [{id, label, icon, sep, sub}] (MenuPopup's form), read
+        once per row."""
+        got = self._choice_cache.get(rid)
+        if got is not None:
+            return got
+        out = []
+
+        def collect(menu, depth):
+            """Flatten a dropdown's menu; a sub-menu becomes a heading with its entries."""
+            for entry in menu.getEntries():
+                eid = entry.entryID
+                label = getattr(entry, "label", None)
+                if hasattr(entry, "getEntries"):
+                    out.append({"id": "", "label": label or hints.humanize(eid), "icon": "", "sep": True, "sub": []})
+                    if depth < 3:
+                        collect(entry, depth + 1)
+                    continue
+                sep = _cls(entry) == "ChoiceParamSeparator" or (label is None and hints.looks_like_separator(eid))
+                out.append({"id": "" if sep else eid, "label": label or hints.humanize(eid[3:] if sep else eid),
+                            "icon": "", "sep": bool(sep), "sub": []})
+        try:
+            menu = p.getMenu()      # held while its entries are read: a menu whose wrapper is gone crashes Autograph
+            collect(menu, 0)
+        except Exception:
+            log("outliner: entries of a dropdown not read:\n" + traceback.format_exc())
+        self._choice_cache[rid] = out
+        return out
 
     # ------------------------------------------------------------------ slots: composition, time, view
 
@@ -1285,8 +1891,18 @@ class Backend(QObject):
 
     @Slot(int)
     def openLayer(self, uid):
-        """Double click on a layer that shows a composition: go into that composition."""
+        """Double click on a layer that shows a composition: go into that composition. A layer
+        that shows a node graph opens it in the Node Graph panel instead (a graph's composition
+        holds its nodes as hidden layers, which is nothing to work on here)."""
         L = self._by_uid.get(uid)
+        try:
+            ng = ap_backend.node_graph()
+            graph = ng.graph_of(L.layer) if ng is not None and L is not None else ""
+            if graph and ng.open_graph(graph):
+                return
+        except Exception:
+            # the Node Graph failed: go into the composition, as without it
+            log("outliner: opening a node graph failed:\n" + traceback.format_exc())
         cid = self._source_comp(L.layer) if L is not None else ""
         if not cid or cid not in self._comp_objs or cid == self._comp_id:
             return
@@ -1384,7 +2000,9 @@ class Backend(QObject):
 
     @Slot(bool)
     def setKeyOnly(self, on):
-        """Show only layers that have keyframes."""
+        """The keyframes-only filter: show only layers that have keyframes, and in an open
+        folder only the keyframed values, one flat row each ("Blend Mode > Opacity"), instead of
+        the whole parameter tree."""
         if bool(on) != self._key_only:
             self._key_only = bool(on)
             self.changed.emit()
@@ -1412,6 +2030,7 @@ class Backend(QObject):
             self._sel = [uid]
             self._anchor = uid
         self._key_sel = set()
+        self._pcur = None
         self._push_selection()
         self.changed.emit()
         self._refresh_rows()
@@ -1421,6 +2040,7 @@ class Backend(QObject):
         """Deselect every layer and keyframe."""
         self._sel = []
         self._key_sel = set()
+        self._pcur = None
         self._push_selection()
         self.changed.emit()
         self._refresh_rows()
@@ -1499,7 +2119,13 @@ class Backend(QObject):
         the last selected one (Shift extends the selection). "right" opens the selected layers:
         their children, or the key rows of a layer that has none; when they are open it goes to
         the first child. "left" closes them; when there is nothing to close it goes to the
-        parent. Returns the row to bring into view, or -1."""
+        parent. A layer without children: "right" opens its folder, and once it is open goes
+        into its parameter tree (_param_nav takes over there). Returns the row to bring into
+        view, or -1."""
+        if self._pcur is not None:
+            got = self._param_nav(key)
+            if got is not None:
+                return got
         vis = self._visible_layers()
         order = [L.uid for L in vis]
         if not order:
@@ -1525,7 +2151,8 @@ class Backend(QObject):
         me = self._by_uid[cur]
         if key == "right":
             closed = [L for L in chosen if L.kids and name(L) in self._collapsed]
-            keys = [L for L in chosen if not L.kids and L.keyed and name(L) not in self._keys_open]
+            # in the parameter tree every layer has something to open
+            keys = [L for L in chosen if not L.kids and (L.keyed or not self._key_only) and name(L) not in self._keys_open]
             if closed:
                 self._collapsed.difference_update(name(L) for L in closed)
                 self._refresh_rows()
@@ -1536,6 +2163,11 @@ class Backend(QObject):
                 i = order.index(cur) + 1
                 if i < len(order) and vis[i].parent is me:
                     self.select(order[i], False, False)
+            elif not self._key_only and name(me) in self._keys_open:
+                first = next((r for r in self._rows.rows if r.kind in PARAM_KINDS and r.static.get("uid") == me.uid), None)
+                if first is not None:
+                    self._set_cursor(first.id)
+                    return self._rows.rows.index(first)
         else:
             opened = [L for L in chosen if L.kids and name(L) not in self._collapsed]
             keys = [L for L in chosen if not L.kids and name(L) in self._keys_open]
@@ -1551,16 +2183,238 @@ class Backend(QObject):
 
     @Slot(int)
     def toggleKeys(self, uid):
-        """Open or close a layer's key rows (the rows with its keyframed values)."""
+        """The key folder: open or close a layer's parameter tree (in the keyframes-only view,
+        its keyframed values)."""
         L = self._by_uid.get(uid)
         if L is None:
             return
         name = L.layer.getUniqueName()
         self._keys_open.symmetric_difference_update({name})
         if name in self._keys_open:
-            L.keyed_params = self._guard("keyed params", self._keyed_params, L.layer) or []
-            L.keyed = bool(L.keyed_params)
+            self._guard("parameters", self._walk_layer, L)
         self._refresh_rows()
+
+    # ------------------------------------------------------------------ slots: the parameter tree
+
+    def _layer_row_index(self, uid):
+        return next((i for i, r in enumerate(self._rows.rows) if r.kind == "layer" and r.static.get("uid") == uid), -1)
+
+    def _set_cursor(self, rid):
+        """Put the arrow keys' mark on a parameter row (None: back on the layers)."""
+        self._pcur = rid
+        self._refresh_rows()
+
+    def _param_nav(self, key):
+        """The arrow keys while the mark is on a parameter row: up / down to the row above /
+        below within the same layer (up from the first row: back to the layer), right unfolds
+        a group and then goes to its first row, left folds it and then goes to the group above
+        (from the top level: back to the layer). Returns the row to bring into view, or None
+        when the mark is gone."""
+        rows = self._rows.rows
+        i = next((k for k, r in enumerate(rows) if r.id == self._pcur), -1)
+        if i < 0:
+            self._pcur = None
+            return None
+        row = rows[i]
+        uid = row.static.get("uid")
+        mine = lambda r: r.kind in PARAM_KINDS and r.static.get("uid") == uid      # noqa: E731
+
+        def index_of(rid):
+            return next((k for k, r in enumerate(self._rows.rows) if r.id == rid), -1)
+
+        def to_layer():
+            self._set_cursor(None)
+            return self._layer_row_index(uid)
+        if key == "up":
+            if i > 0 and mine(rows[i - 1]):
+                self._set_cursor(rows[i - 1].id)
+                return i - 1
+            return to_layer()
+        if key == "down":
+            if i + 1 < len(rows) and mine(rows[i + 1]):
+                self._set_cursor(rows[i + 1].id)
+                return i + 1
+            return i
+        kids, is_open = row.static.get("hasKids"), row.static.get("open")
+        if key == "right":
+            if kids and not is_open:
+                self.toggleParam(row.id)
+                return index_of(row.id)
+            if kids and i + 1 < len(rows) and mine(rows[i + 1]):
+                self._set_cursor(rows[i + 1].id)
+                return i + 1
+            return i
+        if key == "left":
+            if kids and is_open:
+                self.toggleParam(row.id)
+                return index_of(row.id)
+            pd = row.static.get("pdepth", 0)
+            for k in range(i - 1, -1, -1):
+                if not mine(rows[k]):
+                    break
+                if rows[k].static.get("pdepth", 0) < pd:
+                    self._set_cursor(rows[k].id)
+                    return k
+            return to_layer()
+        return i
+
+    @Slot(int)
+    def toggleParam(self, rid):
+        """Fold or unfold a group of the parameter tree (kept for the session)."""
+        row = self._prow.get(rid)
+        if row is None or not row.static.get("hasKids"):
+            return
+        L = row.params[0]
+        self._pfold[(self._comp_id, L.layer.getUniqueName(), row.static.get("path", ""))] = not row.static.get("open")
+        self._refresh_rows()
+
+    @Slot(int)
+    def selectParam(self, rid):
+        """A click on a parameter's name: its layer is selected and the arrow keys go on from
+        that row."""
+        row = self._prow.get(rid)
+        if row is None:
+            return
+        uid = row.static.get("uid")
+        if uid not in self._sel:
+            self.select(uid, False, False)
+        self._set_cursor(rid)
+
+    def _param_target(self, rid, what):
+        """(row, layer, Param) of a value row that may be changed; None (with a message for a
+        locked layer) otherwise."""
+        row = self._prow.get(int(rid))
+        if row is None or row.kind != "param" or row.static.get("pkind") != "value":
+            return None
+        L, p = row.params
+        if not ap_backend._alive(p) or not self._unlocked([L], what):
+            return None
+        return row, L, p
+
+    @Slot(int, int, "QVariant")
+    def setValue(self, rid, dim, value):
+        """An edit in a value row (number field, checkbox, dropdown, text): written as the
+        Attributes panel and the Inspector write it (ap_backend._write): on a dimension with
+        keyframes as a key at the current time, else as the constant. One undo step."""
+        got = self._param_target(rid, "changed")
+        if got is None:
+            return
+        row, L, p = got
+        editor = row.static.get("editor")
+        if editor not in EDITABLE:
+            return
+        try:
+            v = float(value) if editor == "num" else (bool(value) if editor == "bool" else str(value))
+        except (TypeError, ValueError):
+            return
+        name = p.getUniqueName()
+
+        def run():
+            d = int(dim)
+            if p.numDimensions > 1 and p.getDimensionMode() == ap_backend.DM.Single:
+                d = 0
+            t = self._ptime(p) if p.hasKeyFrames(d) else INV
+            p.setValue(v, t, d, True)
+            if v is True and name == "isAdjustmentLayer":
+                ap_backend.refresh_stack(self._comp)    # with the flag alone the composition renders black
+        def guarded():
+            try:
+                run()
+            except Exception as e:
+                log("outliner: setValue %s failed:\n%s" % (row.static.get("label"), traceback.format_exc()))
+                self.message.emit("%s: %s" % (row.static.get("label"), e))
+        if self._edit_macro:
+            guarded()
+        else:
+            self._macro("Edit %s" % row.static.get("label", "value"), guarded)
+        self._walk_now.add(L.uid)       # a value may decide what is below it
+        self._refresh_rows()
+
+    @Slot(int)
+    def beginEdit(self, rid):
+        """A drag on a number field starts: what it writes until endEdit is one undo step."""
+        if self._edit_macro or self._project is None:
+            return
+        row = self._prow.get(int(rid))
+        try:
+            self._project.beginUndoMacro("Edit %s" % (row.static.get("label", "value") if row else "value"))
+            self._edit_macro = True
+        except Exception:
+            log("outliner: could not open an undo step:\n" + traceback.format_exc())
+
+    @Slot()
+    def endEdit(self):
+        """The drag on a number field is over: close its undo step."""
+        if self._edit_macro:
+            self._edit_macro = False
+            if self._project is not None:
+                self._guard("end edit", self._project.endUndoMacro)
+
+    @Slot(int, result="QVariantList")
+    def paramChoices(self, rid):
+        """The entries of a dropdown value, for the list a click on it opens."""
+        row = self._prow.get(int(rid))
+        if row is None or row.static.get("editor") != "choice" or not ap_backend._alive(row.params[1]):
+            return []
+        return self._choices(row.id, row.params[1])
+
+    @Slot(int)
+    def toggleParamKey(self, rid):
+        """The keyframe button of a value row: add a keyframe at the current time in every
+        dimension, or remove the one there (ap_backend._set_key). One undo step."""
+        got = self._param_target(rid, "changed")
+        if got is None:
+            return
+        row, L, p = got
+
+        def run():
+            t = self._ptime(p)
+            dims = range(max(1, int(p.numDimensions or 1)))
+            on_key = all(p.getCurve(d).hasKeyFrameAtTime(t) for d in dims)
+            for d in dims:
+                curve = p.getCurve(d)
+                if on_key:
+                    if curve.hasKeyFrameAtTime(t):
+                        ap_backend._with_undo(curve.removeKeyFrame, t)
+                elif not curve.hasKeyFrameAtTime(t):
+                    p.setValue(curve.getValueAtTime(t), t, d, True)
+        self._macro("Keyframe %s" % row.static.get("label", ""), run)
+        self._walk_now.add(L.uid)
+        self._refresh_rows()
+
+    @Slot(int, int)
+    def jumpParamKey(self, rid, direction):
+        """Right / middle click on a value's keyframe button: go to its previous / next
+        keyframe."""
+        row = self._prow.get(int(rid))
+        if row is None:
+            return
+        times = (row.state or {}).get("times") or []
+        if direction < 0:
+            t = max((x for x in times if x < self._time - 1e-6), default=None)
+        else:
+            t = min((x for x in times if x > self._time + 1e-6), default=None)
+        if t is not None:
+            self.setTime(t)
+            self._refresh_rows()
+
+    @Slot(int, result="QVariantMap")
+    def paramTreeStats(self, uid):
+        """How big a layer's parameter tree is and how long a walk takes (used by the tests)."""
+        L = self._by_uid.get(uid)
+        if L is None:
+            return {}
+        t0 = time.perf_counter()
+        keyed = self._any_keys(L.layer)
+        quick = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        self._walk_layer(L)
+        ms = (time.perf_counter() - t0) * 1000.0
+        kinds = {}
+        for n in L.pnodes:
+            kinds[n.kind] = kinds.get(n.kind, 0) + 1
+        return {"nodes": len(L.pnodes), "ms": round(ms, 2), "msAnyKeys": round(quick, 2), "anyKeys": bool(keyed),
+                "keyed": len(L.keyed_params), "kinds": kinds}
 
     def _scope(self, uid):
         """The layer of a row, or every selected layer when that row is part of the selection."""
@@ -2178,6 +3032,7 @@ class Backend(QObject):
             return
         layers = [self._by_uid[u].layer for u in self._sel if u in self._by_uid] if uid in self._sel else [L.layer]
         ap_backend.DRAGGED["layers"] = layers
+        ap_backend.DRAGGED["comp"] = self._comp        # for the Node Graph, which copies them over
         ap_backend.DRAGGED["time"] = time.monotonic()
 
     # ------------------------------------------------------------------ layer presets (Presets panel)
@@ -2506,16 +3361,22 @@ class Backend(QObject):
         part when the strip's layer is selected."""
         if uid not in self._by_uid:
             return
+        self._drop_drag()       # a drag that never reported its end
         scope = self._unlocked(self._scope(uid), "moved or trimmed")
         if self._by_uid[uid] not in scope:
             return
         snap = []
+        # in list order: the multi-edit ratios count the layers from the top row down
+        place = {L.uid: i for i, L in enumerate(self._layers)}
+        scope = sorted(scope, key=lambda L: place.get(L.uid, 0))
         for L in scope:
             self._guard("strip", self._read_strip, L, self._tl)
             off = L.layer.param("time_offset")
             snap.append({"L": L, "offset": float(_val(off, 0.0) or 0.0), "a": L.a, "segs": [list(s) for s in L.segs],
-                         "keys": list(L.local_keys), "in": None, "out": None})
-        self._drag = {"mode": mode, "items": snap, "lead": self._by_uid[uid], "points": self._snap_points(scope)}
+                         "keys": list(L.local_keys), "in": None, "out": None, "ratio": 1.0})
+        self._drag = {"mode": mode, "items": snap, "lead": self._by_uid[uid], "points": self._snap_points(scope),
+                      "dt": 0.0, "snap": 0.0}
+        self._strip_ratios()
         try:
             self._project.beginUndoMacro("Outliner: move layers")
             self._drag["macro"] = True
@@ -2542,6 +3403,7 @@ class Backend(QObject):
         drag = self._drag
         if drag is None:
             return
+        drag["dt"], drag["snap"] = float(dt), float(snap)
         mode = drag["mode"]
         lead = next((it for it in drag["items"] if it["L"] is drag["lead"]), drag["items"][0])
         edges = []
@@ -2557,10 +3419,75 @@ class Backend(QObject):
             self._set_snap(NO_SNAP)
             dt = self._frame(dt)
         for it in drag["items"]:
-            self._guard("strip drag", self._apply_strip, it, mode, dt)
+            # the dragged bar follows the mouse; the others by the multi-edit ratio, to a frame
+            own = dt if (it is lead or mode != "move") else self._frame(dt * it["ratio"])
+            self._guard("strip drag", self._apply_strip, it, mode, own)
         for it in drag["items"]:
             self._guard("strip", self._read_strip, it["L"], self._tl)
         self._refresh_rows()
+
+    def _strip_ratios(self):
+        """Each dragged bar's share of the drag, by the multi-edit mode (only for "move"; a
+        trim moves every bar's end by the same amount, as before)."""
+        drag = self._drag
+        if drag is None:
+            return
+        items = drag["items"]
+        e = next((i for i, it in enumerate(items) if it["L"] is drag["lead"]), 0)
+        for i, it in enumerate(items):
+            it["ratio"] = multi_ratio(self._multi, len(items), e, i) if drag["mode"] == "move" else 1.0
+
+    @Slot()
+    def stripRedo(self):
+        """The multi-edit mode changed during a drag (C, Up / Down): apply the drag again."""
+        if self._drag is not None:
+            self._strip_ratios()
+            self.stripDrag(self._drag["dt"], self._drag["snap"])
+
+    # ------------------------------------------------------------------ slots: multi-edit
+
+    @Slot(str)
+    def setMultiEdit(self, state_json):
+        """The Timeline's multi-edit state (QML reads compositionPanel.multiEditController and
+        hands it over whenever it changes): mode, proportional, multiplier, frequency, seed,
+        signedRange, amplitude."""
+        try:
+            got = json.loads(state_json) if state_json else {}
+        except ValueError:
+            return
+        new = dict(self._multi)
+        for k, default in MULTI_DEFAULT.items():
+            if k in got and got[k] is not None:
+                try:
+                    v = type(default)(got[k]) if not isinstance(default, bool) else bool(got[k])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
+                new[k] = v
+        if new != self._multi:
+            self._multi = new
+            self.multiChanged.emit()
+
+    @Slot(str, "QVariant")
+    def setMultiEditValue(self, name, value):
+        """Set one value of the multi-edit state here (when there is no Timeline to hold it)."""
+        if name in MULTI_DEFAULT:
+            self.setMultiEdit(json.dumps({name: value}))
+
+    @Slot(result="QVariantList")
+    def multiModes(self):
+        """The modes for the Outliner's own dropdown: [{id, label, icon}]."""
+        return [{"id": str(i), "label": MULTI_LABELS.get(m, m), "sep": False, "sub": [],
+                 # Autograph names a "Uniform" icon that its resources do not hold
+                 "icon": ICONS + "Params/MultiEditParams/" + ("MultiEdit" if m == "Uniform" else m),
+                 "checked": i == int(self._multi.get("mode", 0))}
+                for i, m in enumerate(MULTI_MODES)]
+
+    @Slot(int, int, int, result=float)
+    def multiRatio(self, n, e, i):
+        """multi_ratio for the current state (used by the tests)."""
+        return multi_ratio(self._multi, n, e, i)
 
     def _apply_strip(self, it, mode, dt):
         """Apply a drag of dt seconds to one layer's bar: "move" shifts its time offset, the
@@ -2612,67 +3539,166 @@ class Backend(QObject):
     @Slot()
     def stripEnd(self):
         """The drag of a bar is over: close its undo step and read the layers again."""
-        drag, self._drag = self._drag, None
-        self._set_snap(NO_SNAP)
-        if drag is not None and drag.get("macro"):
-            try:
-                self._project.endUndoMacro()
-            except Exception:
-                pass
+        self._drop_drag()
         self._poll()
+
+    def _drop_drag(self):
+        """End the drag of a bar, if there is one: close its undo step and drop the snap mark.
+        Also where a drag ends that cannot report it (the composition was switched or the rows
+        were rebuilt under the mouse)."""
+        drag, self._drag = self._drag, None
+        if drag is None:
+            return
+        self._set_snap(NO_SNAP)
+        if drag.get("macro") and self._project is not None:
+            self._guard("end of a bar's drag", self._project.endUndoMacro)
 
     # ------------------------------------------------------------------ slots: keyframes
 
     @Slot(int, float, float)
     def moveKey(self, rid, old_time, new_time):
         """A keyframe of a key row was dragged from old_time to new_time (comp seconds). When
-        it is one of the selected keyframes, all of them move by the same amount."""
-        rid = int(rid)
-        dt = self._frame(float(new_time)) - float(old_time)
-        if abs(dt) < 1e-9:
-            return
-        dragged = (rid, round(float(old_time), 5))
-        targets = set(self._key_sel) if dragged in self._key_sel else {dragged}
-        rows = {r.id: r for r in self._rows.rows if r.kind == "key"}
-        locked = False
-        moved = set()
-        macro = False
-        try:
-            self._project.beginUndoMacro("Outliner: move keyframes")
-            macro = True
-        except Exception:
-            pass
-        # the far end first, so that a keyframe never lands on one that has yet to move
-        for krid, t in sorted(targets, key=lambda k: k[1], reverse=dt > 0):
-            row = rows.get(krid)
-            if row is None:
+        it is one of the selected keyframes, all of them move, by the multi-edit ratios
+        (_key_plan "drag")."""
+        self.applyKeyPlan("drag", int(rid), float(old_time), float(new_time) - float(old_time))
+
+    def _key_targets(self, kind, rid, t):
+        """The keyframes a gesture moves: [(row id, time, row index, row)], and whether locked
+        layers' keyframes were left out. A keyframe drag moves the selection when the dragged
+        keyframe is part of it (else that one alone); the box always moves the selection."""
+        dragged = (int(rid), round(float(t), 5))
+        if kind == "drag":
+            targets = set(self._key_sel) if dragged in self._key_sel else {dragged}
+        else:
+            targets = set(self._key_sel)
+        rows = {r.id: (i, r) for i, r in enumerate(self._rows.rows) if r.kind in LANE_KINDS}
+        out, locked = [], False
+        for krid, kt in targets:
+            got = rows.get(krid)
+            if got is None:
                 continue
-            L, p = row.params
-            if self._locked(L):
+            if self._locked(got[1].params[0]):
                 locked = True
                 continue
-            scale = L.scale or 1.0
+            out.append((krid, kt, got[0], got[1]))
+        return out, locked
 
-            def run():
-                """Move the keyframe at time t, in every dimension that has one there."""
-                dims = int(getattr(p, "numDimensions", 1) or 1)
-                for d in range(max(1, dims)):
-                    try:
-                        curve = p.getCurve(d)
-                    except Exception:
-                        break
-                    for k in list(curve.getKeyFrames()):
-                        if abs(L.a + scale * float(k.time) - t) < 2e-5:
-                            _move_key(curve, float(k.time), (t + dt - L.a) / scale)
-            self._guard("moveKey", run)
-            moved.add((krid, round(t + dt, 5)))
-        if macro:
-            self._guard("moveKey", self._project.endUndoMacro)
+    def _key_plan(self, kind, rid, t, value):
+        """Where each keyframe of a gesture lands: {(row id, time): new time}, comp seconds.
+
+        "drag": a keyframe at t dragged by value seconds. The others move by the multi-edit
+          ratios: one item per layer when the keyframes are on several layers, else one per row
+          when on several rows of a layer, else they all move together; items in list order.
+        "move": the box dragged by value seconds: all of them by the same amount.
+        "left" / "right": a side of the box dragged to time value: the times are scaled about
+          the other side.
+        Every time is on a frame; on one row two keyframes never meet (they keep at least a
+        frame between them, in their order)."""
+        entries, _locked = self._key_targets(kind, rid, t)
+        plan = {}
+        if not entries:
+            return plan
+        frame = 1.0 / self._fps if self._fps > 0 else 0.01
+        if kind == "drag":
+            t = round(float(t), 5)
+            dt = self._frame(t + float(value)) - t
+            place = {L.uid: i for i, L in enumerate(self._layers)}
+            layers = sorted({row.params[0].uid for _k, _t, _i, row in entries}, key=lambda u: place.get(u, 0))
+            rows = sorted({i for _k, _t, i, _r in entries})
+            if len(layers) > 1:
+                items, item_of = layers, lambda en: en[3].params[0].uid
+            elif len(rows) > 1:
+                items, item_of = rows, lambda en: en[2]
+            else:
+                items, item_of = [0], lambda en: 0
+            lead = next((en for en in entries if en[0] == int(rid) and abs(en[1] - t) < 1e-6), entries[0])
+            e = items.index(item_of(lead))
+            for en in entries:
+                i = items.index(item_of(en))
+                shift = dt if i == e else self._frame(dt * multi_ratio(self._multi, len(items), e, i))
+                plan[(en[0], en[1])] = en[1] + shift
+            return plan
+        if kind == "move":
+            shift = self._frame(float(value))
+            return {(en[0], en[1]): en[1] + shift for en in entries}
+        lo, hi = min(en[1] for en in entries), max(en[1] for en in entries)
+        if hi - lo < 1e-9:
+            return {}
+        if kind == "left":
+            anchor, edge = hi, lo
+            new_edge = min(self._frame(float(value)), hi - frame)
+        else:
+            anchor, edge = lo, hi
+            new_edge = max(self._frame(float(value)), lo + frame)
+        s = (new_edge - anchor) / (edge - anchor)
+        by_row = {}
+        for en in entries:
+            by_row.setdefault(en[0], []).append(en[1])
+        for krid, ts in by_row.items():
+            # from the anchor outwards: each keyframe keeps a frame from the one before it
+            prev = None
+            for kt in sorted(ts, key=lambda x: abs(x - anchor)):
+                new = self._frame(anchor + (kt - anchor) * s)
+                if prev is not None:
+                    new = min(new, prev - frame) if kind == "left" else max(new, prev + frame)
+                plan[(krid, kt)] = new
+                prev = new
+        return plan
+
+    @Slot(str, int, float, float, result=str)
+    def keyPlan(self, kind, rid, t, value):
+        """_key_plan for QML's preview while dragging: JSON [[row id, time, new time]]."""
+        plan = self._guard("key plan", self._key_plan, kind, rid, t, value) or {}
+        return json.dumps([[k[0], k[1], v] for k, v in plan.items()])
+
+    @Slot(str, int, float, float)
+    def applyKeyPlan(self, kind, rid, t, value):
+        """Carry out a keyframe gesture (_key_plan) as one undo step; the moved keyframes stay
+        selected at their new times."""
+        plan = self._guard("key plan", self._key_plan, kind, rid, t, value) or {}
+        _entries, locked = self._key_targets(kind, rid, t)
         if locked:
             self.message.emit("Keyframes of locked layers cannot be moved. Unlock them first.")
-        if dragged in self._key_sel:
-            self._key_sel = moved
+        plan = {k: v for k, v in plan.items() if abs(v - k[1]) > 1e-9}
+        if not plan:
+            return
+        rows = {r.id: r for r in self._rows.rows if r.kind in LANE_KINDS}
+        by_row = {}
+        for (krid, kt), new in plan.items():
+            by_row.setdefault(krid, []).append((kt, new))
+
+        def run():
+            for krid, moves in by_row.items():
+                row = rows.get(krid)
+                if row is None:
+                    continue
+                L, p = row.params
+                scale = L.scale or 1.0
+                # in the direction of the row's moves, the far end first, so that a keyframe
+                # never lands on one that has yet to move
+                forward = sum(new - kt for kt, new in moves) > 0
+                for kt, new in sorted(moves, key=lambda m: m[0], reverse=forward):
+                    self._guard("move keyframe", self._move_keys_at, p, L, scale, kt, new)
+        self._macro("Outliner: move keyframes", run)
+        dragged = (int(rid), round(float(t), 5))
+        if kind != "drag" or dragged in self._key_sel:
+            moved = {k: (k[0], round(v, 5)) for k, v in plan.items()}
+            self._key_sel = {moved.get(k, k) for k in self._key_sel}
         self._refresh_rows()
+
+    @staticmethod
+    def _move_keys_at(p, L, scale, t, new):
+        """Move a Param's keyframe at comp time t to comp time new, in every dimension that
+        has one there."""
+        dims = int(getattr(p, "numDimensions", 1) or 1)
+        for d in range(max(1, dims)):
+            try:
+                curve = p.getCurve(d)
+            except Exception:
+                break
+            for k in list(curve.getKeyFrames()):
+                if abs(L.a + scale * float(k.time) - t) < 2e-5:
+                    _move_key(curve, float(k.time), (new - L.a) / scale)
 
     # ------------------------------------------------------------------ for the test script
 
@@ -2680,6 +3706,15 @@ class Backend(QObject):
     def debugRows(self):
         """A plain snapshot of the rows (used by the tests)."""
         return [dict(r.state, **r.static) for r in self._rows.rows]
+
+    @Slot(bool, result="QVariantMap")
+    def pollStats(self, reset):
+        """How long the polls took since the last reset: count, average and longest in ms (used
+        by the tests)."""
+        n, total, top = self._poll_stats
+        if reset:
+            self._poll_stats = (0, 0.0, 0.0)
+        return {"count": n, "avgMs": round(total / n, 2) if n else 0.0, "maxMs": round(top, 2)}
 
     @Slot()
     def refreshNow(self):

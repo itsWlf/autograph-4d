@@ -1,9 +1,9 @@
 """Panels for Maxon Autograph: Attributes (a replacement for the Inspector), Render Queue
 (an alternative to the Render Manager), Outliner (an alternative to the Timeline), Sources (an
-alternative to the Project panel) and Presets (every saved preset, in folders). A sixth, Tool
-Settings (the viewer's tool options in a panel of their own), is registered only when the
-environment variable AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an
-"Autograph 4D" sub-menu.
+alternative to the Project panel), Presets (every saved preset, in folders) and Node Graph
+(compositing with nodes; Autograph 2027.1 or newer). One more, Tool Settings (the viewer's tool
+options in a panel of their own), is registered only when the environment variable
+AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu.
 
 Autograph runs this file at start-up because it is ``<scripts dir>/autograph_4d/init.py``.
 This file follows three rules, and breaking one crashes Autograph:
@@ -38,7 +38,8 @@ if PLUGIN_DIR not in sys.path:
 # sys.path is shared by every start-up script, so module names carry the "ap_" prefix.
 from ap_log import log  # noqa: E402
 
-ap_backend = ap_native = ap_parent = ap_store = ap_live = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
+ap_backend = ap_native = ap_parent = ap_store = ap_live = ap_takeover = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
+ng_plugin = None
 if SUPPORTED:
     import ap_backend  # noqa: E402
     import ap_live  # noqa: E402
@@ -75,6 +76,29 @@ if SUPPORTED:
     except Exception:
         pp_backend = None
         log("presets: import failed:" + chr(10) + traceback.format_exc())
+
+    # The separate Node Graph plug-in registers the same panel, and its modules have the same
+    # names as ours (ng_*.py). sys.path and sys.modules are shared by all start-up scripts, so
+    # with that one installed none of ours is imported: each plug-in would get the other's.
+    NG_SEPARATE_DIR = os.path.join(os.path.dirname(PLUGIN_DIR), "node_graph")
+    if os.path.isfile(os.path.join(NG_SEPARATE_DIR, "init.py")):
+        log("node graph: the separate Node Graph plug-in is installed too (%s); it is used, and the one "
+            "inside Autograph 4D stays off. Remove that folder to use this one." % NG_SEPARATE_DIR)
+    else:
+        try:    # Node Graph needs calls that came with Autograph 2027.1
+            import ng_plugin  # noqa: E402
+            if not ng_plugin.supported():
+                ng_plugin = None
+                log("node graph: needs Autograph 2027.1 or newer, so there is no Node Graph panel")
+        except Exception:
+            ng_plugin = None
+            log("node graph: import failed:" + chr(10) + traceback.format_exc())
+
+    try:
+        import ap_takeover  # noqa: E402
+    except Exception:
+        ap_takeover = None
+        log("takeover: import failed:" + chr(10) + traceback.format_exc())
 
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
 MENU_TITLE = "Autograph 4D"
@@ -113,6 +137,8 @@ PP_PANEL_ID = "com.wolfnimations.autograph.PresetsPanel"
 PP_PANEL_LABEL = "Presets"
 PP_QML = os.path.join(PLUGIN_DIR, "qml", "Presets.qml")
 PP_ICON = os.path.join(PLUGIN_DIR, "icon_presets.svg")
+
+HOST_QML = os.path.join(PLUGIN_DIR, "qml", "takeover", "Host.qml")
 
 _ERROR_QML = b"""
 import QtQuick
@@ -279,6 +305,30 @@ class PresetsPanel(_Panel):
         return pp_backend.Backend()
 
 
+class NodeGraphPanel(_Panel):
+    """The Node Graph panel (ng_plugin.py, ng_backend.py, qml/nodegraph/Main.qml). Its backend
+    is the one that the new-layer entry and the composition picker use too, so it is not made
+    here; a graph lives in its composition, so nothing goes into the project from here."""
+    NAME, QML = "node graph", ""
+
+    def __init__(self):
+        self.QML = ng_plugin.MAIN_QML
+        super().__init__()
+
+    def new_backend(self):
+        return ng_plugin.backend()
+
+    def createMainItem(self):
+        item = super().createMainItem()
+        try:
+            # The backend looks at the project only while its panel can be seen.
+            if item is not None and item.objectName() == "nodeGraphRoot":
+                self._backend.set_panel_item(item)
+        except Exception:
+            log("node graph: createMainItem failed:" + chr(10) + traceback.format_exc())
+        return item
+
+
 # Everything handed to Autograph must also be referenced from module globals, or Autograph
 # crashes on quit: module-level functions as callbacks (no lambdas), and every panel instance
 # kept in this list.
@@ -322,6 +372,17 @@ def _make_presets_panel():
     panel = PresetsPanel()
     _live_panels.append(panel)
     return panel
+
+
+def _make_node_graph_panel():
+    panel = NodeGraphPanel()
+    _live_panels.append(panel)
+    return panel
+
+
+def _new_node_graph_layer():
+    """Menu entry: ask which composition the new node graph layer is made from."""
+    ng_plugin.ask_for_composition()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -432,14 +493,17 @@ def _nest_panels_menu():
                 helper.setProperty("button", None)
                 return
         helper.setProperty("button", button)
-        QMetaObject.invokeMethod(helper, "nest", Q_ARG("QVariant", ID_PREFIX), Q_ARG("QVariant", MENU_TITLE),
-                                 Q_ARG("QVariant", ID_PREFIX + "menu"))
-        result = str(helper.property("out"))
-        if result.startswith("ERR"):
-            _menu["failed"] = True
-            log("panels menu: %s" % result)
-        elif result != "0":
-            log("panels menu: %s panel(s) moved into \"%s\"" % (result, MENU_TITLE))
+        # The Node Graph panel keeps the id of the plug-in it came from, which begins otherwise.
+        for prefix in [ID_PREFIX] + ([ng_plugin.PANEL_ID] if ng_plugin is not None else []):
+            QMetaObject.invokeMethod(helper, "nest", Q_ARG("QVariant", prefix), Q_ARG("QVariant", MENU_TITLE),
+                                     Q_ARG("QVariant", ID_PREFIX + "menu"))
+            result = str(helper.property("out"))
+            if result.startswith("ERR"):
+                _menu["failed"] = True
+                log("panels menu: %s" % result)
+                break
+            if result != "0":
+                log("panels menu: %s panel(s) moved into \"%s\"" % (result, MENU_TITLE))
     except Exception:
         _menu["failed"] = True
         log("panels menu: failed:" + chr(10) + traceback.format_exc())
@@ -455,16 +519,95 @@ def _start_menu_timer():
     _menu["timer"] = timer
 
 
+# ---------------------------------------------------------------------------------------------
+# Replace mode (ap_takeover.py): Autograph's own Timeline, Inspector, Project panel and Render
+# Manager show the plugin's panels. The table says which panel goes into which native panel.
+def _takeover_panels():
+    """kind of native panel -> what ap_takeover.install needs to show the plugin's panel there
+    (only the panels whose module was imported)."""
+    table = {"inspector": {"name": "attributes", "make": ap_backend.Backend, "qml": MAIN_QML,
+                           "label": PANEL_LABEL, "project": True}}
+    if ol_backend is not None:
+        table["timeline"] = {"name": "outliner", "make": ol_backend.Backend, "qml": OL_QML,
+                             "label": OL_PANEL_LABEL, "project": True}
+    if sp_backend is not None:
+        table["project"] = {"name": "sources", "make": sp_backend.Backend, "qml": SP_QML,
+                            "label": SP_PANEL_LABEL, "project": True}
+    if rq_backend is not None:
+        table["render"] = {"name": "render queue", "make": rq_backend.Backend, "qml": RQ_QML,
+                           "label": RQ_PANEL_LABEL, "project": True}
+    return table
+
+
+def _hosted_backends():
+    """The backends of the panels shown inside Autograph's own (none outside replace mode)."""
+    hub = ap_takeover.hub() if ap_takeover is not None else None
+    return hub.backends() if hub is not None else []
+
+
+def _toggle_takeover():
+    """Menu entry: replace mode on or off, from the next start of Autograph."""
+    try:
+        ap_takeover.toggle_setting()
+    except Exception:
+        log("takeover: toggle failed:" + chr(10) + traceback.format_exc())
+
+
+def _flip(kind):
+    """Menu entries: every replaced panel of the kind flips to the view not chosen last."""
+    try:
+        hub = ap_takeover.hub()
+        if hub is not None:
+            hub.setClassic(kind, not hub.classic(kind))
+    except Exception:
+        log("takeover: flip failed:" + chr(10) + traceback.format_exc())
+
+
+def _flip_timeline():
+    _flip("timeline")
+
+
+def _flip_inspector():
+    _flip("inspector")
+
+
+def _flip_project():
+    _flip("project")
+
+
+def _flip_render():
+    _flip("render")
+
+
+def _on_project_loaded(project):
+    """A project was opened: the hosted panels take their data for it (a panel of the
+    plugin's own gets it from Autograph, through loadFromProject)."""
+    try:
+        hub = ap_takeover.hub() if ap_takeover is not None else None
+        if hub is not None:
+            hub.project_loaded()
+    except Exception:
+        log("takeover: project_loaded failed:" + chr(10) + traceback.format_exc())
+
+
 def _on_project_about_to_close(project):
     """Autograph is about to close the project: every backend drops its layers, Params and other
     Autograph objects now. Using one of them after the project is gone crashes. The layers'
     tree places (ap_parent) belong to that project too."""
+    hub = ap_takeover.hub() if ap_takeover is not None else None
+    if hub is not None:
+        hub.flush()         # the hosted panels' project data, while the project is still there
     ap_parent.clear()
-    for panel in _live_panels:
+    for backend in [panel._backend for panel in _live_panels] + _hosted_backends():
         try:
-            panel._backend.release_handles()
+            backend.release_handles()
         except Exception:
             log("release_handles failed:\n" + traceback.format_exc())
+    if ng_plugin is not None:
+        try:    # its backend is there without a panel too (the new-layer entry, the icons)
+            ng_plugin.project_closing()
+        except Exception:
+            log("node graph: project_closing failed:\n" + traceback.format_exc())
 
 
 def _on_application_closing():
@@ -472,16 +615,41 @@ def _on_application_closing():
     if _menu["timer"] is not None:
         _menu["timer"].stop()
     _menu["button"] = None
-    for panel in _live_panels:
+    hosted = _hosted_backends()
+    hub = ap_takeover.hub() if ap_takeover is not None else None
+    if hub is not None:
+        hub.closing()
+    for backend in [panel._backend for panel in _live_panels] + hosted:
         try:
-            panel._backend.shutdown()
+            backend.shutdown()
         except Exception:
             log("shutdown failed:\n" + traceback.format_exc())
+    if ng_plugin is not None:
+        try:
+            ng_plugin.closing()
+        except Exception:
+            log("node graph: closing failed:\n" + traceback.format_exc())
 
 
 if SUPPORTED:
     Autograph.app.onProjectAboutToClose(_on_project_about_to_close)
     Autograph.app.onApplicationClosing(_on_application_closing)
+    if ng_plugin is not None:
+        Autograph.app.registerMenuItem(_new_node_graph_layer, MENU_TITLE + "/New Node Graph Layer...", ng_plugin.ICON, "")
+    if ap_takeover is not None:
+        # Starts a timer that puts the plugin's panels into Autograph's own once they exist.
+        Autograph.app.onProjectLoaded(_on_project_loaded)
+        _replacing = ap_takeover.install(_takeover_panels(), HOST_QML)
+        Autograph.app.registerMenuItem(_toggle_takeover, MENU_TITLE + "/" + (
+            "Stop Replacing Autograph's Panels (from the next start)" if _replacing
+            else "Replace Autograph's Panels (from the next start)"), "", "")
+        if _replacing:
+            for _kind, _fn, _text in (("timeline", _flip_timeline, "Timeline: Outliner or Autograph's View"),
+                                      ("inspector", _flip_inspector, "Inspector: Attributes or Autograph's View"),
+                                      ("project", _flip_project, "Project Panel: Sources or Autograph's View"),
+                                      ("render", _flip_render, "Render Manager: Render Queue or Autograph's View")):
+                if ap_takeover.store().on(_kind):
+                    Autograph.app.registerMenuItem(_fn, MENU_TITLE + "/" + _text, "", "")
     Autograph.app.registerPanelClass(_make_panel, PANEL_ID, PANEL_LABEL, ICON, True)
     log("registered panel %s from %s (Autograph %s)" % (PANEL_ID, PLUGIN_DIR, Autograph.VERSION_STRING))
     if rq_backend is not None:
@@ -499,6 +667,10 @@ if SUPPORTED:
     if pp_backend is not None:
         Autograph.app.registerPanelClass(_make_presets_panel, PP_PANEL_ID, PP_PANEL_LABEL, PP_ICON, True)
         log("registered panel %s" % PP_PANEL_ID)
+    if ng_plugin is not None:
+        Autograph.app.registerPanelClass(_make_node_graph_panel, ng_plugin.PANEL_ID, ng_plugin.PANEL_LABEL, ng_plugin.ICON, True)
+        ng_plugin.start()       # the new-layer entry, the icons in the Project panel
+        log("registered panel %s" % ng_plugin.PANEL_ID)
     _start_menu_timer()
 else:
     log("Autograph 4D needs Autograph %d or newer; this is %s, so no panel was added." % (MIN_VERSION, getattr(Autograph, "VERSION_STRING", "?")))

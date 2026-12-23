@@ -39,6 +39,7 @@ Item {
     readonly property bool shown: module !== null
 
     signal lost()                           // the Timeline left curve mode on its own
+    signal gained()                         // the Timeline went into curve mode on its own
 
     readonly property int curveType: {
         var t = AppLib.CompositionPanel.CurveEditorModuleType
@@ -171,6 +172,8 @@ Item {
             if (pane.module && !pane.switching && pane.panel.activeModuleType !== pane.curveType) {
                 pane.giveBack()
                 pane.lost()
+            } else if (!pane.module && !pane.switching && !pane.on && pane.panel.activeModuleType === pane.curveType) {
+                pane.gained()
             }
         }
     }
