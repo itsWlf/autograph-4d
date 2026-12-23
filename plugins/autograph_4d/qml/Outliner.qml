@@ -375,6 +375,21 @@ Rectangle {
     property var keyPlanMap: ({})
     property bool stripDragging: false      // a bar is being moved or trimmed
 
+    // Which part of a layer's bar is at x (pixels of the strip side): "" for none, "in" / "out"
+    // for its two ends (a drag there trims), else "move". segs: the row's [[start, end]] in
+    // seconds, as its state gives them.
+    function stripPart(segs, x) {
+        var grip = 7 * root.u
+        for (var i = 0; i < segs.length; ++i) {
+            var a = root.tx(segs[i][0]), b = root.tx(segs[i][1])
+            if (x < a - 2 || x > b + 2)
+                continue
+            if (i === 0 && x <= a + grip && b - a > 2 * grip) return "in"
+            if (i === segs.length - 1 && x >= b - grip && b - a > 2 * grip) return "out"
+            return "move"
+        }
+        return ""
+    }
     function keyGestureBegin(kind, rid, t, value) {
         pushMulti()
         keyGesture = kind
@@ -1313,9 +1328,9 @@ Rectangle {
         // ------------------------------------------------------------ the keyframe selection box
         // As in the Timeline: around the selected keyframes (two or more times), from the
         // earliest to the latest, over their rows. A side dragged scales their times about the
-        // other side; a drag inside that does not start on a keyframe moves them all by the
-        // same amount. backend.keyBox gives the box; its rows are counted (tall / low rows above
-        // its top and bottom), since the heights are this file's.
+        // other side; a drag inside that starts neither on a keyframe nor on a layer's bar
+        // moves them all by the same amount. backend.keyBox gives the box; its rows are counted
+        // (tall / low rows above its top and bottom), since the heights are this file's.
         Item {
             id: boxClip
             x: root.stripX
@@ -1354,7 +1369,9 @@ Rectangle {
                 border.color: root.playheadColor
 
                 // inside: moves them all, unless the press is on a keyframe (that one is then
-                // dragged as usual, by the row below)
+                // dragged as usual, by the row below) or on a layer's bar: the box reaches over
+                // every row from the first selected keyframe's to the last one's, layers' own
+                // rows among them, and a bar there is still moved and trimmed
                 MouseArea {
                     id: boxMove
                     objectName: "olKeyBoxMove"
@@ -1374,6 +1391,10 @@ Rectangle {
                                 mouse.accepted = false          // a keyframe: the row takes it
                                 return
                             }
+                        }
+                        if (it && it.isLayer && root.stripPart(it.st && it.st.segs ? it.st.segs : [], tx) !== "") {
+                            mouse.accepted = false              // a layer's bar: the row takes it
+                            return
                         }
                         root.focusList()
                         px = tx
@@ -2368,17 +2389,7 @@ Rectangle {
                     property bool band: false       // this press is a rectangle selection
 
                     function hit(x) {       // which part of a strip is at x: "", "in", "out" or "move"
-                        var segs = r.isLayer && r.st.segs ? r.st.segs : []
-                        var grip = 7 * root.u
-                        for (var i = 0; i < segs.length; ++i) {
-                            var a = root.tx(segs[i][0]), b = root.tx(segs[i][1])
-                            if (x < a - 2 || x > b + 2)
-                                continue
-                            if (i === 0 && x <= a + grip && b - a > 2 * grip) return "in"
-                            if (i === segs.length - 1 && x >= b - grip && b - a > 2 * grip) return "out"
-                            return "move"
-                        }
-                        return ""
+                        return root.stripPart(r.isLayer && r.st.segs ? r.st.segs : [], x)
                     }
                     cursorShape: {
                         if (!r.isLayer) return Qt.ArrowCursor

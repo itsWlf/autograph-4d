@@ -594,10 +594,22 @@ the box that does not start on a keyframe moves all of them by the same amount (
 not by the ratios); one that starts on a keyframe drags that keyframe as usual. One undo step per
 gesture, locked layers' keyframes are left out with a message, live preview. Not in curve mode.
 
+**The box lies over rows that are not its own.** It reaches from the row of its first keyframe
+to the row of its last one, and with keyframes of two layers selected a layer's own row is
+among them. Its mouse area took every press that was not on a keyframe, so that layer's bar
+could not be moved or trimmed while the box was there. A press on a bar is handed on now
+(`mouse.accepted = false` in `olKeyBoxMove`, as for a keyframe; `root.stripPart(segs, x)` is the
+one hit test for the row's own mouse area and the box). **[tested 2026-12-23: `box_leaves_bars`
+with synthetic mouse events; the same step fails with the hand-over taken out: the box's
+"move" gesture begins and the keyframes go]** Left as it was: a drag on an empty spot inside the
+box moves the keyframes and starts no rectangle, and the box's two sides lie over the outer
+half of its first and last keyframe (a press there scales).
+
 **Tested** by `test_outliner.py` (`s_multi*`, `s_box*`): every mode's ratios on bars against
 the table (the mode set through the Timeline's controller, as the probe did), keyframes across
 layers and across the rows of a layer, the box shown, scaled by each side, moved, squeezed to
-almost nothing, and one synthetic-mouse drag of a side and one inside it. Not tested: the undo
+almost nothing, one synthetic-mouse drag of a side, one inside it, and one on a layer's bar
+inside it. Not tested: the undo
 steps (no API reads the undo stack), C / Up / Down under a real keyboard, the `olMulti` menu by
 a real click.
 

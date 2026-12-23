@@ -30,9 +30,10 @@ Rectangle {
     // (a selected node is lighter, but not while its colour is being picked)
     color: wireGoal ? look.nodeTarget : ownColor !== "" ? (isSelected && !graphView.paint ? Qt.lighter(ownColor, 1.25) : ownColor)
            : isSelected ? look.nodeSelected : look.node
-    border.width: wireGoal || target || chosen || (moves && graphView.targetWire >= 0) ? 2 : 1
+    // (a node that could not be read has a red edge; the panel said why when it found out)
+    border.width: wireGoal || target || chosen || n.broken || (moves && graphView.targetWire >= 0) ? 2 : 1
     border.color: target || (moves && graphView.targetWire >= 0) ? UICore.Theme.mainYellowColor
-                  : wireGoal ? look.accent : isSelected || chosen ? look.nodeEdge : look.nodeBorder
+                  : wireGoal ? look.accent : n.broken ? look.broken : isSelected || chosen ? look.nodeEdge : look.nodeBorder
 
     Look { id: look }
     HoverHandler { onHoveredChanged: node.graphView.hoverNode(node.uid, hovered) }

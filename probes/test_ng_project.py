@@ -500,6 +500,67 @@ def layer_preset():
     check("an output preset is refused", titles() == S["t0"] and not ev.isAccepted(), (ev.isAccepted(), note()))
 
 
+def damaged():
+    """The graph's text can be typed into in the Inspector. Entries that were damaged there (no
+    kind, a kind that is not known, a place that is no number) do not cost the graph: it is
+    shown with all its nodes, and the text is sound again afterwards."""
+    G, R = __import__("ng_graph"), __import__("ng_read")
+    g = graph(); S["titles"] = sorted(n["title"] for n in g["nodes"]); S["wires"] = len(g["wires"])
+    pasted = backend()._pasted.get(g["id"], set())         # (those have a rule of their own after an undo)
+    plain = [n["id"] for n in g["nodes"] if n["kind"] == "layer" and n["id"] not in pasted]
+    if len(plain) < 3:
+        check("damaged entries: three layer nodes to damage", False, plain); return
+    a, b, c = plain[:3]
+    data = G.load(gcomp())
+    del data["nodes"][a]["k"]; data["nodes"][b]["x"] = "left"; data["nodes"][c]["k"] = "banana"
+    G.store(gcomp(), data, False)
+    graph(); settle(300); g = graph()
+    now = {n["id"]: n for n in g["nodes"]}
+    check("damaged entries: every node is still shown", sorted(n["title"] for n in g["nodes"]) == S["titles"] and backend()._failure == "",
+          "%s (were %s), failure %r" % (sorted(n["title"] for n in g["nodes"]), S["titles"], backend()._failure))
+    check("damaged entries: kinds and places are put right", a in now and c in now and now[a]["kind"] == "layer" and now[c]["kind"] == "layer" and now[b]["x"] == 0,
+          [(u, now.get(u, {}).get("kind"), now.get(u, {}).get("x")) for u in (a, b, c)])
+    stored = G.load(gcomp())["nodes"]
+    check("damaged entries: the text is sound again", all(e.get("k") in R.KINDS and isinstance(e.get("x"), (int, float)) for e in stored.values())
+          and {a, b, c} <= set(stored), [(u, stored.get(u)) for u in (a, b, c)])
+    check("damaged entries: the wires are as they were", len(g["wires"]) == S["wires"], "%d (were %d)" % (len(g["wires"]), S["wires"]))
+
+
+def unreadable():
+    """One node that cannot be read (here: its modifiers refuse a question) is shown in its
+    place, marked, without the wires that go into it. The others are as they were, and the
+    panel says so once."""
+    R = __import__("ng_read")
+    g = graph()
+    victim = next((n for n in g["nodes"] if n["kind"] in ("fx", "merge", "adjust") and any(x["to"] == n["id"] for x in g["wires"])), None)
+    if victim is None:
+        check("an unreadable node: a node with a wire into it", False, [(n["title"], n["kind"]) for n in g["nodes"]]); return
+    into = sum(1 for x in g["wires"] if x["to"] == victim["id"])
+    said = []
+    def hear(text, _is_error): said.append(text)
+    K.append(hear); backend().message.connect(hear)
+    real = R.GraphReader.extras
+    def extras(self, uid):
+        if uid == victim["id"]: raise RuntimeError("incompatible effect")
+        return real(self, uid)
+    R.GraphReader.extras = extras
+    try:
+        g2 = graph(); graph(); settle(100)
+    finally:
+        R.GraphReader.extras = real
+    n = next((x for x in g2["nodes"] if x["id"] == victim["id"]), {})
+    check("an unreadable node is shown, and marked", "incompatible effect" in str(n.get("broken")) and n.get("title") == victim["title"]
+          and (n.get("x"), n.get("y")) == (victim["x"], victim["y"]) and len(g2["nodes"]) == len(g["nodes"]) and backend()._failure == "",
+          "%s, %d nodes (were %d), failure %r" % (n, len(g2["nodes"]), len(g["nodes"]), backend()._failure))
+    check("an unreadable node: only the wires into it are missing", not any(x["to"] == victim["id"] for x in g2["wires"])
+          and len(g2["wires"]) == len(g["wires"]) - into, "%d wires (were %d, %d into it)" % (len(g2["wires"]), len(g["wires"]), into))
+    told = [t for t in said if "could not be read" in t]
+    check("an unreadable node: the panel says it once", len(told) == 1 and victim["title"] in told[0], said)
+    backend().message.disconnect(hear)
+    g3 = graph(); n3 = next(x for x in g3["nodes"] if x["id"] == victim["id"])
+    check("an unreadable node: read again when it can be", not n3.get("broken") and len(g3["wires"]) == len(g["wires"]), n3.get("broken"))
+
+
 def draws():
     """A picture of the graph after all of it: Autograph froze before when compositions came to depend on each other."""
     show(gcomp()); settle(800); S["shot"] = shot(os.path.join(OUTD, "viewer_at_the_end.png")); check("Autograph still draws the graph", S["shot"] == "ok", S["shot"])
@@ -511,4 +572,4 @@ sequence(w, [build, 500, open_panel, 1500, to_front, 1200, create, 2500, list_ic
              close_graph_panel, 2000, closed, sources_opens, 3000, sources_opened, 500, drop_from_sources, 500, capture("6_from_sources", True),
              enlarge, 1200, more_layers, 800, drop_layers, 2500, dropped_layers, capture("7_layers"), undo_layers, 1200, undone_layers, 1200, redone_layers,
              drop_layer_on_wire, 2500, dropped_on_wire, capture("8_layer_on_wire"), presets, 3000, presets2, 1200, preset_on_node, 1200, preset_on_board, 1200, preset_on_wire, 1200,
-             gen_preset, 1200, gen_on_node, 1200, layer_preset, 500, capture("9_presets"), small, 1500, draws, capture("10_window", True), summary])
+             gen_preset, 1200, gen_on_node, 1200, layer_preset, 500, capture("9_presets"), damaged, 800, unreadable, 500, small, 1500, draws, capture("10_window", True), summary])

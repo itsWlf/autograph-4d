@@ -610,6 +610,37 @@ def _on_project_about_to_close(project):
             log("node graph: project_closing failed:\n" + traceback.format_exc())
 
 
+def _on_project_closed(project):
+    """The project is closed and empty again (File > New, or just before another one is opened):
+    what a panel kept for the closed project's items by their names is dropped, so that it is
+    not applied to the next project's items of the same names. After the close, not before
+    it: a save that the close asked for has been made by now."""
+    for backend in [panel._backend for panel in _live_panels] + _hosted_backends():
+        forget = getattr(backend, "forget_project", None)
+        if forget is not None:
+            try:
+                forget()
+            except Exception:
+                log("forget_project failed:\n" + traceback.format_exc())
+    try:
+        hub = ap_takeover.hub() if ap_takeover is not None else None
+        if hub is not None:
+            hub.project_closed()
+    except Exception:
+        log("takeover: project_closed failed:" + chr(10) + traceback.format_exc())
+
+
+def _on_project_about_to_load(project):
+    """A project file is about to be opened: the hosted panels write nothing until its data
+    has been given to them (_on_project_loaded)."""
+    try:
+        hub = ap_takeover.hub() if ap_takeover is not None else None
+        if hub is not None:
+            hub.project_loading()
+    except Exception:
+        log("takeover: project_loading failed:" + chr(10) + traceback.format_exc())
+
+
 def _on_application_closing():
     """Autograph is quitting: stop every timer first, then drop the Autograph objects."""
     if _menu["timer"] is not None:
@@ -633,11 +664,13 @@ def _on_application_closing():
 
 if SUPPORTED:
     Autograph.app.onProjectAboutToClose(_on_project_about_to_close)
+    Autograph.app.onProjectClosed(_on_project_closed)
     Autograph.app.onApplicationClosing(_on_application_closing)
     if ng_plugin is not None:
         Autograph.app.registerMenuItem(_new_node_graph_layer, MENU_TITLE + "/New Node Graph Layer...", ng_plugin.ICON, "")
     if ap_takeover is not None:
         # Starts a timer that puts the plugin's panels into Autograph's own once they exist.
+        Autograph.app.onProjectAboutToLoad(_on_project_about_to_load)
         Autograph.app.onProjectLoaded(_on_project_loaded)
         _replacing = ap_takeover.install(_takeover_panels(), HOST_QML)
         Autograph.app.registerMenuItem(_toggle_takeover, MENU_TITLE + "/" + (

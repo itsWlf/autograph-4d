@@ -40,6 +40,18 @@ How an agent can run Python inside Autograph 2027, look at the result, and quit 
   look at the report's time before looking for a crash. A check on something a held mouse does
   by itself (a list that scrolls at its edge) waits for it (`wait_for` in `test_outliner.py`)
   and does not sample after a fixed pause: the pause was too short about one run in three.
+- **Three ways a new test step was wrong while the code was right** (**observed** 2026-12-23,
+  each cost a run of nine minutes). (1) An item found by its `objectName` was another item of
+  the same name: the Outliner's `olName_<uid>` is on a layer's row and on the rows of its
+  values, which carry the layer's uid; look the row up by its id (`row_item`). (2) What was
+  measured could not change: the bar of a layer without a source reaches over the whole
+  composition wherever it is moved to; read the layer's `time_offset`. (3) A helper added to
+  the test had the name of one that was there already (`row_item`), so every older step that
+  used it failed: a second `def` replaces the first without a word. After adding helpers, list
+  the module's function names and look for one that comes twice. And run the new step once
+  **with the fix taken out**: a step that passes either way tests nothing.
+- **`AG_UNTIL=<step>`** (the Outliner test) stops after that step; with `AG_SKIP` for the parts
+  it does not need, a look at one part takes two minutes instead of nine.
 
 ## Run a script in a fresh Autograph: `--exe_script`
 

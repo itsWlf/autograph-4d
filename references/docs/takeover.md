@@ -147,6 +147,31 @@ the project itself is then closed without saving; a project moved or renamed out
 loses its entry. Putting this data into the project file needs a panel of the plugin's own in
 the workspace, or an API for project metadata, which Autograph does not have.
 
+### A project is closed, a new one begins (tested 2026-12-23, 2027.1.0, `probes/probe_newproject.py`)
+
+- **`Project.close()` is File > New**: the same `Project` object is reset to an empty project.
+  The application calls back `onProjectAboutToClose` (the path is still the old one), then
+  `onProjectClosed` (the path is `''`). **`onProjectCreated` does not come**, and neither does
+  `onProjectLoaded`. Opening a file is a close followed by `onProjectAboutToLoad` and, three
+  seconds later for a small project, `onProjectLoaded` (the path is the file's by then).
+  **[tested]**
+- **Unique names repeat between projects**: the first three compositions of any project are
+  `Composition`, `Composition_2`, `Composition_3`. Whatever a panel keeps by unique name
+  therefore fits the next project's items as well. **Observed**: the Sources panel kept the
+  closed project's order of the items, showed the new project's compositions in that order
+  and, at the first Save As, the hub wrote it under the new project's path. The Outliner and
+  the Render Queue drop their project data in `release_handles()`; the Sources backend did
+  not. Now `init.py` hears `onProjectClosed` and calls `forget_project()` on every backend
+  that has one (the Sources backend: order, open folders), for the panels of the plugin's own
+  too. After the close, not before it: a save that the close asked for has been made by then.
+- **Nothing is written between `onProjectAboutToLoad` and `onProjectLoaded`**
+  (`Hub.project_loading` / `project_loaded`). When the load itself is over the path is the new
+  project's, while the panels do not have its data yet: a look of the save timer in that gap
+  would write what they hold over the new project's stored data. Not seen to happen (the
+  callback came in the same moment as `Project.open()` returned); the guard costs nothing.
+  Should `onProjectLoaded` never come, the hub takes the project as loaded after five looks
+  (ten seconds) and logs that.
+
 ## The URL interceptor: works, and must not be written in Python
 
 `QQmlEngine.addUrlInterceptor` is in the bundled PySide6, and

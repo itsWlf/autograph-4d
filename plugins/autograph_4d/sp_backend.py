@@ -377,6 +377,17 @@ class Backend(QObject):
         """Keep the order and the open folders until the items exist (applied in _poll_impl)."""
         self._pending_project = data if isinstance(data, dict) else None
 
+    def forget_project(self):
+        """The project was closed (File > New, or before another one is opened): its order of
+        the items and its open folders are not the next project's. Unique names repeat from
+        one project to the next ("Composition_2"), so an order that stayed would be applied
+        to the new items and saved with them."""
+        self._order = {}
+        self._expanded = set()
+        self._pending_project = None
+        self._kids = None
+        self._py_sig = None
+
     # ------------------------------------------------------------------ the native Project panel
 
     def _guard(self, what, fn, *args):

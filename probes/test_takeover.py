@@ -541,11 +541,98 @@ def s_reopened_check():
     capture("5_reopened.png")
 
 
+def _sources():
+    sp = hub().backend("project")
+    sp.refreshNow()
+    return sp
+
+
+def _source_names(sp):
+    return [(r.get("state") or {}).get("name") for r in sp.debugRows()]
+
+
+def _stored_projects():
+    import ap_takeover
+    try:
+        with open(ap_takeover.store().projects_file, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        return {"error": repr(e)}
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.normpath(path))
+
+
+def s_new1():
+    """File > New in replace mode (Project.close: the project is empty again). What the Sources
+    panel kept for the closed project, its own order of the items, must not come along: the
+    items of the next project have the same unique names."""
+    for name in ("N1", "N2"):
+        comp = S["proj"].createComposition(None, True)
+        comp.setDisplayName(name)
+        K.append(comp)
+
+
+def s_new2():
+    sp = _sources()
+    names = _source_names(sp)
+    uid = {(r.get("state") or {}).get("name"): r["uid"] for r in sp.debugRows()}
+    sp.dropItems(uid.get("N2", -1), uid.get(names[0], -1), "before")      # the newest item to the top
+    sp.refreshNow()
+    S["order_a"] = _source_names(sp)
+    check("sources_own_order", S["order_a"][:1] == ["N2"] and S["order_a"] != names, "%s -> %s" % (names, S["order_a"]))
+    S["proj"].save(S["path"], False)
+
+
+def s_new3():
+    per = _stored_projects().get(_path_key(S["path"])) or {}
+    S["stored_a"] = (per.get("project") or {}).get("order")
+    check("order_stored", bool(S["stored_a"]), str(per.get("project")))
+    S["proj"].close(False)
+
+
+def s_new4():
+    sp = _sources()
+    check("new_project_forgets_order", sp.save_project().get("order") == {} and hub()._project_key == "",
+          "order %s, key %r" % (sp.save_project().get("order"), hub()._project_key))
+    for name in ("X1", "X2", "X3"):
+        comp = Autograph.app.getActiveProject().createComposition(None, True)
+        comp.setDisplayName(name)
+        K.append(comp)
+
+
+def s_new5():
+    sp = _sources()
+    check("new_project_own_order", _source_names(sp) == ["X1", "X2", "X3"], str(_source_names(sp)))
+    S["path_b"] = os.path.join(PROJ_DIR, "takeover_new.agp")
+    Autograph.app.getActiveProject().save(S["path_b"], False)
+
+
+def s_new6():
+    stored = _stored_projects()
+    a = ((stored.get(_path_key(S["path"])) or {}).get("project") or {}).get("order")
+    b = ((stored.get(_path_key(S["path_b"])) or {}).get("project") or {}).get("order")
+    check("old_project_data_kept", a == S["stored_a"], "%s (was %s)" % (a, S["stored_a"]))
+    check("new_project_data_clean", b is not None and b != S["stored_a"] and not any(b.values()), "stored for the new project: %s" % b)
+    proj = Autograph.app.getActiveProject()
+    proj.close(False)
+    proj.open(S["path"])
+
+
+def s_new7():
+    sp = _sources()
+    check("reopened_project_order", _source_names(sp) == S["order_a"], "%s (was %s)" % (_source_names(sp), S["order_a"]))
+    check("load_announced", hub()._loading is False and hub()._project_key == _path_key(S["path"]),
+          "loading %s, key %r" % (hub()._loading, hub()._project_key))
+
+
 STEPS = [(s_hosts, 6000), (s_scene, 500), (s_panels_work, 1500), (s_selection, 1200), (s_scan_cost, 300), (s_classic, 300),
          (s_classic_check, 700), (s_flip_check, 700), (s_back_check, 700), (s_store, 300), (s_store_check, 5000),
          (s_second_timeline, 300), (s_second_check, 3500), (s_inspector_button, 500), (s_inspector_check, 1200),
          (s_graph_button, 500), (s_graph_check, 1500), (s_graph_back_check, 1500),
-         (s_close_panel, 300), (s_after_close, 1500), (s_after_close, 1500), (s_after_close, 1500), (s_closed_check, 3000), (s_reopened_check, 3000)]
+         (s_close_panel, 300), (s_after_close, 1500), (s_after_close, 1500), (s_after_close, 1500), (s_closed_check, 3000), (s_reopened_check, 3000),
+         (s_new1, 500), (s_new2, 1500), (s_new3, 3500), (s_new4, 2500), (s_new5, 2500), (s_new6, 3500), (s_new7, 5000)]
 
 
 SKIP = [x for x in os.environ.get("AG_SKIP", "").split(",") if x]     # steps to leave out (to find which one matters)

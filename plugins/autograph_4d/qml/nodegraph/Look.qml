@@ -41,10 +41,12 @@ QtObject {
     readonly property color flaskHover: "#6a6a6a"
     readonly property color flaskBorder: "#a8a8a8"
     readonly property color dim: "#9a9a9a"
+    readonly property color broken: "#e05555"           // the edge of a node that could not be read
     readonly property string icons: "image://plugin-res/com.leftangle.AppLib/Icons/"
     // Autograph's icons and the plug-in's own are drawn in one colour, `ink`; others keep theirs.
     function tint(url, ink) {
         url = "" + url
-        return url.indexOf("image://") === 0 || url.indexOf("/node_graph/") > 0 ? ink : "transparent"
+        return url.indexOf("image://") === 0 || url.indexOf("/icons/ng_") > 0 || url.indexOf("/icon_node_graph.svg") > 0
+               ? ink : "transparent"
     }
 }

@@ -960,13 +960,6 @@ def s_cap_layer_list():
     _close_popups()
 
 
-def _close_popups():
-    root = find(object_name="attributesPanelRoot")
-    for child in root.findChildren(QObject):
-        if child.metaObject().indexOfMethod("close()") >= 0 and child.metaObject().className().startswith(("EffectPopup", "Popup")):
-            QMetaObject.invokeMethod(child, "close")
-
-
 def s_parenting():
     from PySide6.QtCore import Q_ARG
     # Reset Parent / New Parent in the Parenting group (Position tab). Three fresh 2D layers:

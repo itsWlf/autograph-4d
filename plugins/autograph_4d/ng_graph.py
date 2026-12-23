@@ -11,6 +11,7 @@ Objects of Autograph are not kept between calls, because they go stale after str
 layers are looked up again by their unique name, which is the node's id.
 """
 import json
+import math
 import os
 
 import Autograph
@@ -173,9 +174,24 @@ def is_graph(comp):
     return data_param(comp) is not None
 
 
+def _sound(e):
+    """Whether a node's entry can be used. Everything that reads a graph takes an entry's kind
+    and place for granted, so what the text does not give (it can be typed into in the
+    Inspector) is settled here: a place that is no number becomes 0; an entry without a kind
+    is none (its layer is then a layer made in the Timeline, which Graph.heal() takes in again)."""
+    if not isinstance(e, dict) or not isinstance(e.get("k"), str):
+        return False
+    for axis in ("x", "y"):
+        v = e.get(axis)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            e[axis] = 0
+    return True
+
+
 def load(comp):
     """The graph's data, or None when ``comp`` is no graph, or one that a newer version made, or
-    its text is damaged (the user can type into it in the Inspector)."""
+    its text is damaged (the user can type into it in the Inspector). Node entries that are
+    damaged are left out or put right (_sound), so that one of them does not cost the graph."""
     p = data_param(comp)
     try:
         d = json.loads(p.getValues(0.0)[0]) if p is not None else None
@@ -185,6 +201,8 @@ def load(comp):
         return None
     if d["v"] > VERSION:
         return None
+    for uid in [u for u, e in d["nodes"].items() if not _sound(e)]:
+        del d["nodes"][uid]
     if d["v"] == 1:             # from left to right
         for e in d["nodes"].values():
             e["x"], e["y"] = round(-e["y"] * 190 / 110), round(e["x"] * 80 / 190)

@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Force $store | Out-Null
 $env:AG4D_TAKEOVER = "1"
 $env:AG4D_TAKEOVER_DIR = $store
 try {
-    & (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_takeover.py -Install autograph_4d -TimeoutSec 200
+    & (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script probes\test_takeover.py -Install autograph_4d -TimeoutSec 300
 }
 finally {
     Remove-Item Env:AG4D_TAKEOVER -ErrorAction SilentlyContinue

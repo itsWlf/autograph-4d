@@ -55,6 +55,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "Autograph-%s-takeover.json" % _PLUGIN)
 PROJECTS_FILE = os.path.join(DATA_DIR, "Autograph-%s-takeover-projects.json" % _PLUGIN)
 PROJECTS_KEPT = 300         # project files whose panel data is remembered
 SAVE_EVERY_MS = 2000
+LOAD_GRACE_TICKS = 5        # looks (of SAVE_EVERY_MS) to wait for onProjectLoaded after a load is over
 SCAN_FAST_MS = 100          # while Autograph starts: a native panel is covered as it appears
 SCAN_SLOW_MS = 1000         # afterwards: a panel the user opens is covered within a second
 SCAN_FAST_RUNS = 150        # fast scans after the first one that found a window (15 s)
@@ -260,6 +261,8 @@ class Hub(QObject):
         self._closing = False
         self._failed = False
         self._project_key = None
+        self._loading = False       # a project file is being opened and project_loaded() has not come yet
+        self._loading_ticks = 0     # looks of _tick since then with the load itself over
         self._fast_left = None      # fast scans left; None until a window was seen
         self._timer = QTimer(self)
         self._timer.setInterval(SAVE_EVERY_MS)
@@ -563,9 +566,26 @@ class Hub(QObject):
         entry["backend"].load_project(data if isinstance(data, dict) else None)
         entry["project"] = _dump(entry["backend"].save_project())
 
+    def project_loading(self):
+        """A project file is about to be opened. Until project_loaded() nothing is written: as
+        soon as the load is over the path is the new project's, while the panels do not have
+        its data yet, and what they hold would be written over it."""
+        self._loading, self._loading_ticks = True, 0
+
+    def project_closed(self):
+        """The project was closed and is empty again (File > New, or just before another one is
+        opened), and the backends have dropped what they kept for it. What they hold now
+        belongs to a project without a file: the starting point for what changes in it."""
+        self._loading = False
+        self._project_key = ""
+        for entry in self._hosted:
+            if self._panels[entry["kind"]]["project"]:
+                entry["project"] = _dump(_call(entry["backend"].save_project))
+
     def project_loaded(self):
         """A project was opened: every hosted panel that keeps data in projects takes its own
         (a kind's further panels take what its main one got)."""
+        self._loading = False
         self._project_key = self._key()
         for kind in KINDS:
             entries = self._of_kind(kind)
@@ -612,6 +632,14 @@ class Hub(QObject):
             project = Autograph.app.getActiveProject()
             if project is None or project.isClosingProject() or project.loadingSerialization:
                 return
+            if self._loading:
+                # The load is over and project_loaded() has not come. Should it never come, the
+                # panels take the project's data now: without that nothing would be kept again.
+                self._loading_ticks += 1
+                if self._loading_ticks < LOAD_GRACE_TICKS:
+                    return
+                log("takeover: no word that the project was loaded; its data is taken now")
+                self.project_loaded()
             self._drop_dead_hosts()
             for entry in list(self._hosted):
                 self._save(entry)

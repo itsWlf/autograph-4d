@@ -207,27 +207,43 @@ that they can still be compared with it file by file.
 
 ## Found and left (decide before a next pass)
 
-1. **Replace mode: File > New keeps the last project's data in the hosted panels.** The hub
-   hears `onProjectLoaded` only; a new project is probably announced by `onProjectCreated`
-   (which also comes before a load). The Sources order of the closed project would then be
-   saved under the new project's path at its first Save As. Untested either way.
-2. **Replace mode: `_save` can write one project's data under another's path** when the timer
-   runs between the end of a load and `onProjectLoaded` (`key != self._project_key and data`,
-   meant for Save As). A race by reading only.
-3. Replace mode: one exception in `_scan` switches hosting off for the session; the changes
-   of the last two seconds may be lost when a project closes (`_key()` is None once the
-   project says it is closing); a second panel promoted to main may write older data.
-4. **Outliner: the keyframe box takes every press inside it** that is not on a keyframe, so a
-   layer's bar between two selected rows cannot be dragged and no rectangle starts there. Not
-   compared with the native Timeline.
+Three of the findings were fixed the same day, at the user's word; they are listed first, with
+what the look into each showed.
+
+1. **Fixed: replace mode after File > New.** A probe showed what happens: `Project.close()`
+   resets the same project object and calls back `onProjectAboutToClose` and
+   `onProjectClosed`, never `onProjectCreated` or `onProjectLoaded`. The Outliner and the
+   Render Queue drop their project data when the project closes; **the Sources backend kept
+   its order of the items**, and since unique names repeat between projects it was applied to
+   the new project's items and written under the new path at Save As. The panel of the
+   plugin's own keeps its order the same way. `sp_backend.forget_project()`, called by
+   `init.py` from `onProjectClosed`. (takeover.md "A project is closed, a new one begins",
+   sources-panel.md, last section; `test_takeover.py` `s_new1` to `s_new7`,
+   `test_sources.py` `order_dropped_with_the_project`.)
+2. **Guarded: replace mode writing one project's data under another's path** between the end
+   of a load and `onProjectLoaded`. Not seen to happen (the callback came in the moment
+   `Project.open()` returned); the hub writes nothing between `onProjectAboutToLoad` and
+   `onProjectLoaded` now, and takes the project as loaded after ten seconds without word.
+3. Replace mode, still open: one exception in `_scan` switches hosting off for the session; a
+   second panel promoted to main may write older data. (Disproved by the same probe: "the
+   changes of the last two seconds are lost at a close". Inside `onProjectAboutToClose` the
+   project still has its path and does not say that it is closing.)
+4. **Fixed: the keyframe box took a press on a layer's bar.** It is handed on to the row now
+   (outliner.md "The box lies over rows that are not its own"; `box_leaves_bars`, which fails
+   with the fix taken out). Left as designed: a drag on an empty spot inside the box moves
+   the keyframes and starts no rectangle; the box's sides lie over the outer half of its
+   first and last keyframe.
 5. Outliner: scaling the box can land a key on an unselected one (what `_move_key` does then
    is unknown); a locked layer's key as the dragged one makes the others move around the wrong
    lead; a slot called for a layer removed between two polls raises un-logged (as every older
    slot of that file does).
-6. **Node Graph: `ng_read.read()` is not fail-soft per node.** A node entry without `k` / `x` /
-   `y` (text edited by hand), or a node layer without a `source` Param, fails the whole look
-   every three seconds. Skipping a node leaves wires that point at nothing, so the fix belongs
-   in the reader and the QML together.
+6. **Fixed: one node that cannot be read no longer costs the graph.** Damaged entries of the
+   graph's text are left out or put right when it is read, and a node that raises while it is
+   looked at is shown in its place, marked, without the wires into it (node-graph.md "Changes
+   that are made outside the panel", last two points; `damaged` and `unreadable` in
+   `test_ng_project.py`). Still not soft: edits of such a node, and what edits ask about the
+   whole graph (`readers`, `border`). Found on the way: the graph's own icons had lost their
+   ink colour in the move (`Look.tint` named the old plug-in's folder).
 7. Node Graph: `ng_folder._plug_feed` calls `unshare` unguarded where `ng_wires.unshare`
    expects it to raise; `ng_folder.drop()` gives the same folder dropped twice one feed (healed
    later, outside undo); `ng_folder.release()` drops the note that `sync()` returns.

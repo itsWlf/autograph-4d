@@ -13,6 +13,8 @@ GraphReader changes nothing; Graph in ng_nodes.py builds on it.
 import functools
 import heapq
 
+import Autograph
+
 import ng_graph as G
 import ng_wires as W
 from ng_graph import GraphError, value
@@ -22,6 +24,7 @@ MODE_NAMES = {"SourceOver": "Normal", "DestinationIn": "Mask", "DestinationOut":
 
 LAYER, FX, MERGED, ADJUST, TRANSFORM = "layer", "fx", "merge", "adjust", "transform"
 FOLDER, INPUT, OUTPUT, HIDDEN = "folder", "input", "output", "hidden"
+KINDS = (LAYER, FX, MERGED, ADJUST, TRANSFORM, FOLDER, INPUT, OUTPUT, HIDDEN)
 
 SOURCES = (LAYER, INPUT)                # these take no pictures
 PASSIVE = (FX, ADJUST, TRANSFORM)       # hidden, these let the picture through instead of showing nothing
@@ -95,6 +98,13 @@ class GraphReader:
             raise GraphError("This composition holds no node graph that this version of the plug-in can read.")
         self.nodes = self.data["nodes"]
         self._looked = None             # {("own" or "in", id): Parts} while a method is looking()
+        self.broken = {}                # {id: why} of nodes that could not be looked at (see _any, read)
+        # A node is a 2D layer of a kind that is known. An entry that says otherwise (the text was
+        # changed by hand) is none: such a layer has no picture Param to read. Graph.store()
+        # then writes the data without it.
+        no_nodes = {l.getUniqueName() for l in comp.getLayers() if not isinstance(l, Autograph.Layer2D)}
+        for uid in [u for u, e in self.nodes.items() if e["k"] not in KINDS or u in no_nodes]:
+            del self.nodes[uid]
         if self.data.pop("v2", None):
             for uid, e in self.nodes.items():       # the first version called a merge an effect
                 if e["k"] == FX and self.has(uid) and not self.user_mods(uid):
@@ -333,7 +343,14 @@ class GraphReader:
         now = [l.getUniqueName() for l in self.comp.getLayers()]
         nodes = [u for u in now if self.kind(u) != HIDDEN]
         place = {u: i for i, u in enumerate(nodes)}
-        waits = {u: {s for _k, s in self.feeds(u)} for u in nodes}
+
+        def needs(u):
+            try:
+                return {s for _k, s in self.feeds(u)}
+            except Exception as e:      # a node that cannot be looked at waits for nothing (see _any)
+                self._note_broken(u, e)
+                return set()
+        waits = {u: needs(u) for u in nodes}
         ready, order = [place[u] for u in nodes if not waits[u]], []
         while ready:                        # the lowest first, so that as little as possible moves
             u = nodes[heapq.heappop(ready)]
@@ -398,11 +415,26 @@ class GraphReader:
         self.note_deleted()
         if self.strangers() or self.data.get("out", "") != out or any(u != out and self.visible(u) for u in outs):
             return True
-        if any(self.right_kind(u) != self.kind(u) for u in self.ids()):
+        if self._any(lambda u: self.right_kind(u) != self.kind(u)):
             return True
         if self.layer_order() != [l.getUniqueName() for l in self.comp.getLayers()]:
             return True
-        return bool(W.revived(self.comp)) or any(self.uneven(u) or self.dead(u) or self.parted(u) for u in self.ids())
+        return bool(W.revived(self.comp)) or self._any(lambda u: self.uneven(u) or self.dead(u) or self.parted(u))
+
+    def _any(self, test):
+        """Whether ``test`` holds for one of the nodes. A node that cannot be looked at (an effect
+        that refuses a question) is passed over and noted in ``broken``: it must not keep the
+        others from being shown and put right."""
+        for u in self.ids():
+            try:
+                if test(u):
+                    return True
+            except Exception as e:
+                self._note_broken(u, e)
+        return False
+
+    def _note_broken(self, uid, error):
+        self.broken.setdefault(uid, "%s: %s" % (type(error).__name__, error))
 
     def right_kind(self, uid):
         """What a node is by what its layer shows now: a layer that shows the inside of a folder is a
@@ -462,29 +494,58 @@ class GraphReader:
     @looking
     def read(self, uses=None):
         """{"nodes": [...], "wires": [...]}. The ``key`` of a wire is what Graph.unplug() takes.
-        ``uses``: {folder: how many nodes show it}, as ng_folder.count() gives it."""
+        ``uses``: {folder: how many nodes show it}, as ng_folder.count() gives it. A node that
+        cannot be looked at is there all the same, with ``broken`` saying why and without the
+        wires that go into it (those that leave it are found at the nodes they go to)."""
         nodes, wires, out = [], [], self.out()
         for uid in self.ids():
-            e, kind, mods = self.nodes[uid], self.kind(uid), self.user_mods(uid)
-            pictures, extras, links, shared = self.pictures(uid), [], self.links(uid), self.shared(uid)
-            wires += [{"from": s, "to": uid, "key": str(i), "port": i, "data": False} for i, (s, _m) in enumerate(pictures)]
-            for n, (key, label, p) in enumerate(self.extras(uid)):
-                extras.append({"key": key, "label": label})
-                src = self.uid_of(W.linked(p))
-                if src:
-                    wires.append({"from": src, "to": uid, "key": key, "port": n, "data": False})
-            wires += [{"from": s, "to": uid, "key": k, "port": 0, "data": True} for k, s in links]
-            cls, item = self.picture_kind(uid) if kind == LAYER else (mods[0][1].getClassID() if kind == FX and mods else "", "")
-            node = {"id": uid, "kind": kind, "title": self.title(uid), "cls": cls, "item": item,
-                    "x": e["x"], "y": e["y"], "color": e.get("color", ""), "open": bool(e.get("open")),
-                    "top": kind not in SOURCES, "pictures": [self._describe_picture(*p) for p in pictures], "extras": extras,
-                    "off": self.hidden(uid), "fx": self.fx_on(uid), "solo": kind != OUTPUT and self.visible(uid), "active": uid == out,
-                    "mods": [{"name": m.getUniqueName(), "label": m.getDisplayName(), "cls": m.getClassID(),
-                              "on": bool(value(m, "enabled", True)), "shared": m.getUniqueName() in shared} for _i, m in mods]}
-            if kind == FOLDER:
-                comp = inner(self.layer(uid))
-                name = comp.getProjectItem().getUniqueName() if comp is not None else ""
-                node.update(folder=name, links=(uses or {}).get(name, 0),
-                            title=comp.getProjectItem().getDisplayName() if comp is not None else "Missing Folder")
+            try:
+                node, own = self._read_node(uid, out, uses)
+                if uid in self.broken:          # ails() could not look at it
+                    node["broken"] = self.broken[uid]
+            except Exception as e:
+                self._note_broken(uid, e)
+                node, own = self._unread_node(uid), []
             nodes.append(node)
+            wires += own
         return {"nodes": nodes, "wires": wires}
+
+    def _read_node(self, uid, out, uses):
+        """(the node as read() gives it, the wires that go into it)."""
+        e, kind, mods = self.nodes[uid], self.kind(uid), self.user_mods(uid)
+        pictures, extras, links, shared = self.pictures(uid), [], self.links(uid), self.shared(uid)
+        wires = [{"from": s, "to": uid, "key": str(i), "port": i, "data": False} for i, (s, _m) in enumerate(pictures)]
+        for n, (key, label, p) in enumerate(self.extras(uid)):
+            extras.append({"key": key, "label": label})
+            src = self.uid_of(W.linked(p))
+            if src:
+                wires.append({"from": src, "to": uid, "key": key, "port": n, "data": False})
+        wires += [{"from": s, "to": uid, "key": k, "port": 0, "data": True} for k, s in links]
+        cls, item = self.picture_kind(uid) if kind == LAYER else (mods[0][1].getClassID() if kind == FX and mods else "", "")
+        node = {"id": uid, "kind": kind, "title": self.title(uid), "cls": cls, "item": item,
+                "x": e["x"], "y": e["y"], "color": e.get("color", ""), "open": bool(e.get("open")),
+                "top": kind not in SOURCES, "pictures": [self._describe_picture(*p) for p in pictures], "extras": extras,
+                "off": self.hidden(uid), "fx": self.fx_on(uid), "solo": kind != OUTPUT and self.visible(uid), "active": uid == out,
+                "mods": [{"name": m.getUniqueName(), "label": m.getDisplayName(), "cls": m.getClassID(),
+                          "on": bool(value(m, "enabled", True)), "shared": m.getUniqueName() in shared} for _i, m in mods]}
+        if kind == FOLDER:
+            comp = inner(self.layer(uid))
+            name = comp.getProjectItem().getUniqueName() if comp is not None else ""
+            node.update(folder=name, links=(uses or {}).get(name, 0),
+                        title=comp.getProjectItem().getDisplayName() if comp is not None else "Missing Folder")
+        return node, wires
+
+    def _unread_node(self, uid):
+        """A node that could not be looked at, as the panel shows it: in its place, with nothing
+        on it."""
+        e, kind = self.nodes[uid], self.kind(uid)
+        try:
+            title = self.title(uid)
+        except Exception:
+            title = uid
+        node = {"id": uid, "kind": kind, "title": title, "cls": "", "item": "", "x": e["x"], "y": e["y"],
+                "color": e.get("color", ""), "open": False, "top": kind not in SOURCES, "pictures": [], "extras": [],
+                "off": False, "fx": False, "solo": False, "active": False, "mods": [], "broken": self.broken[uid]}
+        if kind == FOLDER:
+            node.update(folder="", links=0)
+        return node

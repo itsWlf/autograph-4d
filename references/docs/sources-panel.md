@@ -350,3 +350,20 @@ A double click on a graph or a node folder (`openItem`) calls `ng_plugin.open_gr
 the Timeline alone; it falls back to opening the composition when there is no Node Graph panel
 (Autograph 2027.0). A drag out of the panel onto a graph needed nothing new: the graph reads the
 drag's data with `names_for_drag`. More in [node-graph.md](node-graph.md) "Inside Autograph 4D".
+
+## The order belongs to one project (2026-12-23, Autograph 2027.1, **tested**)
+
+The panel's own order of the items and its open folders are kept by the items' unique names
+(`_order`, `_expanded`). **Unique names repeat between projects**: the first compositions of
+any project are `Composition`, `Composition_2`, `Composition_3`. `Project.close()` (File > New)
+resets the same project object, and `load_project(None)`, which a project without data gives,
+changes nothing. So the order of the closed project stayed and was applied to the new project's
+items of the same names: three new compositions came out in the old project's order, and that
+order was saved with the new project (**observed** in replace mode, `probes/probe_newproject.py`;
+the panel of the plugin's own keeps its order the same way). `Backend.forget_project()` drops
+both; `init.py` calls it from `onProjectClosed`, which comes after the close (and after a save
+that the close asked for), not from `release_handles()`, which the poll also calls when it
+finds no project. A backend that keeps something by unique name across a project's close needs
+the same. Tested in replace mode by `test_takeover.py` (`s_new1` to `s_new7`: the order is
+dropped, the new project has its own, the old project's stored data stays and comes back when
+it is opened again). More in [takeover.md](takeover.md) "A project is closed, a new one begins".

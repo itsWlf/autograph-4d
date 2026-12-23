@@ -72,6 +72,7 @@ class Backend(QObject):
         self._seen = {}                 # {graph: ids of its nodes at the last look}
         self._folder_nodes = None       # what _survey() found at the last look
         self._hopeless = ""             # a graph that Graph.heal() could not put right
+        self._broken = set()            # (graph, node, why) of the nodes that the user was told could not be read
         self._failure = ""              # why the last look failed
         self._followed = None           # what the Timeline showed at the last look
         self._panel_item = None
@@ -152,6 +153,7 @@ class Backend(QObject):
         self._followed = self._folder_nodes = None
         self._after.stop()              # a drop that waits would land in the next project
         self._jobs = []
+        self._broken = set()
         self._set_clip("", None)
         G.release()
         W.release()
@@ -297,6 +299,7 @@ class Backend(QObject):
                 self._hopeless = json.dumps(data) if ails else ""
                 self._soon.start()              # new folder nodes are not in the survey yet
             self._seen[me] = {n["id"] for n in data["nodes"]}
+            self._tell_broken(me, data["nodes"])
             ng_icons.add_to(data["nodes"])
             data["id"] = me
             data["path"] = [{"label": by_name[u][0].getDisplayName(), "folder": by_name[u][2]} for u in self._path]
@@ -304,6 +307,17 @@ class Backend(QObject):
         if text != self._graph:
             self._graph = text
             self.graphChanged.emit()
+
+    def _tell_broken(self, graph, nodes):
+        """Say once which nodes of the shown graph could not be read (GraphReader.read() gives
+        them without the wires that go into them), and again when the reason changes."""
+        now = {(graph, n["id"], n["broken"]) for n in nodes if n.get("broken")}
+        titles = {n["id"]: n["title"] for n in nodes}
+        for _graph, uid, why in sorted(now - self._broken):
+            log("the node %s (%s) could not be read: %s" % (titles[uid], uid, why))
+            self.message.emit("The node %s could not be read. It is shown without the wires that go into it. (%s)"
+                              % (titles[uid], why), True)
+        self._broken = {b for b in self._broken if b[0] != graph} | now
 
     # -------------------------------------------------------------- making and choosing graphs
 

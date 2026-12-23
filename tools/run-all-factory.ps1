@@ -158,8 +158,14 @@ try {
             foreach ($p in $pairs) { Get-ChildItem -LiteralPath $p[1] -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force }
             $started = Get-Date
             if ($t -eq "script") {
-                & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script $Script -Install autograph_4d -TimeoutSec $TimeoutSec 2>&1 |
-                    Where-Object { $_ -match "Exit:|ran for|Timed out" }
+                $said = @(& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "run-in-autograph.ps1") -Script $Script -Install autograph_4d -TimeoutSec $TimeoutSec 2>&1)
+                if ($said -match "ran for") { $said | Where-Object { $_ -match "Exit:|ran for|Timed out" } }
+                else {
+                    # Autograph was not started (it refused, or the launcher broke off): all it said
+                    "the script did not run:"
+                    $said | ForEach-Object { "   $_" }
+                    $code = 1
+                }
                 continue
             }
             $log = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "test-$t.ps1") 2>&1

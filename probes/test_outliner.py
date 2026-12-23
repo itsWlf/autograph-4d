@@ -1427,6 +1427,64 @@ def s_box4():
           "before %s after %s" % (before, after))
 
 
+def s_box5():
+    """A layer's bar that lies inside the box is still the bar. The box reaches over every row
+    from its first keyframe's to its last one's, and with keyframes of two layers selected a
+    layer's own row is among them: a press on its bar moves that layer, not the keyframes."""
+    rs = rows()
+    keyed = [(i, r) for i, r in enumerate(rs) if r["kind"] == "key" and r.get("times")]
+    pair = next(((a, b) for i, a in keyed for j, b in keyed if j > i and a["uid"] != b["uid"]
+                 and any(x["kind"] == "layer" and x["uid"] == b["uid"] for x in rs[i + 1:j])
+                 and abs(min(a["times"]) - max(b["times"])) > 0.5), None)
+    if pair is None:
+        check("box_leaves_bars", False, "no two keyed rows of two layers with different times: %s" % [(r["label"], r["times"]) for _i, r in keyed])
+        return
+    a, b = pair
+    ta, tb = min(a["times"]), max(b["times"])
+    call("marqueeBegin", False)
+    call("marqueeSelect", [], json.dumps([[a["id"], [ta]], [b["id"], [tb]]]))
+    call("marqueeEnd")
+    refresh()
+    for _ in range(4):
+        QCoreApplication.processEvents()
+    root, box = find(object_name=ROOT_NAME), find(object_name="olKeyBox")
+    # the layer's own row, by its id: the names inside a row ("olName_<uid>" and the like) are
+    # the same on a layer's row and on the rows of its values, they carry the layer's uid
+    name = row_item(next(r for r in layers() if r["uid"] == b["uid"])["id"])
+    seg0 = next(r for r in layers() if r["uid"] == b["uid"])["segs"][0]
+    if box is None or not box.isVisible() or name is None:
+        check("box_leaves_bars", False, "box %s, the layer's row %s" % (box, name))
+        return
+    pps, pad = float(root.property("pxPerSec")), 7 * float(root.property("u"))
+    t0, t_mid = min(ta, tb), (ta + tb) / 2.0
+    y = name.mapToScene(QPointF(0, name.height() / 2)).y()
+    p0 = QPointF(box.mapToScene(QPointF(pad + (t_mid - t0) * pps, 0)).x(), y)
+    p1 = QPointF(p0.x() + pps * 0.5, y)             # half a second to the right
+    top = box.mapToScene(QPointF(0, 0)).y()
+    inside = top < y < top + box.height() and seg0[0] + 0.3 < t_mid < seg0[1] - 0.3
+    # (the bar of a layer without a source reaches over the whole composition wherever it is
+    # moved to: what tells is the layer's time offset, as in s_multi2)
+    layer = next(r for r in layers() if r["uid"] == b["uid"])
+    offset = S["M"][layer["name"]].param("time_offset")
+    off0 = float(offset.getValues(INV)[0])
+    win = box.window()
+    mouse(win, QEvent.MouseButtonPress, p0, Qt.LeftButton, Qt.LeftButton)
+    # what the press began, for reading a failure: a drag of the bar, or the box's own gesture
+    began = "bar drag %s (in the backend %s), box gesture %r" % (
+        bool(root.property("stripDragging")), backend()._drag is not None, root.property("keyGesture"))
+    for t in (0.3, 0.7, 1.0):
+        mouse(win, QEvent.MouseMove, p0 + (p1 - p0) * t, Qt.NoButton, Qt.LeftButton)
+    mouse(win, QEvent.MouseButtonRelease, p1, Qt.LeftButton, Qt.NoButton)
+    refresh()
+    shift = off0 - float(offset.getValues(INV)[0])
+    a_now = next((r["times"] for r in rows() if r.get("id") == a["id"]), None)
+    check("box_leaves_bars", inside and abs(shift - 0.5) < 0.1 and a_now == a["times"],
+          "the press was inside the box and on the bar of %s: %s; it began: %s; the layer moved by %.3f s; the other layer's keyframes %s -> %s" % (
+              layer["name"], inside, began, shift, a["times"], a_now))
+    offset.setValue(off0, INV, 0, True)         # back to where it was
+    refresh(1)
+
+
 def s_multi_done():
     multi_set(mode=0)
     # Close the folders opened here: the Outliner keeps open folders by the layers' unique
@@ -2486,7 +2544,7 @@ def s_finish():
 
 STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000, s_maximize),
          (800, s_basic), (400, s_select), (400, s_parent), (500, s_reset_parent), (800, s_cap_reset_parent), (300, s_reset_parent2), (500, s_mixed1), (3000, s_mixed2), (2000, s_mixed3), (2000, s_mixed4), (3000, s_mixed5), (400, s_strips), (800, s_keys), (700, s_cap_keys), (400, s_curves1), (1200, s_curves2), (600, s_curves3), (500, s_ptree1), (800, s_ptree2), (400, s_ptree3),
-         (500, s_multi1), (600, s_multi2), (500, s_multi3), (500, s_box1), (500, s_box2), (800, s_box3), (600, s_box4), (500, s_multi_done),
+         (500, s_multi1), (600, s_multi2), (500, s_multi3), (500, s_box1), (500, s_box2), (800, s_box3), (600, s_box4), (600, s_box5), (500, s_multi_done),
          (400, s_link), (500, s_mouse), (500, s_switch_drag), (500, s_guide), (500, s_extra), (700, s_extra2), (500, s_round4), (700, s_round4b), (700, s_round4c), (500, s_link_and_drop), (600, s_layer_menu), (800, s_layer_menu_copy), (600, s_layer_menu_paste), (800, s_layer_menu_done), (700, s_layer_menu_click), (800, s_layer_menu_side), (500, s_add_open), (600, s_add_group), (700, s_add_pick), (700, s_add_done), (500, s_add_keys_open), (700, s_add_keys), (800, s_add_keys_done), (600, s_group), (700, s_cap_final), (500, s_sections1), (700, s_sections2), (700, s_sections3), (500, s_ext_drop_end), (500, s_scroll1), (800, s_scroll2), (1500, s_scroll3), (600, s_scroll4), (1500, s_scroll5), (1200, s_cap_docked), (400, s_finish)]
 
 
@@ -2494,6 +2552,10 @@ STEPS = [(5000, s_scene), (500, s_open), (800, s_entry), (300, s_escape), (2000,
 _skip = [x for x in os.environ.get("AG_SKIP", "").split(",") if x]
 if _skip:
     STEPS = [(d, f) for d, f in STEPS if not any(f.__name__.startswith(x) for x in _skip)]
+# AG_UNTIL: the name of the last step to run before the end (to look at one part of the test)
+_until = os.environ.get("AG_UNTIL", "")
+if _until in [f.__name__ for _d, f in STEPS]:
+    STEPS = STEPS[:[f.__name__ for _d, f in STEPS].index(_until) + 1] + [STEPS[-1]]
 
 
 def run(i=0):

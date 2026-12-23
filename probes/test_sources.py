@@ -1021,11 +1021,18 @@ def s_finish():
     report["messages"] = list(S.get("msgs", []))
     report["finished"] = True
     flush()
+    b = backend()
+    before = b.save_project() if b is not None else {}
     try:
         S["proj"].close(False)
     except Exception:
         report["errors"].append("close: " + traceback.format_exc())
         flush()
+    # The closed project's order of the items is not the next project's (its items have the
+    # same unique names): the panel drops it with the project.
+    after = b.save_project() if b is not None else {}
+    check("order_dropped_with_the_project", bool(before.get("order")) and after.get("order") == {} and after.get("expanded") == [],
+          "before the close %s, after it %s" % (str(before)[:200], str(after)[:200]))
     QTimer.singleShot(800, QCoreApplication.quit)
 
 
