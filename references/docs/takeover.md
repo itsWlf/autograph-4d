@@ -24,6 +24,37 @@ The plugin IDs of the native panels, as the workspace files spell them: `com.lef
 + `CompositionPanel` (Timeline), `PropertiesPanel` (Inspector), `ProjectPanel`, `ExportPanel`
 (Render Manager), `ViewerPanel`, `StudioPanel` (**observed**).
 
+## Two editions of one plugin (tested 2026-12-27, Autograph 2027.1.0)
+
+Replace mode is not for everyone who wants the panels, so a release is built twice from the
+same source (`tools/build_release.py`): the **standard** edition without it, the **plus**
+edition with it. How that is kept simple:
+
+- **One switch, in one file.** `ap_build.py` holds `EDITION`, `VERSION` and `COMMIT`; the build
+  writes it anew for each edition. `init.py` imports `ap_takeover` only behind
+  `if ap_build.REPLACE_MODE:`; everything else in `init.py` already asked `ap_takeover is not
+  None` (the menu entries, the hooks), and no other module imports it (`ap_backend` looks it up
+  in `sys.modules`). The source tree is the plus edition.
+- **The standard edition does not hold the code.** Its zip leaves out `ap_takeover.py` and
+  `qml/takeover/`. So that this cannot break it unnoticed, the build refuses when a Python file
+  imports the module outside that `if`, or when a QML file names the folder in a quoted text
+  (an import, a Loader's source). [tested: both planted, both caught]
+- **Same folder, same files.** Both zips hold one folder `autograph_4d`: the panel ids, the
+  module names and the names of the settings and preset files follow the folder, so two
+  folders could not be installed side by side anyway, and with one name the user's presets
+  stay when the edition is changed.
+- **On by default where it exists.** With the plus edition installed and no settings file,
+  replace mode is on (`ap_takeover.ON_BY_DEFAULT`); the menu entry then reads "Stop Replacing
+  Autograph's Panels (from the next start)". Before the editions it was off until switched on.
+- **Testing a build, not the source.** `tools/install-plugin.ps1` installs the folder that
+  `AG4D_PLUGIN_SOURCE` names, so every test launcher runs on a built edition unchanged.
+  `tools/test-release.ps1` does that for a short test of its own (`probes/test_release.py`:
+  the edition's name and version, the panels in the menu, a panel opened, and replace mode
+  absent or present). For the plus edition it sets `AG4D_TAKEOVER=default`: the hub behaves
+  as for a user (on without a settings file) but keeps its files in `AG4D_TAKEOVER_DIR`.
+  [tested: 28 checks; the Sources and Attributes tests on the standard build, the replace-mode
+  test on the plus build]
+
 ## How replace mode works
 
 Each native panel builds its content from one QML file inside Autograph's resources, and the

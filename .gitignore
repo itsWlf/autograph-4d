@@ -43,6 +43,9 @@
 !/tools/set-test-env.ps1
 !/tools/test-*.ps1
 !/tools/read-minidump.py
+# what builds a release: the plugin in its two editions, as zips (they go to dist/, not published)
+!/tools/build-release.ps1
+!/tools/build_release.py
 
 # never, wherever they turn up
 __pycache__/

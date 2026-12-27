@@ -26,12 +26,19 @@ It is in active development: the panels are usable, but expect rough edges, and 
 
 ## Install
 
-1. Download this repository (**Code > Download ZIP**) or clone it.
-2. Copy the folder `plugins/autograph_4d` into Autograph's start-up scripts folder, `Documents\Maxon\Autograph\Python`. Create the `Python` folder if it is not there. The result must be `Documents\Maxon\Autograph\Python\autograph_4d\init.py`.
+A release comes in two editions. Take one of them:
+
+| Download | What it is |
+|---|---|
+| `autograph_4d_<version>.zip` | **Autograph 4D**: the panels, opened from **Panels > Autograph 4D** and used beside Autograph's own |
+| `autograph_4d_plus_<version>.zip` | **Autograph 4D+**: the same panels, and replace mode. Autograph's own Timeline, Inspector, Project panel and Render Manager show them, with a **4D** button in each tab bar that switches a panel back to Autograph's own view. See "Replace mode" below |
+
+1. Download one of the two zips of a release. (Without a release: download or clone this repository and run `tools\build-release.ps1`, see "Building a release". The folder `plugins/autograph_4d` as it is in the repository is the plus edition.)
+2. Unzip it into Autograph's start-up scripts folder, `Documents\Maxon\Autograph\Python`. Create the `Python` folder if it is not there. The result must be `Documents\Maxon\Autograph\Python\autograph_4d\init.py`.
 3. Restart Autograph.
 4. Open the panels from **Panels > Autograph 4D**.
 
-To update, replace the folder with the new one and restart Autograph. To uninstall, delete the folder.
+Both editions are the same plugin folder, `autograph_4d`, so one of them is installed at a time, and they share your presets and settings. To update, or to change the edition, replace the folder with the new one and restart Autograph. To uninstall, delete the folder. Which one is installed is the first line the plugin writes to its log (`Autograph 4D+ 0.5.0 (plus edition)`).
 
 If you have the separate **Node Graph** plugin (`Documents\Maxon\Autograph\Python\node_graph`), delete that folder: the Node Graph is part of this plugin now. While both are installed the separate one is used and this one's stays off. Graphs made with either are the same, and a layout that held the Node Graph panel keeps it.
 
@@ -46,11 +53,11 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 | Render Manager | Render Queue |
 | Project | Sources; Node Graph (drops from the Project panel are read from it) |
 
-## Replace mode (experimental)
+## Replace mode (Autograph 4D+, experimental)
 
-Instead of opening the panels beside Autograph's own, you can have Autograph's own panels show them: the **Timeline** shows the Outliner, the **Inspector** shows Attributes, the **Project** panel shows Sources and the **Render Manager** shows the Render Queue, in every layout.
+The plus edition does more than open the panels beside Autograph's own: Autograph's own panels show them. The **Timeline** shows the Outliner, the **Inspector** shows Attributes, the **Project** panel shows Sources and the **Render Manager** shows the Render Queue, in every layout. The standard edition does not have this.
 
-- Switch it on with **Autograph 4D > Replace Autograph's Panels (from the next start)** in the menu bar, then restart Autograph. The same entry switches it off again.
+- It is on once the plus edition is installed. **Autograph 4D > Stop Replacing Autograph's Panels (from the next start)** in the menu bar switches it off, and the same entry (it then reads "Replace Autograph's Panels") switches it on again; either takes effect when Autograph is started the next time.
 - Nothing of Autograph's is removed: the built-in panel stays complete underneath. A **4D** button in each replaced panel's tab bar switches that panel between the two views (on = Autograph 4D, off = Autograph's own); the Autograph 4D menu switches all panels of a kind. A value Attributes cannot edit has an **Inspector** button that selects it and switches to Autograph's Inspector.
 - In this mode the panels cannot store anything in the workspace or the project file. They keep their layout settings and their per-project data (per project file path) in two files of their own, listed under "Files the plugin writes"; that data does not travel with a project to another computer.
 - Every Timeline, Inspector and Project panel you open gets its own panel and its own 4D button, and each works through the built-in panel it sits in.
@@ -166,8 +173,8 @@ Besides the project file and the workspace, the plugin keeps a few files in `%LO
 | `Autograph-autograph_4d-preset-library.json` | Your favourites and preset folders (Presets) |
 | `Autograph-autograph_4d-catalog.json` | A cache of generator and modifier names; safe to delete |
 | `Autograph-autograph_4d.log` | The plugin's log, started fresh each session |
-| `Autograph-autograph_4d-takeover.json` | Replace mode: whether it is on, which view each panel shows, the replaced panels' layout settings |
-| `Autograph-autograph_4d-takeover-projects.json` | Replace mode: the replaced panels' data per project file (tree places, render folders, the Sources order) |
+| `Autograph-autograph_4d-takeover.json` | Replace mode (plus edition): whether it is on, which view each panel shows, the replaced panels' layout settings |
+| `Autograph-autograph_4d-takeover-projects.json` | Replace mode (plus edition): the replaced panels' data per project file (tree places, render folders, the Sources order) |
 
 One more file is read when you make it yourself, and never written by the plugin: `Autograph-autograph_4d-shortcuts.json` gives a panel command another key, for example `{"outliner.groupUnderNull": "Ctrl+G"}` (the default is Alt + G: group the selected layers under a new null; `""` switches the key off).
 
@@ -180,7 +187,7 @@ If a panel misbehaves, that log and `%LOCALAPPDATA%\Maxon\Autograph.log` are the
 | `plugins/autograph_4d/` | The plugin: all panels live in this one folder so they can share components. See its [README](plugins/autograph_4d/README.md) for how the code is organised |
 | `readme_assets/` | Pictures used by this page |
 | `probes/test_*.py` | The end-to-end tests, one per panel (three for the Node Graph, with `ng_common.py`). Each runs inside Autograph |
-| `tools/` | PowerShell scripts that install the plugin and run the tests |
+| `tools/` | PowerShell scripts that install the plugin, run the tests and build a release |
 | `references/` | Notes on building Autograph plugins: start at [AGENTS.md](references/AGENTS.md) |
 
 ## Notes for building Autograph plugins
@@ -226,7 +233,7 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   ```
 
   It prints one line per run: the exit line, the number of checks, the failed checks and errors.
-  `-Tests` also takes `takeover`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
+  `-Tests` also takes `takeover`, `release`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
   when every run passed, 1 when a check failed or a run left no new result, 3 when it stopped
   on an error or could not put all your files back (it says which, and where they are). If a
   run is killed before it ends, the next run puts your files back before anything else, and
@@ -242,6 +249,35 @@ panels. They call the panels' slots and send synthetic events. The tests point t
 stores at files under `probes/out`, so your own presets are not touched, and every run copies
 `%LOCALAPPDATA%\Maxon\Autograph\Workspaces` and `Documents\Maxon\Autograph\Settings` before
 Autograph starts and puts them back after it quit.
+
+## Building a release
+
+A release is the plugin in its two editions, built from the same source. Autograph is not needed for the build, only its Python (or any Python 3.9 or newer on the PATH):
+
+```
+powershell -ExecutionPolicy Bypass -File tools\build-release.ps1 -Version 0.5.0
+```
+
+That writes to `dist\`:
+
+| File | What |
+|---|---|
+| `autograph_4d_0.5.0.zip` | The standard edition: everything but replace mode (`ap_takeover.py`, `qml/takeover`) |
+| `autograph_4d_plus_0.5.0.zip` | The plus edition: everything |
+| `standard\autograph_4d`, `plus\autograph_4d` | The two editions unpacked, to install and to test |
+| `SHA256SUMS.txt` | The zips' checksums |
+
+Each zip holds one folder, `autograph_4d`, whose `ap_build.py` names the edition, the version and the commit it was built from. Without `-Version` the version is taken from a tag at the current commit (`v0.5.0`). The build stops when a Python file does not parse, or when something in the standard edition needs a file that only the plus edition holds, and it reads each zip back before it reports.
+
+To try both editions in Autograph (it installs each in turn, checks what makes the edition, and installs the source again):
+
+```
+powershell -ExecutionPolicy Bypass -File tools\test-release.ps1                  # a trial build in dist\test
+powershell -ExecutionPolicy Bypass -File tools\test-release.ps1 -Version 0.5.0   # builds the release into dist\ and tries it
+powershell -ExecutionPolicy Bypass -File tools\test-release.ps1 -NoBuild         # tries what dist\ holds
+```
+
+A panel's own test runs on a built edition when `AG4D_PLUGIN_SOURCE` names its folder (`$env:AG4D_PLUGIN_SOURCE = "dist\standard\autograph_4d"` before the command). Install the source again afterwards: `tools\install-plugin.ps1 -Name autograph_4d` without that variable.
 
 ## Author
 

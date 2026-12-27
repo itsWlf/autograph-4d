@@ -30,11 +30,14 @@ A hosted panel is no Autograph.CustomPanel, so Autograph never asks it for its s
 keeps both kinds of state in files of the plugin's own (``_Store``): the workspace state per
 kind of panel, and the project data per project file path.
 
-Off unless switched on: by the settings file (``Autograph 4D > Replace Autograph's Panels`` in
-the menu bar writes it; it takes effect at the next start), or by the environment variable
-AG4D_TAKEOVER ("1" = all four, "0" = none, or a comma list of kinds), which the tests use and
-which keeps the user's files out of it: nothing is read or written then, unless
-AG4D_TAKEOVER_DIR names a folder for the two files.
+This module is part of the plus edition only (ap_build.py; init.py does not load it in the
+standard one, whose release does not hold it). There replace mode is on until the user
+switches it off: ``Autograph 4D > Stop Replacing Autograph's Panels`` in the menu bar writes
+that to the settings file, and it takes effect at the next start. The environment variable
+AG4D_TAKEOVER decides instead when it is set ("1" = all four, "0" = none, a comma list of
+kinds, or "default" = as a user gets it). The tests use it, and it keeps the user's files out
+of it: nothing is read or written then, unless AG4D_TAKEOVER_DIR names a folder for the two
+files.
 """
 import json
 import os
@@ -54,6 +57,7 @@ _PLUGIN = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS_FILE = os.path.join(DATA_DIR, "Autograph-%s-takeover.json" % _PLUGIN)
 PROJECTS_FILE = os.path.join(DATA_DIR, "Autograph-%s-takeover-projects.json" % _PLUGIN)
 PROJECTS_KEPT = 300         # project files whose panel data is remembered
+ON_BY_DEFAULT = True        # replace mode without a settings file: the edition that holds this module is the one for it
 SAVE_EVERY_MS = 2000
 LOAD_GRACE_TICKS = 5        # looks (of SAVE_EVERY_MS) to wait for onProjectLoaded after a load is over
 SCAN_FAST_MS = 100          # while Autograph starts: a native panel is covered as it appears
@@ -146,7 +150,8 @@ QtObject {
 class _Store:
     """The takeover's files: which panels are replaced, each kind's workspace state, and the
     project data per project file. With AG4D_TAKEOVER set the user's files are not used: the
-    files are those in AG4D_TAKEOVER_DIR, or none at all (tests)."""
+    files are those in AG4D_TAKEOVER_DIR, or none at all (tests). Its value says which kinds
+    are replaced, or with "default" leaves that to the settings, as without it."""
 
     def __init__(self):
         env = os.environ.get("AG4D_TAKEOVER")
@@ -154,13 +159,13 @@ class _Store:
         self.files = env is None or bool(folder)
         self.settings_file = os.path.join(folder, os.path.basename(SETTINGS_FILE)) if folder else SETTINGS_FILE
         self.projects_file = os.path.join(folder, os.path.basename(PROJECTS_FILE)) if folder else PROJECTS_FILE
-        self.data = {"on": False, "kinds": {}, "state": {}}
+        self.data = {"on": ON_BY_DEFAULT, "kinds": {}, "state": {}}
         self.projects = {}
         if self.files:
             self.data = self._clean_settings(self._read(self.settings_file, self.data))
             self.projects = {k: v for k, v in self._read(self.projects_file, {}).items()
                              if isinstance(k, str) and isinstance(v, dict)}
-        if env is not None:
+        if env is not None and env.strip().lower() != "default":
             names = [k.strip() for k in env.split(",") if k.strip()]
             if env.strip() in ("1", "all"):
                 names = KINDS
@@ -193,7 +198,7 @@ class _Store:
         kinds = data.get("kinds")
         state = data.get("state")
         return dict(data,
-                    on=on if isinstance(on, bool) else False,
+                    on=on if isinstance(on, bool) else ON_BY_DEFAULT,
                     kinds={k: v for k, v in kinds.items() if isinstance(v, dict)} if isinstance(kinds, dict) else {},
                     state=state if isinstance(state, dict) else {})
 

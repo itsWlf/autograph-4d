@@ -27,7 +27,8 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ng_drops.py` | What the other panels drop on a node graph: layers from the Outliner (copies, as nodes), presets from the Presets panel (modifiers, generators, layers) |
 | `ng_plugin.py` | The Node Graph's place in the plugin: its one backend, the entry in the Timeline's new-layer menu, the icon of graphs in the Project panel, and what the other panels ask of it (which compositions are graphs, open one in the panel) |
 | `ng_log.py` | The Node Graph's `log()`: `ap_log` with a prefix |
-| `ap_takeover.py` / `qml/takeover/` | **Replace mode**: puts `Host.qml` into Autograph's own Timeline, Inspector, Project panel and Render Manager to show the plugin's panels there, the "4D" button of their tab bars (`TabToggle.qml`), and the two files that keep the hosted panels' state (see [takeover.md](../../references/docs/takeover.md)) |
+| `ap_build.py` | Which build this is: the edition (`standard` or `plus`), the version and the commit. `tools/build_release.py` writes it anew for each edition of a release; in the source it says `plus`, `dev` |
+| `ap_takeover.py` / `qml/takeover/` | **Plus edition only** (the standard edition's release does not hold them, and `init.py` loads the module only when `ap_build.REPLACE_MODE` is set). **Replace mode**: puts `Host.qml` into Autograph's own Timeline, Inspector, Project panel and Render Manager to show the plugin's panels there, the "4D" button of their tab bars (`TabToggle.qml`), and the two files that keep the hosted panels' state (see [takeover.md](../../references/docs/takeover.md)) |
 | `ap_shortcuts.py` | The panels' own keys (Alt + G in the Outliner) and the user's file that re-binds them |
 | `ap_native.py` | Finds Autograph's own QML items in the window |
 | `ap_projsel.py` | Reads the Project panel's selection (there is no API for it) |

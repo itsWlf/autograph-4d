@@ -4,6 +4,8 @@ alternative to the Project panel), Presets (every saved preset, in folders) and 
 (compositing with nodes; Autograph 2027.1 or newer). One more, Tool Settings (the viewer's tool
 options in a panel of their own), is registered only when the environment variable
 AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu.
+The plus edition (ap_build.py says which one this is) also shows four of them inside
+Autograph's own panels: replace mode, ap_takeover.py.
 
 Autograph runs this file at start-up because it is ``<scripts dir>/autograph_4d/init.py``.
 This file follows three rules, and breaking one crashes Autograph:
@@ -36,7 +38,11 @@ if PLUGIN_DIR not in sys.path:
     sys.path.insert(0, PLUGIN_DIR)
 
 # sys.path is shared by every start-up script, so module names carry the "ap_" prefix.
+import ap_build  # noqa: E402
 from ap_log import log  # noqa: E402
+
+# the first line of the log: which build this is
+log("%s (%s edition%s)" % (ap_build.title(), ap_build.EDITION, ", commit " + ap_build.COMMIT if ap_build.COMMIT else ""))
 
 ap_backend = ap_native = ap_parent = ap_store = ap_live = ap_takeover = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
 ng_plugin = None
@@ -94,11 +100,12 @@ if SUPPORTED:
             ng_plugin = None
             log("node graph: import failed:" + chr(10) + traceback.format_exc())
 
-    try:
-        import ap_takeover  # noqa: E402
-    except Exception:
-        ap_takeover = None
-        log("takeover: import failed:" + chr(10) + traceback.format_exc())
+    if ap_build.REPLACE_MODE:       # the plus edition; the standard one does not hold the module
+        try:
+            import ap_takeover  # noqa: E402
+        except Exception:
+            ap_takeover = None
+            log("takeover: import failed:" + chr(10) + traceback.format_exc())
 
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
 MENU_TITLE = "Autograph 4D"

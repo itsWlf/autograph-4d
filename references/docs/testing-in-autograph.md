@@ -10,8 +10,14 @@ How an agent can run Python inside Autograph 2027, look at the result, and quit 
 
 - **A run does not follow the user's replace mode.** `run-in-autograph.ps1` sets
   `AG4D_TAKEOVER=0` unless the caller set that variable, so a panel's test runs on the panels of
-  its own whatever the user has switched on, and the takeover's two files are not read or
-  written. (Seen 2026-12-22: the user had switched replace mode on, and the next test run
+  its own whatever the user has switched on (in the plus edition replace mode is on unless it
+  was switched off), and the takeover's two files are not read or written. The values: `0`
+  none, `1` all four panels, a comma list of kinds, or `default` = as a user gets it, with the
+  files in `AG4D_TAKEOVER_DIR` (the release test uses that).
+- **A test runs on a built edition when `AG4D_PLUGIN_SOURCE` names its folder**
+  (`dist\standard\autograph_4d` after `tools\build-release.ps1`): `install-plugin.ps1` installs
+  that folder instead of `plugins\autograph_4d`. The installed plugin is then the build:
+  install the source again afterwards (`tools\test-release.ps1` does that itself). (Seen 2026-12-22: the user had switched replace mode on, and the next test run
   started with all four native panels replaced.)
 - **Each run has disk caches of its own** (`set-test-env.ps1`: `AG_MAIN_DISK_CACHE_PATH`,
   `AG_MEDIA_DISK_CACHE_PATH`, a new folder under `%TEMP%\ag_test_cache`). A picture that is only
