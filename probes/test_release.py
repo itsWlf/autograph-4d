@@ -46,6 +46,8 @@ MODULES = ["ap_backend", "rq_backend", "ol_backend", "sp_backend", "pp_backend"]
 MENU = "Autograph 4D"           # the sub-menu of the Panels menu, and the plugin's own menu in the menu bar
 # what replace mode puts into the window, and into the plugin's menu
 HOSTS = {"timeline": "outlinerRoot", "inspector": "attributesPanelRoot", "project": "sourcesRoot", "render": "renderQueueRoot"}
+VIEWER_HOST = "ag4dHost_viewer"                 # the viewer layout's host inside Autograph's own Viewer
+PLUS_MODULES = ("ap_takeover", "vw_backend")    # what the standard edition does not hold
 HOST_PREFIX, TOGGLE_NAME = "ag4dHost_", "ag4dTabToggle"
 STOP_ENTRY = "Stop Replacing Autograph's Panels (from the next start)"
 OPENED = ("Presets", "presetsRoot")     # the panel that is opened: no edition shows it inside a panel of Autograph's
@@ -216,7 +218,8 @@ def s_menus():
     own = menu(MENU)
     replace_entries = [e for e in (own or []) if "Replac" in e or "Autograph's View" in e]
     if EDITION == "plus":
-        check("plus_menu_entries", STOP_ENTRY in replace_entries and len(replace_entries) == 5, "%s (the menu: %s)" % (replace_entries, own))
+        # the switch for the next start, and one entry per replaced panel and for the Viewer
+        check("plus_menu_entries", STOP_ENTRY in replace_entries and len(replace_entries) == 6, "%s (the menu: %s)" % (replace_entries, own))
     else:
         check("standard_menu_has_no_replace_mode", not replace_entries, "%s (the menu: %s)" % (replace_entries, own))
 
@@ -225,8 +228,8 @@ def s_replace_mode():
     hosts, toggles = names(HOST_PREFIX), names(TOGGLE_NAME)
     folder = os.path.join(os.path.dirname(os.path.abspath(sys.modules["ap_build"].__file__)), "qml", "takeover")
     if EDITION != "plus":
-        check("standard_has_no_module", importlib.util.find_spec("ap_takeover") is None and "ap_takeover" not in sys.modules,
-              "spec %s, loaded %s" % (importlib.util.find_spec("ap_takeover"), "ap_takeover" in sys.modules))
+        absent = {m: importlib.util.find_spec(m) is None and m not in sys.modules for m in PLUS_MODULES}
+        check("standard_has_no_module", all(absent.values()), "modules of the plus edition that are not there: %s" % absent)
         check("standard_has_no_files", not os.path.exists(folder), folder)
         check("standard_replaces_nothing", not hosts and not toggles, "hosts %s, buttons %s" % (hosts, toggles))
         return
@@ -237,7 +240,11 @@ def s_replace_mode():
     check("plus_test_keeps_out_of_the_users_files", st.files and inside and os.environ.get("AG4D_TAKEOVER") == "default",
           "files %s, settings %s, AG4D_TAKEOVER %r" % (st.files, st.settings_file, os.environ.get("AG4D_TAKEOVER")))
     check("plus_has_files", os.path.isfile(os.path.join(folder, "Host.qml")) and os.path.isfile(os.path.join(folder, "TabToggle.qml")), folder)
-    check("plus_replaces_the_four_panels", hosts == sorted(HOST_PREFIX + k for k in HOSTS), hosts)
+    check("plus_replaces_the_four_panels", [h for h in hosts if h != VIEWER_HOST] == sorted(HOST_PREFIX + k for k in HOSTS), hosts)
+    viewer = named(VIEWER_HOST)
+    check("plus_has_the_viewer_layout", viewer is not None and bool(viewer.property("arranged")) and named("ag4dViewerTop") is not None,
+          "host %r, arranged %s, failure %r" % (viewer, viewer.property("arranged") if viewer is not None else None,
+                                                viewer.property("failure") if viewer is not None else None))
     shown = {k: named(root) is not None for k, root in HOSTS.items()}
     check("plus_panels_loaded_inside", all(shown.values()), shown)
     check("plus_has_the_4d_buttons", len(toggles) >= 1 and sum(1 for it in all_items() if it.objectName() == TOGGLE_NAME) >= 1,

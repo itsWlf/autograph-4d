@@ -5,7 +5,8 @@ alternative to the Project panel), Presets (every saved preset, in folders) and 
 options in a panel of their own), is registered only when the environment variable
 AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu.
 The plus edition (ap_build.py says which one this is) also shows four of them inside
-Autograph's own panels: replace mode, ap_takeover.py.
+Autograph's own panels (replace mode, ap_takeover.py) and rearranges the controls of
+Autograph's own Viewer (the viewer layout, vw_backend.py).
 
 Autograph runs this file at start-up because it is ``<scripts dir>/autograph_4d/init.py``.
 This file follows three rules, and breaking one crashes Autograph:
@@ -46,6 +47,7 @@ log("%s (%s edition%s)" % (ap_build.title(), ap_build.EDITION, ", commit " + ap_
 
 ap_backend = ap_native = ap_parent = ap_store = ap_live = ap_takeover = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
 ng_plugin = None
+vw_backend = None
 if SUPPORTED:
     import ap_backend  # noqa: E402
     import ap_live  # noqa: E402
@@ -106,6 +108,11 @@ if SUPPORTED:
         except Exception:
             ap_takeover = None
             log("takeover: import failed:" + chr(10) + traceback.format_exc())
+        try:    # the viewer layout, which the takeover's hub puts into Autograph's own Viewer
+            import vw_backend  # noqa: E402
+        except Exception:
+            vw_backend = None
+            log("viewer layout: import failed:" + chr(10) + traceback.format_exc())
 
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
 MENU_TITLE = "Autograph 4D"
@@ -146,6 +153,8 @@ PP_QML = os.path.join(PLUGIN_DIR, "qml", "Presets.qml")
 PP_ICON = os.path.join(PLUGIN_DIR, "icon_presets.svg")
 
 HOST_QML = os.path.join(PLUGIN_DIR, "qml", "takeover", "Host.qml")
+VIEWER_HOST_QML = os.path.join(PLUGIN_DIR, "qml", "takeover", "ViewerHost.qml")
+VIEWER_LABEL = "Viewer Layout"
 
 _ERROR_QML = b"""
 import QtQuick
@@ -543,6 +552,12 @@ def _takeover_panels():
     if rq_backend is not None:
         table["render"] = {"name": "render queue", "make": rq_backend.Backend, "qml": RQ_QML,
                            "label": RQ_PANEL_LABEL, "project": True}
+    if vw_backend is not None:
+        # No panel of the plugin's goes into the Viewer: a host of its own rearranges the
+        # Viewer's controls ("host"), and the log names it differently ("shows").
+        table["viewer"] = {"name": "viewer layout", "make": vw_backend.Backend, "qml": "",
+                           "label": VIEWER_LABEL, "project": False, "host": VIEWER_HOST_QML,
+                           "shows": "the Autograph 4D viewer layout"}
     return table
 
 
@@ -584,6 +599,10 @@ def _flip_project():
 
 def _flip_render():
     _flip("render")
+
+
+def _flip_viewer():
+    _flip("viewer")
 
 
 def _on_project_loaded(project):
@@ -679,7 +698,8 @@ if SUPPORTED:
         # Starts a timer that puts the plugin's panels into Autograph's own once they exist.
         Autograph.app.onProjectAboutToLoad(_on_project_about_to_load)
         Autograph.app.onProjectLoaded(_on_project_loaded)
-        _replacing = ap_takeover.install(_takeover_panels(), HOST_QML)
+        _replaced = _takeover_panels()
+        _replacing = ap_takeover.install(_replaced, HOST_QML)
         Autograph.app.registerMenuItem(_toggle_takeover, MENU_TITLE + "/" + (
             "Stop Replacing Autograph's Panels (from the next start)" if _replacing
             else "Replace Autograph's Panels (from the next start)"), "", "")
@@ -687,8 +707,9 @@ if SUPPORTED:
             for _kind, _fn, _text in (("timeline", _flip_timeline, "Timeline: Outliner or Autograph's View"),
                                       ("inspector", _flip_inspector, "Inspector: Attributes or Autograph's View"),
                                       ("project", _flip_project, "Project Panel: Sources or Autograph's View"),
-                                      ("render", _flip_render, "Render Manager: Render Queue or Autograph's View")):
-                if ap_takeover.store().on(_kind):
+                                      ("render", _flip_render, "Render Manager: Render Queue or Autograph's View"),
+                                      ("viewer", _flip_viewer, "Viewer: Autograph 4D Layout or Autograph's View")):
+                if _kind in _replaced and ap_takeover.store().on(_kind):
                     Autograph.app.registerMenuItem(_fn, MENU_TITLE + "/" + _text, "", "")
     Autograph.app.registerPanelClass(_make_panel, PANEL_ID, PANEL_LABEL, ICON, True)
     log("registered panel %s from %s (Autograph %s)" % (PANEL_ID, PLUGIN_DIR, Autograph.VERSION_STRING))

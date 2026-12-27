@@ -12,8 +12,10 @@ How an agent can run Python inside Autograph 2027, look at the result, and quit 
   `AG4D_TAKEOVER=0` unless the caller set that variable, so a panel's test runs on the panels of
   its own whatever the user has switched on (in the plus edition replace mode is on unless it
   was switched off), and the takeover's two files are not read or written. The values: `0`
-  none, `1` all four panels, a comma list of kinds, or `default` = as a user gets it, with the
-  files in `AG4D_TAKEOVER_DIR` (the release test uses that).
+  none, `1` every kind (the four replaced panels and the viewer layout), a comma list of kinds
+  (`timeline`, `inspector`, `project`, `render`, `viewer`; the viewer layout's test runs with
+  `viewer` alone), or `default` = as a user gets it, with the files in `AG4D_TAKEOVER_DIR` (the
+  release test uses that).
 - **A test runs on a built edition when `AG4D_PLUGIN_SOURCE` names its folder**
   (`dist\standard\autograph_4d` after `tools\build-release.ps1`): `install-plugin.ps1` installs
   that folder instead of `plugins\autograph_4d`. The installed plugin is then the build:

@@ -229,7 +229,8 @@ def s_hosts():
     check("takeover_on", ap_takeover.active(), "ap_takeover.active() after start-up")
     hosts = named("ag4dHost_")
     S["hosts"] = hosts
-    check("four_hosts", sorted(hosts) == sorted("ag4dHost_" + k for k in KINDS), sorted(hosts))
+    # the four panels that are replaced, and the Viewer with its layout (test_viewer.py is its test)
+    check("four_hosts", sorted(hosts) == sorted(["ag4dHost_" + k for k in KINDS] + ["ag4dHost_viewer"]), sorted(hosts))
     for kind, root_name in KINDS.items():
         host = hosts.get("ag4dHost_" + kind)
         if host is None:
@@ -313,7 +314,7 @@ def s_scan_cost():
     report["scan_ms"] = round(ms, 2)
     # 9 to 11 ms on a quiet machine, 25 ms right after a restart; the walk it replaced took 129 ms
     check("scan_is_cheap", ms < 50.0, "%.1f ms per scan, with %d items in the window" % (ms, len(all_items())))
-    check("scan_adds_no_second_host", len(named("ag4dHost_")) == 4, sorted(named("ag4dHost_")))
+    check("scan_adds_no_second_host", len(named("ag4dHost_")) == len(KINDS) + 1, sorted(named("ag4dHost_")))     # + the Viewer's
 
 
 def s_classic():

@@ -31,7 +31,7 @@ A release comes in two editions. Take one of them:
 | Download | What it is |
 |---|---|
 | `autograph_4d_<version>.zip` | **Autograph 4D**: the panels, opened from **Panels > Autograph 4D** and used beside Autograph's own |
-| `autograph_4d_plus_<version>.zip` | **Autograph 4D+**: the same panels, and replace mode. Autograph's own Timeline, Inspector, Project panel and Render Manager show them, with a **4D** button in each tab bar that switches a panel back to Autograph's own view. See "Replace mode" below |
+| `autograph_4d_plus_<version>.zip` | **Autograph 4D+**: the same panels, and replace mode. Autograph's own Timeline, Inspector, Project panel and Render Manager show them, with a **4D** button in each tab bar that switches a panel back to Autograph's own view, and Autograph's own Viewer gets a tidier arrangement of its controls. See "Replace mode" and "Viewer layout" below |
 
 1. Download one of the two zips of a release. (Without a release: download or clone this repository and run `tools\build-release.ps1`, see "Building a release". The folder `plugins/autograph_4d` as it is in the repository is the plus edition.)
 2. Unzip it into Autograph's start-up scripts folder, `Documents\Maxon\Autograph\Python`. Create the `Python` folder if it is not there. The result must be `Documents\Maxon\Autograph\Python\autograph_4d\init.py`.
@@ -63,6 +63,19 @@ The plus edition does more than open the panels beside Autograph's own: Autograp
 - Every Timeline, Inspector and Project panel you open gets its own panel and its own 4D button, and each works through the built-in panel it sits in.
 
 It has been run by the automated tests only, not yet by hand.
+
+## Viewer layout (Autograph 4D+, experimental)
+
+The plus edition also rearranges Autograph's own **Viewer**. Nothing of it is rebuilt: the Viewer's own controls are moved into two tidier bars, so each of them works exactly as before.
+
+- **Top bar**: a fold button that shows the settings of the active tool (hidden until you ask for them), the 2D / 3D choice, in the middle the sources that are shown and compared, at the right the zoom. In the 3D view the renderer, the pass, the frame and look-at buttons and the camera take the zoom's place.
+- **Bottom bar**: the Timeline the Viewer follows, the time, the playback buttons (backwards and forwards), the frame rate, the format and the render settings.
+- **Viewer options**: the button at the right end of the bottom bar opens a card with everything that has no place in the bars: channels, exposure and gamma, display colour space, parent and used compositions, freeze, overlays, the colour picker, and the composition tree, layer stack and audio meter beside the picture.
+- The tools stay at the left of the picture, and all bars of the Viewer take the darker colour of the Autograph 4D panels.
+- The **4D** button in the Viewer's tab bar switches to Autograph's own arrangement and back; every control then sits where Autograph has it. Each Viewer panel has its own button, and **Autograph 4D > Viewer: Autograph 4D Layout or Autograph's View** switches all of them.
+- It comes with replace mode: on when replace mode is on, and off with it.
+
+It has been run by the automated tests only, not yet by hand. In a narrow Viewer the bars scroll sideways like Autograph's own.
 
 ## What the panels do
 
@@ -215,7 +228,7 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   `test-persistence` (what the panels keep in the workspace and project files, through a
   real workspace switch and a real save and reopen) and `test-new-features` (the features
   added after 0.1.0, with one regression check per fault fixed after the code review).
-  `test-takeover` runs replace mode. The panel tests run on the replaced panels when the
+  `test-takeover` runs replace mode and `test-viewer` the viewer layout. The panel tests run on the replaced panels when the
   environment has `AG4D_TAKEOVER=1` (`$env:AG4D_TAKEOVER = "1"` before the command); without
   it a test runs with replace mode off, whatever you have switched on for yourself.
   The Node Graph has three: `test-ng-panel` (the panel, by mouse and key events),
@@ -233,7 +246,7 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   ```
 
   It prints one line per run: the exit line, the number of checks, the failed checks and errors.
-  `-Tests` also takes `takeover`, `release`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
+  `-Tests` also takes `takeover`, `viewer`, `release`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
   when every run passed, 1 when a check failed or a run left no new result, 3 when it stopped
   on an error or could not put all your files back (it says which, and where they are). If a
   run is killed before it ends, the next run puts your files back before anything else, and

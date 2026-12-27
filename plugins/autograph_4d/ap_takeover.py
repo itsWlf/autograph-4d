@@ -20,6 +20,11 @@ So the Timeline panel shows the Outliner, the Inspector shows Attributes, the Pr
 shows Sources and the Render Manager shows the Render Queue: in every layout, with no panel of
 the plugin's own in the workspace.
 
+The Viewer is a fifth kind with a host of another sort (``qml/takeover/ViewerHost.qml``,
+``vw_backend.py``): it covers nothing and shows no panel of the plugin's, it rearranges the
+Viewer's own controls. For the hub it is a kind like the others: found by the same scan, one
+host and one backend per Viewer panel, the same "4D" button, its state kept in the same file.
+
 The other way that was tried and is NOT used: changing the native panel's QML file while it
 loads, with a URL interceptor on the QML engine. It works, but an interceptor written in
 Python hangs Autograph as soon as an Autograph API call makes the engine load a QML file (the
@@ -34,8 +39,8 @@ This module is part of the plus edition only (ap_build.py; init.py does not load
 standard one, whose release does not hold it). There replace mode is on until the user
 switches it off: ``Autograph 4D > Stop Replacing Autograph's Panels`` in the menu bar writes
 that to the settings file, and it takes effect at the next start. The environment variable
-AG4D_TAKEOVER decides instead when it is set ("1" = all four, "0" = none, a comma list of
-kinds, or "default" = as a user gets it). The tests use it, and it keeps the user's files out
+AG4D_TAKEOVER decides instead when it is set ("1" = every kind, "0" = none, a comma list of
+kinds such as "timeline,viewer", or "default" = as a user gets it). The tests use it, and it keeps the user's files out
 of it: nothing is read or written then, unless AG4D_TAKEOVER_DIR names a folder for the two
 files.
 """
@@ -71,6 +76,7 @@ NATIVE = {
     "inspector": ("PropertiesPanelContent", "Inspector"),
     "project": ("ProjectPanelContent", "Project panel"),
     "render": ("ExportPanelContent", "Render Manager"),
+    "viewer": ("ViewerPanelContent", "Viewer"),
 }
 KINDS = list(NATIVE)
 HOST_PREFIX = "ag4dHost_"   # objectName of a host: this prefix and its kind
@@ -249,9 +255,9 @@ class Hub(QObject):
         # the kinds replaced in this session: the menu entry that switches replace mode
         # changes the setting for the next start only
         self._on = {k for k in KINDS if k in panels and store.on(k)}
-        self._panels = panels       # kind -> {"name", "make", "qml", "label", "project"}
+        self._panels = panels       # kind -> {"name", "make", "qml", "label", "project"} and, for a kind with a host of its own, "host", "shows"
         self._host_qml = host_qml
-        self._component = None      # Host.qml, compiled at the first scan
+        self._components = {}       # a host's QML file -> its component, compiled when first needed
         self._scanner = None        # (component, object) of _SCAN_QML
         self._noted = []            # (kind, native content item, has a host, needs a button) of the running scan
         self._toggle_qml = os.path.join(os.path.dirname(host_qml), "TabToggle.qml")
@@ -385,18 +391,20 @@ class Hub(QObject):
             toggle.stackBefore(first[0])
 
     def _add_host(self, kind, native_root):
-        if self._component is None:
-            comp = QQmlComponent(Autograph.app.getQmlEngine(), QUrl.fromLocalFile(self._host_qml))
-            if comp.isError():
-                raise RuntimeError(comp.errorString())
-            self._component = comp
+        qml = self._panels[kind].get("host") or self._host_qml     # most kinds share Host.qml
+        component = self._components.get(qml)
+        if component is None:
+            component = QQmlComponent(Autograph.app.getQmlEngine(), QUrl.fromLocalFile(qml))
+            if component.isError():
+                raise RuntimeError(component.errorString())
+            self._components[qml] = component
         self._pending, self._made = (kind, native_root), None
         try:
-            host = self._component.createWithInitialProperties({"kind": kind, "nativeRoot": native_root, "hub": self})
+            host = component.createWithInitialProperties({"kind": kind, "nativeRoot": native_root, "hub": self})
         finally:
             self._pending = None
         if host is None:
-            raise RuntimeError(self._component.errorString() or "Host.qml gave no item")
+            raise RuntimeError(component.errorString() or "%s gave no item" % os.path.basename(qml))
         # The wrapper of the native item stays referenced with the host's: once the host is
         # its child, PySide ends the host's wrapper when the parent's wrapper is collected,
         # although both items live on.
@@ -477,8 +485,8 @@ class Hub(QObject):
         ap_live.register(spec["name"], backend)
         self._hosted.append(entry)
         self._made = entry
-        log("takeover: %s %s now shows the %s panel" % (
-            "the" if main is None else "another", NATIVE[kind][1], spec["label"]))
+        log("takeover: %s %s now shows %s" % (
+            "the" if main is None else "another", NATIVE[kind][1], spec.get("shows") or "the %s panel" % spec["label"]))
         return backend
 
     def _drop_dead_hosts(self):
@@ -496,7 +504,8 @@ class Hub(QObject):
                 entry["backend"].shutdown()
             except Exception:
                 log("takeover: shutdown of %s failed:\n%s" % (entry["kind"], traceback.format_exc()))
-            log("takeover: a %s was closed; its %s panel stopped" % (NATIVE[entry["kind"]][1], spec["label"]))
+            log("takeover: a %s was closed; %s stopped" % (
+                NATIVE[entry["kind"]][1], spec.get("shows") or "its %s panel" % spec["label"]))
 
     @Slot(str, result=str)
     def panelUrl(self, kind):

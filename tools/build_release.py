@@ -5,6 +5,7 @@
     dist/autograph_4d_0.5.0.zip        Autograph 4D: the panels, in Panels > Autograph 4D
     dist/autograph_4d_plus_0.5.0.zip   Autograph 4D+: the same, and replace mode (Autograph's own
                                        panels show them, with a "4D" button in each tab bar)
+                                       with the other extras of the plus edition
     dist/standard/autograph_4d/        the two editions unpacked, to install and to test
     dist/plus/autograph_4d/            (tools/test-release.ps1)
     dist/SHA256SUMS.txt
@@ -15,7 +16,7 @@ installed at a time, and they share their settings and presets.
 
 What makes an edition (see plugins/autograph_4d/ap_build.py):
 - ap_build.py is written with the edition's name, the version and the commit;
-- the standard edition leaves out the files of PLUS_ONLY (replace mode).
+- the standard edition leaves out the files of PLUS_ONLY (replace mode, the viewer layout).
 Before anything is written the build checks that every Python file parses and that nothing in
 the standard edition needs a file it does not hold. Afterwards it reads each zip back.
 
@@ -41,8 +42,9 @@ EDITIONS = {                                    # edition -> the middle of its z
 }
 # What only the plus edition holds: files, and folders (with their slash). Paths below the
 # plugin's folder, with forward slashes.
-PLUS_ONLY = ("ap_takeover.py", "qml/takeover/")
-PLUS_MODULES = ("ap_takeover",)                 # their module names: imported only behind the edition's switch
+PLUS_ONLY = ("ap_takeover.py", "vw_backend.py", "qml/takeover/")
+PLUS_MODULES = ("ap_takeover", "vw_backend")    # their module names: imported only behind the edition's switch
+SWITCH = re.compile(r"\bap_build\.(PLUS|REPLACE_MODE)\b")      # what an `if` asks that is the edition's switch
 SKIP_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
 SKIP_FILES = re.compile(r"(\.py[cod]|\.bak|\.tmp|\.swp|\.log|~)$|^(\.DS_Store|Thumbs\.db|desktop\.ini)$")
 VERSION_FORM = re.compile(r"^[0-9]+(\.[0-9]+){1,3}([.+-][0-9A-Za-z.+-]+)?$")
@@ -112,10 +114,11 @@ def build_info(edition, version, commit):
 
 
 def _behind_switch(node, parents):
-    """Whether an import sits inside ``if ap_build.REPLACE_MODE:`` (or an ``if`` that asks it)."""
+    """Whether an import sits inside ``if ap_build.PLUS:`` (or an ``if`` that asks it, or
+    ``ap_build.REPLACE_MODE``, which is the same switch)."""
     while node in parents:
         node = parents[node]
-        if isinstance(node, ast.If) and "REPLACE_MODE" in ast.unparse(node.test):
+        if isinstance(node, ast.If) and SWITCH.search(ast.unparse(node.test)):
             return True
     return False
 
@@ -142,7 +145,7 @@ def check(edition, files, info):
                 names = [node.module or ""]
             for name in names:
                 if name.split(".")[0] in PLUS_MODULES and not _behind_switch(node, parents):
-                    problems.append("%s line %d imports %s outside `if ap_build.REPLACE_MODE:`; the standard edition "
+                    problems.append("%s line %d imports %s outside `if ap_build.PLUS:`; the standard edition "
                                     "does not hold that module" % (path, node.lineno, name))
     if edition == "standard":
         # QML names other files in quoted texts (an import, a Loader's source). One that has a
@@ -156,7 +159,8 @@ def check(edition, files, info):
                 code = line.split("//", 1)[0]
                 for quoted in re.findall(r'"([^"\n]*)"|\'([^\'\n]*)\'', code):
                     value = quoted[0] or quoted[1]
-                    if folders & set(value.replace("\\", "/").split("/")):
+                    parts = value.replace("\\", "/").split("/")
+                    if len(parts) > 1 and folders & set(parts):     # a path, not a word that happens to be a folder's name
                         problems.append("%s line %d names %r, which the standard edition does not hold" % (path, number, value))
     if problems:
         raise BuildError("the %s edition would not load:\n  " % edition + "\n  ".join(problems))
@@ -204,7 +208,7 @@ def verify(edition, version, zip_path, files):
         raise BuildError("%s has names with backslashes" % zip_path)
     held = [n for n in names if plus_only(n[len(PLUGIN) + 1:])]
     if (edition == "plus") != bool(held):
-        raise BuildError("%s: the %s edition %s" % (zip_path, edition, "lacks replace mode" if edition == "plus"
+        raise BuildError("%s: the %s edition %s" % (zip_path, edition, "lacks its own files" if edition == "plus"
                                                     else "holds %s" % held[:4]))
     if 'EDITION = "%s"' % edition not in info or 'VERSION = "%s"' % version not in info:
         raise BuildError("%s: %s does not name the %s edition, version %s" % (zip_path, BUILD_INFO, edition, version))

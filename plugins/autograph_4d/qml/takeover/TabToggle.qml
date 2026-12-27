@@ -96,6 +96,7 @@ Item {
             delay: 600
             // the host's names, not the hub's slots: this binding also runs while Autograph quits
             text: !toggle.host ? ""
+                  : toggle.host.tipOn !== undefined ? (button.on ? toggle.host.tipOn : toggle.host.tipOff)     // a host with words of its own
                   : button.on ? "On: the Autograph 4D " + toggle.host.panelLabel + " panel. Click for Autograph's own " + toggle.host.nativeName
                               : "Off: Autograph's own " + toggle.host.nativeName + ". Click for the Autograph 4D " + toggle.host.panelLabel + " panel"
         }

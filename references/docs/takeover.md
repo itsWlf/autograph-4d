@@ -8,7 +8,9 @@ of [AGENTS.md](../AGENTS.md).
 
 Code: `plugins/autograph_4d/ap_takeover.py` (the hub), `qml/takeover/Host.qml` (the item put
 into a native panel), the hooks at the end of `init.py`. Test: `tools\test-takeover.ps1`
-(`probes/test_takeover.py`, 46 checks).
+(`probes/test_takeover.py`, 54 checks). The Viewer is not covered but rearranged:
+`vw_backend.py`, `qml/takeover/ViewerHost.qml`, `tools\test-viewer.ps1`
+(`probes/test_viewer.py`, 61 checks), section "The viewer layout" below.
 
 ## What a plugin can do to a native panel
 
@@ -16,6 +18,7 @@ into a native panel), the hooks at the end of `init.py`. Test: `tools\test-takeo
 |---|---|---|
 | Register a Python panel under a native panel's plugin ID (`registerPanelClass(f, "com.leftangle.AppLib.CompositionPanel", ...)`) | Refused: `ValueError: Another Panel class with pluginID ... is already registered` | tested |
 | Put an item of the plugin's own into the native panel's content item | Works; this is what replace mode uses | tested |
+| Give a native panel's own controls another visual parent (an item of the plugin's), fold its bars, add a bar to its layout | Works, and the controls keep working; this is what the viewer layout uses | tested |
 | Change the QML file a native panel is built from while it loads (a `QQmlAbstractUrlInterceptor` on the engine) | Works, and hangs Autograph when written in Python: see "The URL interceptor" | tested |
 | Replace the native content file with a different root (a wrapper, or any other item) through the same interceptor | Autograph crashed (0xC0000005) right after the redirect, twice out of two | tested |
 | A web panel bundle (`manifest.json`, HTML / JS) | A new panel only, cannot take a native ID; not loaded from disk in the 2027.1.0 release | observed / tested, see the last section |
@@ -202,6 +205,99 @@ the workspace, or an API for project metadata, which Autograph does not have.
   callback came in the same moment as `Project.open()` returned); the guard costs nothing.
   Should `onProjectLoaded` never come, the hub takes the project as loaded after five looks
   (ten seconds) and logs that.
+
+## The viewer layout: a native panel's controls moved, not covered (tested 2026-12-27, Autograph 2027.1.0)
+
+The Viewer cannot be covered like the other four panels: its picture is what it is for, and
+the plugin has no viewer of its own. What the project's owner asked for was a tidier
+arrangement of the Viewer's controls (a mockup: one bar above the picture, one below, the rest
+behind a button). It is built without imitating a single control: Autograph's own are moved.
+
+What the Viewer's content is made of (**observed** in
+`qrc:/com/leftangle/AppLib/QtResources/qml/Viewer/ViewerPanelContent.qml`, **tested** by walking
+it): a `Control` whose `contentItem` is a `ColumnLayout` holding, in this order,
+
+| Child | What |
+|---|---|
+| `VisualizationHorizontalLayout` | The display options bar (channels, exposure, sources, overlays, 2D / 3D, zoom) |
+| `ViewerActiveToolHorizontalLayout`, object name `_ViewerActiveToolHorizontalLayout` | The settings of the active tool, and the side panels button |
+| a `RowLayout` | The tools (`_ViewerVerticalToolBar`), the picture, the audio meter |
+| `__ViewerPanelContent_miniTimeline` and its scroll bar | The mini timeline |
+| `ViewerPlaybackHorizontalLayout` | Render settings, format, Timeline choice, time, playback, frame rate, colour picker |
+
+Most controls carry an object name that starts with `__ViewerPanelContent_`
+(`playForwardButton`, `timecodeInput`, `timelineComboBox`, `formatsComboBox`,
+`comp3DSelector`, `zoomSpinBox`...); the others are told by their QML type
+(`ViewerSwipeWidgetOptionsContainer`, `PostProcessingContainer`, `ZoomContainer`,
+`CameraSettings`) or by being the one unnamed `ToolPopupButton` of their row (overlays, render
+settings).
+
+What was learned (each **tested**, by `probes/test_viewer.py` unless said):
+
+- **A native control that is given another visual parent keeps working.** `control.parent =
+  ourSlot` in QML. The play buttons start and stop playback under a click where they sit now,
+  the step and first-frame buttons move the time, dropdowns open their own lists. What
+  Autograph connected to a control when it built the panel does not care where the control is
+  drawn, and the control's QObject parent does not change, only its visual one. This is the
+  way around "dropdowns cannot be set" ([tool-panel.md](tool-panel.md)): do not imitate a
+  native dropdown, move it.
+- **A slot must be a layout** (`RowLayout { onContentChanged: content.parent = this }`): a
+  control that leaves a layout keeps the size it last had, and inside a layout of ours it is
+  sized by its own implicit size and `Layout.*` values again.
+- **Never bind a slot's `visible` to its control's `visible`.** An item inside a hidden parent
+  reads `false`, so a slot that hides itself with its control never shows again. Repeat
+  Autograph's condition instead: the content item has `is3DView` and `sourceIsComp` (the
+  composition, or null).
+- **A native bar is folded without touching a binding**: `bar.Layout.maximumHeight = 0` and
+  `bar.clip = true`; `Number.POSITIVE_INFINITY` unfolds it. The attached `Layout` object of a
+  foreign item is reachable as `item.Layout` from a file that imports QtQuick.Layouts. Setting
+  `visible` would replace the native binding (`visible: viewerPanel.showViewerUI`) for good.
+- **An item added to a native layout** (`ourBar.parent = column`) is appended at the end.
+  Putting it first needs `QQuickItem.stackBefore(sibling)`, which QML cannot call and PySide
+  can; the layout follows the new order at once (`vw_backend.Backend.stackFirst`).
+- **A control that is given back** (`control.parent = itsOldRow`) is appended too, so the row's
+  order is put back the same way: note the row's children before anything is taken, and
+  afterwards call `order[i].stackBefore(order[i + 1])` from the last pair to the first
+  (`restoreOrder`). The test compares each of the five rows with the order Autograph builds
+  them in, after a switch off, and runs the layout a second time after that.
+- **A native bar's colour**: its `background` is a Rectangle bound to a constant of
+  `UICore.Style`; set `bar.background.color` and keep the old value to put it back.
+- The content item's `viewerPanel` is an object PySide cannot hand to Python (`Can't find
+  converter for 'LA_1_0::ViewerPanel*'`). Its properties (`showViewerUI`, `showMiniTimeline`,
+  `showOverviewTree`, `showMiniLayerStack`, `showAudioMeter`, `fullScreen`) are read and set in
+  QML. The audio meter's own checkbox also starts the content item's `audioMeterAnim`.
+- `ViewerPanel.setViewMode("3D")` (Python API) returned False for a composition whose only 3D
+  thing was a 2D layer switched to 3D, and True once the composition held a camera layer.
+
+How the plugin uses it. The Viewer is a fifth kind for the hub: the panel table that
+`init.py` hands to `ap_takeover.install` may name a host file of its own (`"host"`), and
+`ViewerHost.qml` is that for the Viewer. It has what the hub and `TabToggle.qml` expect of a
+host (`kind`, `nativeRoot`, `hub`, `backend`, `classic`, `flip()`, `tabToggle`), covers
+nothing, and does this once the Viewer's parts are found (it looks every 200 ms until then):
+
+| Where | What goes there |
+|---|---|
+| Top bar | A fold button for the tool settings row (outside the part that scrolls), the 2D / 3D choice, in 3D the renderer and the pass; in the middle the sources (Autograph's whole container: compare switch, second source, blend, main source, lock); at the right the zoom with the 100 % button, the fit button, in 3D the frame and look-at buttons and the camera |
+| Bottom bar | The Timeline choice; in the middle the mini-timeline switch, the time, the six playback buttons on boxes of the layout's own, the frame rate; at the right the format, the render settings, and the button for the options (outside the part that scrolls) |
+| Options card | Channels, exposure and gamma, display colour space, parent and used compositions, freeze, overlays, colour picker; checkboxes of the layout's own for the composition tree, the layer stack and the audio meter, which set the `viewerPanel` properties |
+| Left as it is | The tools at the left, the picture, the mini timeline, everything in the tab bar |
+
+The three native bars are folded; the tool settings row unfolds with the top bar's button
+(remembered in the takeover's settings file, `state.viewer.toolsOpen`). The four bars take the
+dark of the plugin's panels (`barColor`): Autograph's toolbar grey is lighter. The options
+card is a plain item inside the host, not a `Popup`: the native controls in it open popups of
+their own, and a press inside one of those would count as a press outside ours and close it.
+`AG4D_TAKEOVER=viewer` switches the layout on alone (the test does).
+
+Limits and what was not tried:
+
+- A control that a later Autograph adds to one of these bars is unknown to the layout and
+  stays in the folded bar: the "4D" button reaches it. The test lists every child of the five
+  rows (`ROWS`), so it fails as soon as the bars change.
+- In a narrow Viewer the bars scroll sideways, as Autograph's do. The bottom bar needs about
+  800 px before nothing is cut.
+- Not tried: a real mouse and keyboard, the Viewer in full screen, another UI scale, a
+  workspace switch with the layout on, a project that brings its own workspace.
 
 ## The URL interceptor: works, and must not be written in Python
 
