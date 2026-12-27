@@ -10,7 +10,7 @@ writes the three values below anew for each:
   ap_takeover.py with qml/takeover, which the standard edition does not hold. The plus
   edition's other extras are left out of the standard one in the same way (the list is
   PLUS_ONLY in tools/build_release.py) and loaded behind ``PLUS`` below: the viewer layout
-  (vw_backend.py).
+  (vw_backend.py), the palettes (pal_*.py).
 
 Both are the plugin ``autograph_4d``: one of them is installed at a time, and they share
 their settings and presets. The source tree is the plus edition, with "dev" for a version.

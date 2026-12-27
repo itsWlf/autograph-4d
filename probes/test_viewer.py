@@ -286,7 +286,9 @@ def s_start():
     S["native_tools"] = natives.get("_ViewerActiveToolHorizontalLayout")
     S["native_bottom"] = natives.get("ViewerPlaybackHorizontalLayout")
     heights = [round(S[n].height()) if S[n] is not None else None for n in ("native_top", "native_tools", "native_bottom")]
-    check("native_bars_folded", heights == [0, 0, 0], "heights of Autograph's display, tool and playback bars: %s" % heights)
+    # the tools (their settings row, their buttons at the left) show until the fold button hides them
+    check("native_bars_folded", heights[0] == 0 and heights[2] == 0 and heights[1] > 10,
+          "heights of Autograph's display, tool settings and playback bars: %s" % heights)
     check("own_bars_shown", shown(S["top"]) and shown(S["bottom"]),
           "top %sx%s bottom %sx%s" % (S["top"].width(), S["top"].height(), S["bottom"].width(), S["bottom"].height()))
     tools = find("_ViewerVerticalToolBar", content)
@@ -370,6 +372,11 @@ def s_places():
     check("tools_button_left_end", tools is not None and scene_x(top) <= scene_x(tools) <= scene_x(top) + 2 * tools.width(),
           "the tool settings button at %.0f, the bar starts at %.0f" % (scene_x(tools) if tools is not None else -1, scene_x(top)))
     check("options_closed", card is not None and not card.isVisible(), "the options card is closed at the start")
+    # what ends a bar reaches its edge: the fit button at the right, the Timeline choice at the left
+    fit, timeline = part(N + "toggleFitToFormatLocked"), part(N + "timelineComboBox")
+    gaps = (scene_x(top) + top.width() - scene_x(fit) - fit.width(), scene_x(timeline) - scene_x(bottom))
+    check("ends_reach_the_edges", 0 <= gaps[0] <= 12 and 0 <= gaps[1] <= 12,
+          "room right of the fit button %.1f, left of the Timeline choice %.1f" % gaps)
     capture("1_layout.png")
 
 
@@ -421,9 +428,20 @@ def s_tools():
 
 
 def s_tools_check():
+    """The fold button hides the tools: the column of tool buttons and the settings row."""
     backend = hub().backend("viewer")
-    check("tools_row_opens", backend.toolsOpen and S["native_tools"].height() > 10,
-          "toolsOpen %s, height of Autograph's tool settings row %s" % (backend.toolsOpen, S["native_tools"].height()))
+    sizes = (round(S["native_tools"].height()), round(S["tool_bar"].width()))
+    check("tools_fold_away", not backend.toolsOpen and sizes == (0, 0),
+          "toolsOpen %s, height of the tool settings row and width of the tool buttons: %s" % (backend.toolsOpen, sizes))
+    capture("3_tools_hidden.png")
+    click(S["tools_button"])
+
+
+def s_tools_back():
+    backend = hub().backend("viewer")
+    sizes = (round(S["native_tools"].height()), round(S["tool_bar"].width()))
+    check("tools_show_again", backend.toolsOpen and sizes[0] > 10 and sizes[1] >= 20,
+          "toolsOpen %s, height of the tool settings row and width of the tool buttons: %s" % (backend.toolsOpen, sizes))
     kids = S["column"].childItems()
     K.extend(kids)
     check("tools_row_below_top_bar", [kind_of(k) for k in kids][:3] == ["ag4dViewerTop", "VisualizationHorizontalLayout", "_ViewerActiveToolHorizontalLayout"],
@@ -549,6 +567,16 @@ def s_store():
     check("shows_with_viewer_ui", shown(S["top"]) and shown(S["bottom"]), "the bars are back with Show Viewer UI")
     backend = hub().backend("viewer")
     check("state_saved_by_backend", backend.save_state() == {"toolsOpen": True}, backend.save_state())
+    user = hub()._store.settings_file
+    check("user_file_untouched", bool(STORE_DIR) and os.path.normcase(os.path.dirname(user)) == os.path.normcase(STORE_DIR), user)
+    click(S["tools_button"])
+
+
+def s_end():
+    sizes = (round(S["native_tools"].height()), round(S["tool_bar"].width()))
+    check("tools_row_closes", not hub().backend("viewer").toolsOpen and sizes == (0, 0),
+          "toolsOpen %s, settings row height and tool buttons width %s" % (hub().backend("viewer").toolsOpen, sizes))
+    # the hub writes a panel's state when it differs from what it was: the tools are hidden now
     path = os.path.join(STORE_DIR, os.path.basename(hub()._store.settings_file)) if STORE_DIR else ""
     data = {}
     try:
@@ -556,17 +584,9 @@ def s_store():
             data = json.load(f)
     except Exception as e:
         data = {"error": repr(e)}
-    check("state_in_takeover_file", bool(STORE_DIR) and (data.get("state") or {}).get("viewer") == {"toolsOpen": True}
+    check("state_in_takeover_file", bool(STORE_DIR) and (data.get("state") or {}).get("viewer") == {"toolsOpen": False}
           and (data.get("kinds") or {}).get("viewer", {}).get("classic") is False,
           "state %r, kinds %r in the test's own settings file" % ((data.get("state") or {}).get("viewer"), (data.get("kinds") or {}).get("viewer")))
-    user = hub()._store.settings_file
-    check("user_file_untouched", bool(STORE_DIR) and os.path.normcase(os.path.dirname(user)) == os.path.normcase(STORE_DIR), user)
-    click(S["tools_button"])
-
-
-def s_end():
-    check("tools_row_closes", not hub().backend("viewer").toolsOpen and round(S["native_tools"].height()) == 0,
-          "toolsOpen %s, row height %s" % (hub().backend("viewer").toolsOpen, S["native_tools"].height()))
     capture("7_end.png")
 
 
@@ -621,10 +641,10 @@ def tab_button():
 
 
 STEPS = [(s_start, 7000), (s_scene, 500), (s_places, 2500), (s_play, 500), (s_play_check, 1200), (s_play_back, 800),
-         (s_play_back_check, 1000), (s_step, 600), (s_step_check, 800), (s_tools, 800), (s_tools_check, 800),
+         (s_play_back_check, 1000), (s_step, 600), (s_step_check, 800), (s_tools, 800), (s_tools_check, 800), (s_tools_back, 800),
          (s_options, 400), (s_options_check, 800), (s_options_close, 800), (s_3d, 800), (s_3d_check, 2500),
          (s_classic, 2500), (s_classic_check, 1000), (s_back, 800), (s_back_check, 1000), (s_ui, 800), (s_ui_check, 700),
-         (s_store, 2600), (s_end, 800), (s_second, 500), (s_second_check, 3500)]
+         (s_store, 2600), (s_end, 4500), (s_second, 500), (s_second_check, 3500)]
 UNTIL = os.environ.get("AG_UNTIL", "")
 
 

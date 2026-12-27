@@ -9,7 +9,9 @@
 //   parent. A moved control works as before (its code, and what Autograph connected to it, do
 //   not depend on where it is drawn), so nothing is imitated and nothing can fall behind.
 // - The three native bars (display options, tool settings, playback) are folded to no height.
-//   The tool settings row unfolds again with the button at the left end of the top bar.
+//   The button at the left end of the top bar shows and hides the tools: the row with the
+//   settings of the active tool and the column of tool buttons at the left of the picture
+//   (the tools can also be buttons of a palette, so the Viewer does not have to show them).
 // - What has no place in the bars sits in a card that the button at the right end of the
 //   bottom bar opens.
 // - Switched off (the "4D" button in the tab bar, takeover/TabToggle.qml), every control goes
@@ -54,6 +56,7 @@ Item {
     property var taken: []                  // [control, the parent it came from, its slot]
     property var orders: []                 // [native row, its children before a control was taken]
     property var clips: ({})                // part name -> its `clip` before it was folded
+    property var widths: ({})               // part name -> its least width before it was folded sideways
     property var shades: ({})               // part name -> its background colour before it was darkened
     property int tries: 0
     readonly property var viewerPanel: nativeRoot ? nativeRoot.viewerPanel : null
@@ -227,6 +230,20 @@ Item {
         item.clip = on ? true : clips[name]
     }
 
+    // The same for a part that stands upright in a row (the column of tool buttons): no width.
+    function foldWide(name, on) {
+        var item = parts[name]
+        if (!item)
+            return
+        if (clips[name] === undefined) {
+            clips[name] = item.clip
+            widths[name] = item.Layout.minimumWidth
+        }
+        item.Layout.minimumWidth = on ? 0 : widths[name]
+        item.Layout.maximumWidth = on ? 0 : Number.POSITIVE_INFINITY
+        item.clip = on ? true : clips[name]
+    }
+
     // A native bar's background in the layout's dark, or in its own colour again.
     function shade(name, on) {
         var item = parts[name]
@@ -262,6 +279,7 @@ Item {
             fold("top", true)
             fold("bottom", true)
             fold("tools", !toolsOpen)
+            foldWide("toolBar", !toolsOpen)
             shade("tools", true)
             shade("toolBar", true)
             arranged = true
@@ -295,6 +313,7 @@ Item {
             fold("top", false)
             fold("bottom", false)
             fold("tools", false)
+            foldWide("toolBar", false)
             shade("tools", false)
             shade("toolBar", false)
         } catch (e) { console.warn("Autograph 4D: unfolding the Viewer's bars failed: " + e) }
@@ -311,7 +330,7 @@ Item {
     }
     onReplacedChanged: apply()
     onFailureChanged: apply()
-    onToolsOpenChanged: if (arranged) { try { fold("tools", !toolsOpen) } catch (e) { } }
+    onToolsOpenChanged: if (arranged) { try { fold("tools", !toolsOpen); foldWide("toolBar", !toolsOpen) } catch (e) { } }
 
     // Look up from the native panel to its tab view, then for the switch in that tab bar.
     function findTabToggle() {
@@ -430,8 +449,11 @@ Item {
     }
 
     // Three groups in a bar: left, middle (centred in the bar where there is room), right.
+    // `shift` moves the middle sideways: a bar has a fold button beside this item, at one end
+    // only, and the middle group is centred in the bar, not in what the button leaves.
     component Zones: Item {
         id: zones
+        property real shift: 0
         property alias lead: leftRow.data
         property alias middle: middleRow.data
         property alias tail: rightRow.data
@@ -449,7 +471,7 @@ Item {
             spacing: 6 * host.u
             anchors.verticalCenter: parent.verticalCenter
             x: Math.round(Math.max(leftRow.width + zones.gap,
-                                   Math.min((zones.width - width) / 2, zones.width - rightRow.width - zones.gap - width)))
+                                   Math.min((zones.width - width) / 2 + zones.shift, zones.width - rightRow.width - zones.gap - width)))
         }
         RowLayout {
             id: rightRow
@@ -478,7 +500,7 @@ Item {
 
     // ---- the top bar: tool settings, view, what is shown, zoom
     // In both bars the fold button stays outside the part that scrolls when the Viewer is
-    // narrow, and an empty item of its width at the other end keeps the middle group centred.
+    // narrow; the controls at the other end reach the edge of the bar.
     UICore.ToolBar {
         id: topBar
         objectName: "ag4dViewerTop"
@@ -494,7 +516,7 @@ Item {
                 id: toolsButton
                 objectName: "ag4dViewerTools"
                 on: host.toolsOpen
-                tip: host.toolsOpen ? "Hide the settings of the active tool" : "Show the settings of the active tool"
+                tip: host.toolsOpen ? "Hide the tools and the settings of the active tool" : "Show the tools and the settings of the active tool"
                 onClicked: if (host.backend) host.backend.toolsOpen = !host.backend.toolsOpen
             }
             UICore.ToolBar.InnerScrollableItem {
@@ -505,6 +527,7 @@ Item {
                 Layout.fillHeight: true
 
                 content: Zones {
+                    shift: -(toolsButton.width + 4 * host.u) / 2
                     lead: [
                         Slot { id: viewSlot; show: host.isComp },
                         Slot { id: delegateSlot; show: host.is3D },
@@ -528,7 +551,6 @@ Item {
                     ]
                 }
             }
-            Item { implicitWidth: toolsButton.implicitWidth }
         }
     }
 
@@ -544,7 +566,6 @@ Item {
             anchors.fill: parent
             spacing: 4 * host.u
 
-            Item { implicitWidth: optionsButton.implicitWidth }
             UICore.ToolBar.InnerScrollableItem {
                 contentOrientation: UICore.ScrollableItem.Horizontal
                 contentHorizontalResizeMode: UICore.ScrollableItem.AtLeastFillAvailableSize
@@ -553,6 +574,7 @@ Item {
                 Layout.fillHeight: true
 
                 content: Zones {
+                    shift: (optionsButton.width + 4 * host.u) / 2
                     lead: [
                         Slot { id: timelineSlot }
                     ]

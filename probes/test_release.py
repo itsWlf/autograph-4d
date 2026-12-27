@@ -47,7 +47,8 @@ MENU = "Autograph 4D"           # the sub-menu of the Panels menu, and the plugi
 # what replace mode puts into the window, and into the plugin's menu
 HOSTS = {"timeline": "outlinerRoot", "inspector": "attributesPanelRoot", "project": "sourcesRoot", "render": "renderQueueRoot"}
 VIEWER_HOST = "ag4dHost_viewer"                 # the viewer layout's host inside Autograph's own Viewer
-PLUS_MODULES = ("ap_takeover", "vw_backend")    # what the standard edition does not hold
+PLUS_MODULES = ("ap_takeover", "vw_backend", "pal_backend", "pal_commands", "pal_store")     # what the standard edition does not hold
+PALETTE = "Palette"                             # the plus edition's panel that can be open several times
 HOST_PREFIX, TOGGLE_NAME = "ag4dHost_", "ag4dTabToggle"
 STOP_ENTRY = "Stop Replacing Autograph's Panels (from the next start)"
 OPENED = ("Presets", "presetsRoot")     # the panel that is opened: no edition shows it inside a panel of Autograph's
@@ -215,6 +216,11 @@ def s_menus():
     want = PANELS + ([NODE_GRAPH] if S.get("new_enough") else [])
     listed = [p for p in want if "%s / %s" % (MENU, p) in panels]
     check("panels_in_menu", listed == want, "in Panels > %s: %s of %s; the menu: %s" % (MENU, listed, want, [e for e in panels if MENU in e][:12]))
+    palettes = [e for e in panels if PALETTE in e]
+    if EDITION == "plus":
+        check("plus_has_palettes", bool(palettes) and all(MENU in e for e in palettes), "the Panels menu's entries for palettes: %s" % palettes)
+    else:
+        check("standard_has_no_palettes", not palettes, palettes)
     own = menu(MENU)
     replace_entries = [e for e in (own or []) if "Replac" in e or "Autograph's View" in e]
     if EDITION == "plus":

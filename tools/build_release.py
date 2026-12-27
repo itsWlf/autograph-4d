@@ -16,7 +16,8 @@ installed at a time, and they share their settings and presets.
 
 What makes an edition (see plugins/autograph_4d/ap_build.py):
 - ap_build.py is written with the edition's name, the version and the commit;
-- the standard edition leaves out the files of PLUS_ONLY (replace mode, the viewer layout).
+- the standard edition leaves out the files of PLUS_ONLY (replace mode, the viewer layout,
+  the palettes).
 Before anything is written the build checks that every Python file parses and that nothing in
 the standard edition needs a file it does not hold. Afterwards it reads each zip back.
 
@@ -42,8 +43,11 @@ EDITIONS = {                                    # edition -> the middle of its z
 }
 # What only the plus edition holds: files, and folders (with their slash). Paths below the
 # plugin's folder, with forward slashes.
-PLUS_ONLY = ("ap_takeover.py", "vw_backend.py", "qml/takeover/")
-PLUS_MODULES = ("ap_takeover", "vw_backend")    # their module names: imported only behind the edition's switch
+PLUS_ONLY = ("ap_takeover.py", "vw_backend.py", "qml/takeover/",             # replace mode, the viewer layout
+             "pal_backend.py", "pal_commands.py", "pal_store.py", "qml/palette/", "qml/icons/pal_panel.svg")    # palettes
+# their module names: imported only behind the edition's switch
+PLUS_MODULES = ("ap_takeover", "vw_backend", "pal_backend", "pal_commands", "pal_store")
+PLUS_OWN = PLUS_MODULES                         # a module of the plus edition may import another one freely
 SWITCH = re.compile(r"\bap_build\.(PLUS|REPLACE_MODE)\b")      # what an `if` asks that is the edition's switch
 SKIP_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
 SKIP_FILES = re.compile(r"(\.py[cod]|\.bak|\.tmp|\.swp|\.log|~)$|^(\.DS_Store|Thumbs\.db|desktop\.ini)$")
@@ -144,6 +148,8 @@ def check(edition, files, info):
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
             for name in names:
+                if path[:-3] in PLUS_OWN:
+                    continue        # the file itself is left out of the standard edition
                 if name.split(".")[0] in PLUS_MODULES and not _behind_switch(node, parents):
                     problems.append("%s line %d imports %s outside `if ap_build.PLUS:`; the standard edition "
                                     "does not hold that module" % (path, node.lineno, name))

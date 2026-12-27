@@ -15,7 +15,7 @@ backends of the panels that replace a native one. It has two jobs:
   the bar that goes first into the Viewer's column is put there from here, and when the
   controls return to their rows the rows' old order is restored from here.
 - what the layout remembers (kept by the hub with the other panels' workspace state): whether
-  the tool settings row is unfolded.
+  the tools show (the column of tool buttons and the row with the active tool's settings).
 
 Plus edition only: init.py imports this module behind ``ap_build.PLUS``.
 """
@@ -34,7 +34,7 @@ class Backend(QObject):
 
     def __init__(self):
         super().__init__()
-        self._tools_open = False        # the tool settings row below the top bar shows
+        self._tools_open = True         # the tool buttons and the active tool's settings row show
         self._native = None             # the native panel's content item (kept referenced)
 
     # ---- for the hub

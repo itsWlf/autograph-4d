@@ -6,7 +6,8 @@ options in a panel of their own), is registered only when the environment variab
 AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu.
 The plus edition (ap_build.py says which one this is) also shows four of them inside
 Autograph's own panels (replace mode, ap_takeover.py) and rearranges the controls of
-Autograph's own Viewer (the viewer layout, vw_backend.py).
+Autograph's own Viewer (the viewer layout, vw_backend.py), and it has the palettes: panels
+without a tab bar that hold buttons to create things (pal_backend.py; several can be open).
 
 Autograph runs this file at start-up because it is ``<scripts dir>/autograph_4d/init.py``.
 This file follows three rules, and breaking one crashes Autograph:
@@ -48,6 +49,7 @@ log("%s (%s edition%s)" % (ap_build.title(), ap_build.EDITION, ", commit " + ap_
 ap_backend = ap_native = ap_parent = ap_store = ap_live = ap_takeover = rq_backend = ol_backend = tp_backend = sp_backend = pp_backend = None
 ng_plugin = None
 vw_backend = None
+pal_backend = None
 if SUPPORTED:
     import ap_backend  # noqa: E402
     import ap_live  # noqa: E402
@@ -114,6 +116,13 @@ if SUPPORTED:
             vw_backend = None
             log("viewer layout: import failed:" + chr(10) + traceback.format_exc())
 
+    if ap_build.PLUS:       # the palettes: not in the standard edition either
+        try:
+            import pal_backend  # noqa: E402
+        except Exception:
+            pal_backend = None
+            log("palettes: import failed:" + chr(10) + traceback.format_exc())
+
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
 MENU_TITLE = "Autograph 4D"
 PANEL_ID = "com.wolfnimations.autograph.AttributesPanel"
@@ -151,6 +160,11 @@ PP_PANEL_ID = "com.wolfnimations.autograph.PresetsPanel"
 PP_PANEL_LABEL = "Presets"
 PP_QML = os.path.join(PLUGIN_DIR, "qml", "Presets.qml")
 PP_ICON = os.path.join(PLUGIN_DIR, "icon_presets.svg")
+
+PAL_PANEL_ID = "com.wolfnimations.autograph.PalettePanel"
+PAL_PANEL_LABEL = "Palette"
+PAL_QML = os.path.join(PLUGIN_DIR, "qml", "palette", "Main.qml")
+PAL_ICON = os.path.join(PLUGIN_DIR, "qml", "icons", "pal_panel.svg")
 
 HOST_QML = os.path.join(PLUGIN_DIR, "qml", "takeover", "Host.qml")
 VIEWER_HOST_QML = os.path.join(PLUGIN_DIR, "qml", "takeover", "ViewerHost.qml")
@@ -345,6 +359,24 @@ class NodeGraphPanel(_Panel):
         return item
 
 
+class PalettePanel(_Panel):
+    """A palette (pal_backend.py, qml/palette/Main.qml; plus edition). The one panel class here
+    that can be open more than once. Its buttons are the user's (a file in %LOCALAPPDATA%); the
+    workspace holds which palette a panel shows."""
+    NAME, QML = "palette", PAL_QML
+
+    def new_backend(self):
+        return pal_backend.Backend()
+
+    def createMainItem(self):
+        item = super().createMainItem()
+        try:
+            self._backend.set_panel_item(item)
+        except Exception:
+            log("palette: createMainItem failed:" + chr(10) + traceback.format_exc())
+        return item
+
+
 # Everything handed to Autograph must also be referenced from module globals, or Autograph
 # crashes on quit: module-level functions as callbacks (no lambdas), and every panel instance
 # kept in this list.
@@ -392,6 +424,12 @@ def _make_presets_panel():
 
 def _make_node_graph_panel():
     panel = NodeGraphPanel()
+    _live_panels.append(panel)
+    return panel
+
+
+def _make_palette_panel():
+    panel = PalettePanel()
     _live_panels.append(panel)
     return panel
 
@@ -732,6 +770,10 @@ if SUPPORTED:
         Autograph.app.registerPanelClass(_make_node_graph_panel, ng_plugin.PANEL_ID, ng_plugin.PANEL_LABEL, ng_plugin.ICON, True)
         ng_plugin.start()       # the new-layer entry, the icons in the Project panel
         log("registered panel %s" % ng_plugin.PANEL_ID)
+    if pal_backend is not None:
+        # False: not a singleton, so its menu entry is a sub-menu that opens one more each time
+        Autograph.app.registerPanelClass(_make_palette_panel, PAL_PANEL_ID, PAL_PANEL_LABEL, PAL_ICON, False)
+        log("registered panel %s" % PAL_PANEL_ID)
     _start_menu_timer()
 else:
     log("Autograph 4D needs Autograph %d or newer; this is %s, so no panel was added." % (MIN_VERSION, getattr(Autograph, "VERSION_STRING", "?")))

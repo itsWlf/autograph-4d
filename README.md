@@ -31,7 +31,7 @@ A release comes in two editions. Take one of them:
 | Download | What it is |
 |---|---|
 | `autograph_4d_<version>.zip` | **Autograph 4D**: the panels, opened from **Panels > Autograph 4D** and used beside Autograph's own |
-| `autograph_4d_plus_<version>.zip` | **Autograph 4D+**: the same panels, and replace mode. Autograph's own Timeline, Inspector, Project panel and Render Manager show them, with a **4D** button in each tab bar that switches a panel back to Autograph's own view, and Autograph's own Viewer gets a tidier arrangement of its controls. See "Replace mode" and "Viewer layout" below |
+| `autograph_4d_plus_<version>.zip` | **Autograph 4D+**: the same panels, and replace mode. Autograph's own Timeline, Inspector, Project panel and Render Manager show them, with a **4D** button in each tab bar that switches a panel back to Autograph's own view, Autograph's own Viewer gets a tidier arrangement of its controls, and there are palettes: strips of buttons without a tab bar. See "Replace mode", "Viewer layout" and "Palettes" below |
 
 1. Download one of the two zips of a release. (Without a release: download or clone this repository and run `tools\build-release.ps1`, see "Building a release". The folder `plugins/autograph_4d` as it is in the repository is the plus edition.)
 2. Unzip it into Autograph's start-up scripts folder, `Documents\Maxon\Autograph\Python`. Create the `Python` folder if it is not there. The result must be `Documents\Maxon\Autograph\Python\autograph_4d\init.py`.
@@ -68,14 +68,28 @@ It has been run by the automated tests only, not yet by hand.
 
 The plus edition also rearranges Autograph's own **Viewer**. Nothing of it is rebuilt: the Viewer's own controls are moved into two tidier bars, so each of them works exactly as before.
 
-- **Top bar**: a fold button that shows the settings of the active tool (hidden until you ask for them), the 2D / 3D choice, in the middle the sources that are shown and compared, at the right the zoom. In the 3D view the renderer, the pass, the frame and look-at buttons and the camera take the zoom's place.
+- **Top bar**: a fold button that shows and hides the tools (the tool buttons at the left of the picture and the row with the settings of the active tool), the 2D / 3D choice, in the middle the sources that are shown and compared, at the right the zoom. In the 3D view the renderer, the pass, the frame and look-at buttons and the camera take the zoom's place.
 - **Bottom bar**: the Timeline the Viewer follows, the time, the playback buttons (backwards and forwards), the frame rate, the format and the render settings.
 - **Viewer options**: the button at the right end of the bottom bar opens a card with everything that has no place in the bars: channels, exposure and gamma, display colour space, parent and used compositions, freeze, overlays, the colour picker, and the composition tree, layer stack and audio meter beside the picture.
-- The tools stay at the left of the picture, and all bars of the Viewer take the darker colour of the Autograph 4D panels.
+- The tools are at the left of the picture until you fold them away; they can also be buttons of a palette. All bars of the Viewer take the darker colour of the Autograph 4D panels.
 - The **4D** button in the Viewer's tab bar switches to Autograph's own arrangement and back; every control then sits where Autograph has it. Each Viewer panel has its own button, and **Autograph 4D > Viewer: Autograph 4D Layout or Autograph's View** switches all of them.
 - It comes with replace mode: on when replace mode is on, and off with it.
 
 It has been run by the automated tests only, not yet by hand. In a narrow Viewer the bars scroll sideways like Autograph's own.
+
+## Palettes (Autograph 4D+, experimental)
+
+A palette is a strip of buttons without a tab bar, as in Cinema 4D: one click makes a layer, adds an effect, switches a tool. Open one with **Panels > Autograph 4D > Palette > New Palette Panel**; you can have several.
+
+- **Where it sits**: a new palette docks at the right edge of the window, as narrow as its buttons. **Move To** in its menu puts it at another edge. A wide palette is a row, a tall one a column, and the buttons wrap when they do not fit.
+- **Its menu**: right-click anywhere on it, or click the dotted grip at its start. **Show Tab Bar** brings Autograph's tab bar back for as long as you need it (to drag the palette somewhere, rename or close it the usual way).
+- **Add Button**: every kind of layer of the Timeline's new-layer menu, the **tools** of the Viewer, the **generators** and **modifiers** (a menu of Autograph's categories, each with its effects beside it), your layer, generator and modifier **presets** (also by dragging them in from the Presets panel), and project items (new composition, folder, audio mix, import). **Search…** finds any of them by name. **Divider** puts a line between two groups of buttons.
+- A button of a tool is lit while that tool is on, as in the Viewer. Drag a button to move it; its menu removes it.
+- **Palette** in the menu: show another palette in this strip, make a new one (every kind of layer, 2D layers, 3D objects and lights, or empty), copy, rename or delete it. Icon size: small, medium, large.
+- Which buttons a palette holds is yours, not a project's: it is kept in one file for all projects (see "Files the plugin writes"). A layout remembers which palette each strip shows.
+- Layer and effect buttons work through Autograph's own menus, so the Timeline has to be somewhere in the layout, and the Viewer for the tool buttons (a tab that is not in front is enough).
+
+It has been run by the automated tests only, not yet by hand.
 
 ## What the panels do
 
@@ -186,6 +200,7 @@ Besides the project file and the workspace, the plugin keeps a few files in `%LO
 | `Autograph-autograph_4d-preset-library.json` | Your favourites and preset folders (Presets) |
 | `Autograph-autograph_4d-catalog.json` | A cache of generator and modifier names; safe to delete |
 | `Autograph-autograph_4d.log` | The plugin's log, started fresh each session |
+| `Autograph-autograph_4d-palettes.json` | Palettes (plus edition): your palettes and their buttons, written at the first change |
 | `Autograph-autograph_4d-takeover.json` | Replace mode (plus edition): whether it is on, which view each panel shows, the replaced panels' layout settings |
 | `Autograph-autograph_4d-takeover-projects.json` | Replace mode (plus edition): the replaced panels' data per project file (tree places, render folders, the Sources order) |
 
@@ -228,7 +243,7 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   `test-persistence` (what the panels keep in the workspace and project files, through a
   real workspace switch and a real save and reopen) and `test-new-features` (the features
   added after 0.1.0, with one regression check per fault fixed after the code review).
-  `test-takeover` runs replace mode and `test-viewer` the viewer layout. The panel tests run on the replaced panels when the
+  `test-takeover` runs replace mode, `test-viewer` the viewer layout and `test-palette` the palettes. The panel tests run on the replaced panels when the
   environment has `AG4D_TAKEOVER=1` (`$env:AG4D_TAKEOVER = "1"` before the command); without
   it a test runs with replace mode off, whatever you have switched on for yourself.
   The Node Graph has three: `test-ng-panel` (the panel, by mouse and key events),
@@ -246,7 +261,7 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   ```
 
   It prints one line per run: the exit line, the number of checks, the failed checks and errors.
-  `-Tests` also takes `takeover`, `viewer`, `release`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
+  `-Tests` also takes `takeover`, `viewer`, `palette`, `release`, `ng-panel`, `ng-project` and `ng-graph`. Its exit code is 0
   when every run passed, 1 when a check failed or a run left no new result, 3 when it stopped
   on an error or could not put all your files back (it says which, and where they are). If a
   run is killed before it ends, the next run puts your files back before anything else, and

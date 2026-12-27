@@ -10,7 +10,7 @@ Code: `plugins/autograph_4d/ap_takeover.py` (the hub), `qml/takeover/Host.qml` (
 into a native panel), the hooks at the end of `init.py`. Test: `tools\test-takeover.ps1`
 (`probes/test_takeover.py`, 54 checks). The Viewer is not covered but rearranged:
 `vw_backend.py`, `qml/takeover/ViewerHost.qml`, `tools\test-viewer.ps1`
-(`probes/test_viewer.py`, 61 checks), section "The viewer layout" below.
+(`probes/test_viewer.py`, 63 checks), section "The viewer layout" below.
 
 ## What a plugin can do to a native panel
 
@@ -277,13 +277,19 @@ nothing, and does this once the Viewer's parts are found (it looks every 200 ms 
 
 | Where | What goes there |
 |---|---|
-| Top bar | A fold button for the tool settings row (outside the part that scrolls), the 2D / 3D choice, in 3D the renderer and the pass; in the middle the sources (Autograph's whole container: compare switch, second source, blend, main source, lock); at the right the zoom with the 100 % button, the fit button, in 3D the frame and look-at buttons and the camera |
+| Top bar | A fold button for the tools (outside the part that scrolls), the 2D / 3D choice, in 3D the renderer and the pass; in the middle the sources (Autograph's whole container: compare switch, second source, blend, main source, lock); at the right the zoom with the 100 % button, the fit button, in 3D the frame and look-at buttons and the camera |
 | Bottom bar | The Timeline choice; in the middle the mini-timeline switch, the time, the six playback buttons on boxes of the layout's own, the frame rate; at the right the format, the render settings, and the button for the options (outside the part that scrolls) |
 | Options card | Channels, exposure and gamma, display colour space, parent and used compositions, freeze, overlays, colour picker; checkboxes of the layout's own for the composition tree, the layer stack and the audio meter, which set the `viewerPanel` properties |
-| Left as it is | The tools at the left, the picture, the mini timeline, everything in the tab bar |
+| Left as it is | The picture, the mini timeline, everything in the tab bar. The tools at the left stay too, until the fold button hides them |
 
-The three native bars are folded; the tool settings row unfolds with the top bar's button
-(remembered in the takeover's settings file, `state.viewer.toolsOpen`). The four bars take the
+The three native bars are folded. The top bar's button shows and hides the tools, both the
+row with the active tool's settings (its height) and the column of tool buttons at the left of
+the picture (its width: `Layout.maximumWidth = 0` and `Layout.minimumWidth = 0`, the column's
+own least width of 30 kept to be put back). They show until the user folds them away, which
+is remembered in the takeover's settings file (`state.viewer.toolsOpen`); with them hidden the
+tools are still switched by the buttons of a palette ([palettes.md](palettes.md)). What ends a
+bar reaches its edge: the fold buttons sit outside the part that scrolls, and the middle group
+is centred in the bar, not in what a button leaves (`Zones.shift`). The four bars take the
 dark of the plugin's panels (`barColor`): Autograph's toolbar grey is lighter. The options
 card is a plain item inside the host, not a `Popup`: the native controls in it open popups of
 their own, and a press inside one of those would count as a press outside ours and close it.

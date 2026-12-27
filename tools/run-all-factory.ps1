@@ -25,7 +25,7 @@ $lock = Join-Path $env:TEMP "ag4d_factory.lock"
 $pairs = @(@($park, $ws, "workspaces"), @($park2, $ws2, "workspaces_documents"))
 
 $out = @{ panel = "panel"; outliner = "outliner"; "render-queue" = "rq"; sources = "sources"; presets = "presets"; toolpanel = "toolpanel"; takeover = "takeover_test"
-          release = "release"; viewer = "viewer_test"
+          release = "release"; viewer = "viewer_test"; palette = "palette"
           "ng-panel" = "test_ng_panel.txt"; "ng-project" = "test_ng_project.txt"; "ng-graph" = "test_ng_graph.txt"; script = "" }
 
 function Get-Hashes {
