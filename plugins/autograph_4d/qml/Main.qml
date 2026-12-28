@@ -67,6 +67,20 @@ Rectangle {
 
     // ---------------------------------------------------------------- popups shared by all rows
     function openEffectPopup(item, rowId, kind, mode) { effectPopup.openFor(item, rowId, kind, mode) }
+    // The plus of the mask box: the generator popup with its layer list open. What is chosen is
+    // added to the list of masks (the backend's slots know the box by its row).
+    function openMaskPopup(item, rowId) {
+        effectPopup.openFor(item, rowId, "gen", "add")
+        effectPopup.showLayers = effectPopup.layers.length > 0
+    }
+    // The mask box is made anew with the rows after every change of its list. What it keeps
+    // across that: how far its list is scrolled, and the number of masks there were when one
+    // was added at the end (-1: none was), so that the new box shows the new mask.
+    property real maskScroll: 0
+    property int maskGrowFrom: -1
+    // ... and which of its lines are selected, for the layer `maskSelOwner`
+    property var maskSel: []
+    property string maskSelOwner: ""
     // New Parent: the generator popup's layer list on its own
     // The layer list of a New Parent field, and of a link to a layer (`title`: the list's heading
     // for such a link).
@@ -1410,18 +1424,32 @@ Rectangle {
                         y: rowList.contentY         // a child of the list scrolls with it: stay at its top
                         width: Math.max(1, Math.round(root.u))
                         height: Math.min(rowList.height, rowList.contentHeight)
-                        color: labelDividerArea.containsMouse || labelDividerArea.pressed ? UICore.Theme.highlightColor : "transparent"
+                        color: (labelDividerArea.containsMouse && !labelDividerArea.overBox) || labelDividerArea.pressed ? UICore.Theme.highlightColor : "transparent"
                         MouseArea {
                             id: labelDividerArea
                             anchors.fill: parent
                             anchors.leftMargin: -3 * root.u
                             anchors.rightMargin: -3 * root.u
                             hoverEnabled: true
-                            cursorShape: Qt.SplitHCursor
+                            cursorShape: overBox ? Qt.ArrowCursor : Qt.SplitHCursor
                             preventStealing: true
+                            // The handle runs down the whole list, over the mask box too, whose
+                            // lines have no names | values border: there it lets the mouse through.
+                            property bool overBox: false
+                            function boxAt(mouse) {
+                                var p = mapToItem(rowList, mouse.x, mouse.y)
+                                var it = rowList.itemAt(p.x, p.y + rowList.contentY)
+                                return !!it && it.kind === "masks"
+                            }
+                            onPressed: function(mouse) {
+                                if (boxAt(mouse))
+                                    mouse.accepted = false
+                            }
                             onPositionChanged: function(mouse) {
-                                if (!pressed)
+                                if (!pressed) {
+                                    overBox = boxAt(mouse)
                                     return
+                                }
                                 var p = mapToItem(rowList, mouse.x, mouse.y)
                                 root.backend.labelSplit = Math.max(60, (p.x - 27 * root.u) / root.u)
                             }

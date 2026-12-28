@@ -23,6 +23,7 @@ from PySide6.QtQml import QQmlComponent
 
 import ap_hints as hints
 import ap_icons
+import ap_masks
 import ap_native
 from ap_catalog import Catalog, effect_icon, make_effect
 from ap_log import log
@@ -44,6 +45,8 @@ MAX_EFFECT_DEPTH = 12       # how deep modifiers on modifiers are followed (a gu
 LAYER_IMAGE_ID = "Autograph.GetLayerImageGenerator"
 # the code editor of a text value (the Shadertoy's source code): its height at 100 % UI scale
 CODE_HEIGHT_DEFAULT, CODE_HEIGHT_MIN, CODE_HEIGHT_MAX = 260.0, 80.0, 2000.0
+MASK_LINE = 26.0            # px at 100 %: one line of the mask box (MaskBox.qml lineHeight)
+MASK_HEIGHT_DEFAULT, MASK_HEIGHT_MIN, MASK_HEIGHT_MAX = 3 * MASK_LINE, MASK_LINE, 30 * MASK_LINE
 LINK_PREFIX = "Link: "      # how a link to another Param is named where a generator's name goes
 DEPENDENT_SCAN_STEP = 60    # Params read per tick by the search for linked-to values (about 5 ms)
 MEDIA_ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/Medias_Types/"
@@ -95,10 +98,32 @@ def _dtype(param):
         return ""
 
 
-def _eff_icon(kind, eff):
-    """Icon of an applied generator / modifier."""
+_class_names = {}      # class ID -> the name Autograph gives a new effect of that class
+
+
+def _class_name(eff):
+    """The UI name of an effect's class, for one that was renamed (icons go by that name).
+    Autograph 2027.1 tells an effect's class; the name is read off a new effect of it, once."""
     try:
-        return effect_icon(kind, eff.getDisplayName(), eff.dataType.name)
+        cid = eff.getClassID()
+    except Exception:
+        return ""
+    if not cid:
+        return ""
+    if cid not in _class_names:
+        fresh = make_effect(cid)
+        try:
+            _class_names[cid] = fresh.getDisplayName() if fresh is not None else ""
+        except Exception:
+            _class_names[cid] = ""
+    return _class_names[cid]
+
+
+def _eff_icon(kind, eff):
+    """Icon of an applied generator / modifier, also when it was given another name."""
+    try:
+        dtype = eff.dataType.name
+        return effect_icon(kind, eff.getDisplayName(), dtype) or effect_icon(kind, _class_name(eff), dtype)
     except Exception:
         return ""
 
@@ -145,6 +170,7 @@ def source_icon(gen):
             return MEDIA_ICONS + "Composition"
         if gen.getProjectItem() is not None:
             return MEDIA_ICONS + "Video"
+        return effect_icon("gen", _class_name(gen), gen.dataType.name)      # a renamed generator
     except Exception:
         pass
     return ""
@@ -423,6 +449,7 @@ class Backend(QObject):
         self._primary_name = ""
         self._tabs = []             # [{id, label}]
         self._active_tabs = ["position"]
+        self._tab_memory = {}       # tab ids of a kind of object -> the tabs last shown of them
         self._tab_items = {}        # tab id -> [top-level Params of the primary]
         self._collapse = {}         # row key -> bool, user overrides
         self._rows_by_id = {}
@@ -438,6 +465,7 @@ class Backend(QObject):
         self._macro = False
         self._stack_comp = None     # the composition refresh_stack works on, when it is not the Timeline's
         self._code_heights = {}     # Param unique name -> height (px at 100 %) of its code editor, when resized
+        self._mask_height = MASK_HEIGHT_DEFAULT     # of the mask box's list (px at 100 %), for every layer
         self._dep = {}              # id -> Param that another Param of the composition is linked to
         self._dep_new = {}          # the same, of the scan that is running
         self._dep_walk = None       # that scan: a generator over the composition's Params
@@ -707,7 +735,7 @@ class Backend(QObject):
                 "activeTabs": list(self._saved_tabs if self._saved_tabs is not None else self._active_tabs),
                 "overviewRatio": self._overview_ratio, "treeSplit": self._tree_split,
                 "labelSplit": self._label_split,
-                "codeHeights": dict(self._code_heights)}
+                "codeHeights": dict(self._code_heights), "maskHeight": self._mask_height}
 
     def load_state(self, data):
         """Take back what the workspace kept: which sections show, where the dividers sit, the
@@ -736,6 +764,10 @@ class Backend(QObject):
                     self._code_heights[str(k)] = max(CODE_HEIGHT_MIN, min(CODE_HEIGHT_MAX, float(v)))
                 except (TypeError, ValueError):
                     pass
+        try:
+            self._mask_height = max(MASK_HEIGHT_MIN, min(MASK_HEIGHT_MAX, float(data.get("maskHeight", MASK_HEIGHT_DEFAULT))))
+        except (TypeError, ValueError):
+            self._mask_height = MASK_HEIGHT_DEFAULT
         tabs = data.get("activeTabs")
         if isinstance(tabs, list) and tabs:
             self._active_tabs = [str(t) for t in tabs]
@@ -770,6 +802,7 @@ class Backend(QObject):
         self._sel_targets = []
         self._clip = None
         self._shape_add = None
+        ap_masks.release()
         self._tag_base = None
         self._sel_rows = []
         self._key_paint, self._key_paint_own = None, False     # its undo step was closed above
@@ -943,6 +976,7 @@ class Backend(QObject):
             self._sel_targets = list(raw)
             if pending:
                 self._clear_focus()
+                self._remember_tabs()
                 self._saved_tabs = list(self._active_tabs)
                 self._focus = pending
                 self._focus_owner = targets[0].getUniqueName()
@@ -1046,11 +1080,22 @@ class Backend(QObject):
         self.targetChanged.emit()
         self.tagSelChanged.emit()
 
+    def _remember_tabs(self):
+        """Note which of the present tabs are shown, under the tabs' ids: the next object with
+        the same tabs starts with them."""
+        old = tuple(t["id"] for t in self._tabs)
+        kept = [t for t in self._active_tabs if t in old]
+        if kept:
+            self._tab_memory[old] = kept
+
     def _build_tabs(self):
         """The tabs of the Properties. Autograph groups an object's Params into "forms". A 2D
         layer has one long form, so its Params are sorted into tabs like the Inspector's by the
         tables in ap_hints; any other object gets one tab per form, and an effect may get the
         tabs ap_hints defines for it."""
+        # What was shown of the tabs that are being left is remembered for the next object with
+        # the same tabs (a layer selected again after a composition or a camera was shown).
+        self._remember_tabs()
         self._tab_items = {}
         tabs = []
         primary = self._ptargets[0] if self._ptargets else None
@@ -1077,7 +1122,8 @@ class Backend(QObject):
                     self._tab_items[tab_id] = items
         ids = [t["id"] for t in tabs]
         if tabs and not any(t in ids for t in self._active_tabs):
-            self._active_tabs = ["position" if "position" in ids else ids[0]]
+            self._active_tabs = (list(self._tab_memory.get(tuple(ids)) or [])
+                                 or ["position" if "position" in ids else ids[0]])
         self._tabs = tabs
         self.tabsChanged.emit()
 
@@ -1165,6 +1211,8 @@ class Backend(QObject):
                 def added(first, rows=rows, custom=custom, tab=tab):
                     if custom and len(rows) > first:
                         rows[first].static["customTab"] = tab["id"]
+                if is_layer2d and tab["id"] == "mask":
+                    self._add_mask_box(rows, primary, section)
                 self._add_params(rows, items, 0, section, (), tab["id"], "", 0, added)
                 if is_layer2d and tab["id"] == "position":
                     self._add_parenting(rows, primary, section)
@@ -1917,7 +1965,7 @@ class Backend(QObject):
         filtering = bool(text) or ftype != "all"
         # A value/info row matches the filter itself; containers match through their children.
         for row in rows:
-            if row.kind in ("value", "info"):
+            if row.kind in ("value", "info", "masks"):
                 ok = (not text) or text in row.static.get("filterLabel", row.static["label"]).lower()
                 if ok and ftype == "animated":
                     ok = row.state.get("key", 0) > 0
@@ -1928,7 +1976,7 @@ class Backend(QObject):
                 row.match = False
         if filtering:
             for row in rows:
-                if row.kind in ("value", "info") and row.match:
+                if row.kind in ("value", "info", "masks") and row.match:
                     a = row.parent
                     while a is not None and not a.match:
                         a.match = True
@@ -2164,6 +2212,8 @@ class Backend(QObject):
             if not _alive(eff):
                 return None
             return {"enabled": bool(eff.enabled)}
+        if row.kind == "masks":
+            return self._masks_state(row)
         if row.kind == "tabs":
             return {"active": list(self._nested.get(row.static["group"], []))}
         return {}
@@ -2396,6 +2446,7 @@ class Backend(QObject):
         """Leave the breadcrumb: show the layer again, with the tabs it had."""
         self._tag_sel = []
         if self._focus:
+            self._remember_tabs()
             self._focus = []
             self._focus_owner = ""
             if self._saved_tabs is not None:
@@ -2423,6 +2474,7 @@ class Backend(QObject):
         instead of the layer. `entries` is the path from the layer down to it."""
         if not entries or not (0 <= target_index < len(self._targets)):
             return
+        self._remember_tabs()
         if not self._focus:
             self._saved_tabs = list(self._active_tabs)
         owner = self._targets[target_index].getUniqueName()
@@ -3437,13 +3489,15 @@ class Backend(QObject):
                 gname = self._gen_name(p, d)
                 if gname:
                     info["gens"].append({"dim": d, "index": 0, "name": gname,
-                                         "icon": effect_icon("gen", gname, _dtype(p))})
+                                         "icon": effect_icon("gen", gname, _dtype(p)) or source_icon(self._guard("source", p.getGeneratorEffect, d))})
                 lst = p.getModifiersList(d)
                 if lst is not None:
                     for i, m in enumerate(lst.getModifiers()):
                         info["mods"].append({"dim": d, "index": i, "name": m.getDisplayName(),
                                              "enabled": bool(m.enabled),
                                              "icon": _eff_icon("mod", m)})
+            if row.kind == "masks":     # the popup adds one more mask, it does not replace what is there
+                info["gens"], info["mods"] = [], []
             info["driven"] = bool(row.state.get("driven"))
             info["layerImageId"] = LAYER_IMAGE_ID if info["slotType"] == "Image" else ""
             info["ok"] = True
@@ -3468,6 +3522,9 @@ class Backend(QObject):
         there, a link to another Param included). One undo step."""
         row = self._rows_by_id.get(rid)
         if self._slot_param(row) is None:
+            return
+        if row.kind == "masks":
+            self._add_mask_effect(row, class_id)
             return
         dim = self._dim(row, dim)
 
@@ -3820,7 +3877,10 @@ class Backend(QObject):
             layer = comp.getLayerByUniqueName(layer_id) if comp is not None else None
         except Exception:
             log("setLayerImageFrom: no layer %s:%s%s" % (layer_id, NL, traceback.format_exc()))
-        if layer is not None:
+        row = self._rows_by_id.get(rid)
+        if layer is not None and row is not None and row.kind == "masks":
+            self._add_mask_layers(row, [layer])
+        elif layer is not None:
             self._link_layer(rid, dim, layer)
 
     @Slot(int, int)
@@ -3899,6 +3959,355 @@ class Backend(QObject):
                 self.message.emit("This input does not take a layer.")
         self._guard("link layer", run)
         self._structural_edit()
+
+    # ------------------------------------------------------------------ the mask box
+    # The list at the top of a 2D layer's Mask tab (qml/components/MaskBox.qml): every mask of the
+    # layer with its switch, its picture and the way it masks. What a mask is made of, and every
+    # edit of the list, is ap_masks. With several layers selected the box shows the primary's
+    # masks; a new mask goes onto every one of them, and any other edit onto those that have the
+    # same mask at the same place.
+
+    MASK_SWITCHES = {"on": "enableMask", "invert": "invertMask", "follow": "transformMask"}
+    MASK_END = -2       # "at the end of the list", where QML names a place in it
+
+    @Slot(result=float)
+    def maskHeight(self):
+        """The height of the box's list (px at 100 % UI scale): three lines, or what the user
+        dragged it to. One height for every layer."""
+        return float(self._mask_height)
+
+    @Slot(float)
+    def setMaskHeight(self, height):
+        """Remember the height of the box's list (kept in the workspace)."""
+        self._mask_height = max(MASK_HEIGHT_MIN, min(MASK_HEIGHT_MAX, float(height)))
+
+    def _add_mask_box(self, rows, layer, section):
+        if _child(layer, "mask") is None:
+            return
+        row = self._new_row(rows, "masks", 0, section, "mask/box", {
+            "label": "Masks", "filterLabel": "Masks", "canGen": True, "canMod": False, "nd": 1,
+            "owner": layer.getUniqueName(),       # QML keeps the selected lines by it
+            "modes": [{"id": m[0], "label": m[1], "icon": APP_ICONS + m[4]} for m in ap_masks.MODES],
+            "channels": [{"id": c[0], "label": c[1]} for c in ap_masks.CHANNELS]})
+        row.params = [_child(t, "mask") if isinstance(t, Autograph.Layer2D) else None for t in self._targets]
+
+    def _mask_option(self, layer, name):
+        group = _child(layer, "maskOptions")
+        return _child(group, name) if group is not None else None
+
+    def _mask_source(self, entry, comp):
+        """How the box writes what an entry shows: {name, icon, color, dead, shown}. ``dead``: the
+        layer was deleted (Autograph then renders nothing of the masked layer). ``shown``: whether
+        that layer itself is visible (None when the entry is no layer)."""
+        out = {"name": "", "icon": "", "color": "", "dead": False, "shown": None}
+        if entry.kind == "modifier":
+            out.update(name=entry.effect.getDisplayName(), icon=_eff_icon("mod", entry.effect))
+            return out
+        g = entry.source
+        if g is None:
+            out.update(name="(no picture)", dead=True)
+            return out
+        out.update(name=g.getDisplayName() or "Link", icon=source_icon(g))
+        if ap_masks.is_layer_image(g) and str(g.param("layerSource").getValues(INV)[0]) == "LinkedLayer":
+            layer = ap_masks.linked_layer(g)
+            if not _alive(layer):
+                out.update(name="(deleted layer)", dead=True)
+                return out
+            out["name"] = layer.getDisplayName()
+            if comp is not None and comp.getLayerByUniqueName(layer.getUniqueName()) is not None:
+                out["name"] = "%03d  |  %s" % (comp.getNumLayers() - layer.getIndexInComposition(), out["name"])
+            c = layer.param("uiColor").getValues(INV)
+            out["color"] = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v * 255)))) for v in c[:3])
+            out["shown"] = bool(layer.param("visible").getValues(INV)[0])
+        return out
+
+    def _masks_state(self, row):
+        """The list as QML draws it, and the three switches of the layer's mask as a whole."""
+        p = row.params[0]
+        if not _alive(p):
+            return None
+        comp = self._layers_comp()
+
+        def listed(q):
+            out = []
+            for e in ap_masks.entries(q):
+                mode = next((m[1] for m in ap_masks.MODES if m[0] == e.mode), hints.humanize(e.mode) if e.mode else "")
+                out.append(dict(self._mask_source(e, comp), at=e.at, kind=e.kind, on=e.enabled, mode=e.mode, modeLabel=mode,
+                                modeIcon=next((APP_ICONS + m[4] for m in ap_masks.MODES if m[0] == e.mode), ""),
+                                channel=e.channel, channelLabel=next((c[1] for c in ap_masks.CHANNELS if c[0] == e.channel), "")))
+            return out
+        everyone = ap_masks.follows_all(self._targets[0])
+
+        def listed(q, listed=listed):
+            out = listed(q)
+            for m, e in zip(out, ap_masks.entries(q)):
+                m["follow"] = e.kind == "mask" and (everyone or e.follow)
+            return out
+        masks = listed(p)
+        state = {"masks": masks, "mixed": any(listed(q) != masks for q in row.params[1:] if _alive(q))}
+        for key, name in self.MASK_SWITCHES.items():
+            q = self._mask_option(self._targets[0], name)
+            state[key] = bool(q.getValues(INV)[0]) if q is not None else False
+        return state
+
+    def _mask_edit(self, row, title, fn, rebuild=True):
+        """Run fn(layer, its mask Param) for every target, as one undo step."""
+        def run():
+            own = self._begin_macro(title)
+            try:
+                for t, p in zip(self._targets, row.params):
+                    if _alive(t) and _alive(p):
+                        fn(t, p)
+            except ValueError:
+                # a switch or a mode with keyframes: Autograph wants a time for those
+                log("%s failed:%s%s" % (title, NL, traceback.format_exc()))
+                self.message.emit("%s: Autograph refused this. A value with keyframes is edited in the rows below." % title)
+            finally:
+                if own:
+                    self._end_macro()
+        self._guard(title, run)
+        if rebuild:
+            self._structural_edit()
+        else:
+            self._refresh_one(row)
+
+    def _mask_twin(self, row, at, p):
+        """Whether the mask Param ``p`` has the primary's entry ``at`` as well."""
+        def look(q):
+            e = next((x for x in ap_masks.entries(q) if x.at == at), None)
+            return (e.kind, self._mask_source(e, None)["name"]) if e is not None else None
+        mine = look(row.params[0])
+        return mine is not None and (p is row.params[0] or look(p) == mine)
+
+    def _mask_row(self, rid):
+        row = self._rows_by_id.get(int(rid))
+        return row if row is not None and row.kind == "masks" and self._slot_param(row) is not None else None
+
+    def _mask_before(self, row, p, before):
+        """The entry of ``p`` that a new one goes in front of (None: the end): the primary's
+        entry ``before`` where this layer has it too."""
+        return before if before != self.MASK_END and self._mask_twin(row, before, p) else None
+
+    def _add_masks(self, row, title, pictures, before, follow):
+        """Add masks to every target. ``pictures(layer)``: [(picture, name)] for that layer.
+        ``follow``: whether the new masks move with the layer they mask. Returns which
+        of the pictures (by their place in the list) mask a layer now."""
+        refused, used = [], set()
+
+        def one(layer, p):
+            place = self._mask_before(row, p, before)
+            for i, (picture, name) in enumerate(pictures(layer)):
+                if not ap_masks.takes(p, picture):
+                    refused.append(name)
+                    continue
+                at = ap_masks.add(p, picture, name, place, layer=layer, follow=follow)
+                used.add(i)
+                if place is not None:
+                    place = at + 1
+        self._mask_edit(row, title, one)
+        if refused:
+            self.message.emit("%s cannot mask this layer: it uses the layer itself." % ", ".join(sorted(set(refused))))
+        return used
+
+    def _add_mask_layers(self, row, layers, before=MASK_END):
+        """Layers become masks, each as a Layer Image linked to it, and are hidden: a mask is there
+        to be looked through. They stay where they are on screen, also when the masked layer moves
+        (Transform Mask goes off with the first of them)."""
+        own = {t.getUniqueName() for t in self._targets if isinstance(t, Autograph.LayerBase)}
+        comp = self._layers_comp()
+        # by name: two wrappers of one layer are not the same Python object
+        usable = [x for x in layers if _alive(x) and isinstance(x, Autograph.Layer2D) and comp is not None
+                  and x.getUniqueName() not in own and comp.getLayerByUniqueName(x.getUniqueName()) is not None]
+        if not usable:
+            self.message.emit("Only other 2D layers of the same composition can mask a layer.")
+            return
+        own_step = self._begin_macro("Add mask")
+        try:
+            used = self._add_masks(row, "Add mask", lambda _t: [(ap_masks.layer_picture(x), x.getDisplayName()) for x in usable], before, False)
+            for i, x in enumerate(usable):
+                if i in used:
+                    self._guard("hide the mask's layer", x.param("visible").setValue, False, INV, 0, True)
+        finally:
+            if own_step:
+                self._end_macro()
+
+    def _add_mask_items(self, row, names, before=MASK_END):
+        """Project items (by unique name, or a built-in asset) become masks."""
+        comp = self._layers_comp()
+        own_step = self._begin_macro("Add mask")
+        try:
+            items = []
+            for name in names:
+                item = self._asset_item(name[len(ASSET_PREFIX):]) if name.startswith(ASSET_PREFIX) else self._project().getItemByName(name)
+                eff = item.getMainEffectInstance() if item is not None else None
+                if eff is not None and isinstance(eff, Autograph.Composition) and comp is not None \
+                        and eff.getUniqueName() == comp.getUniqueName():
+                    self.message.emit("A composition cannot mask one of its own layers.")
+                elif eff is not None:
+                    items.append((item, item.getDisplayName()))
+            if items:
+                self._add_masks(row, "Add mask", lambda _t: items, before, True)
+        finally:
+            if own_step:
+                self._end_macro()
+
+    def _add_mask_effect(self, row, class_id):
+        """A generator chosen in the popup becomes a mask."""
+        def fresh(_layer):
+            eff = make_effect(class_id)
+            return [(eff, eff.getDisplayName())] if eff is not None else []
+        if class_id:
+            self._add_masks(row, "Add mask", fresh, self.MASK_END, True)
+
+    @Slot(int, int)
+    def dropMaskLayers(self, rid, before):
+        """Layers were dropped on the box, in front of the entry ``before`` (MASK_END: at the
+        end). Which ones: what the Outliner said it drags, else the Timeline's selection."""
+        row = self._mask_row(rid)
+        if row is None:
+            return
+        layers = []
+        if DRAGGED["layers"] and time.monotonic() - DRAGGED["time"] < DRAG_MAX_AGE:
+            layers, DRAGGED["layers"] = list(DRAGGED["layers"]), []
+            # layer names repeat between compositions: the drag has to come out of this one
+            here, there = self._layers_comp(), DRAGGED.get("comp")
+            if _alive(there) and here is not None and there.getUniqueName() != here.getUniqueName():
+                layers = []
+        elif self._tl is not None:
+            layers = [r.model[0] for r in self._guard("selected rows", self._tl.getSelectedRows) or []]
+        self._guard("dropMaskLayers", self._add_mask_layers, row, layers, before)
+
+    @Slot(int, int, str)
+    def dropMaskSource(self, rid, before, drag_text):
+        """Sources from the Sources or the Project panel were dropped on the box. Added a moment
+        later, as in dropSource."""
+        def run():
+            row = self._mask_row(rid)
+            if row is None:
+                return
+            items = [i for i in self._dragged_items(drag_text) if i.getMainEffectInstance() is not None]
+            if items:
+                self._add_mask_items(row, [i.getUniqueName() for i in items], before)
+            else:
+                self.message.emit("This drag holds nothing that can be a mask.")
+        QTimer.singleShot(0, lambda: self._guard("dropMaskSource", run))
+
+    def _mask_many(self, row, title, ats, fn, rebuild=True):
+        """Run fn(layer, mask Param, [at...]) for every target that has all these entries of the
+        primary's, as one undo step. A picture put straight onto the Param gets its Merge first,
+        and the places are counted from there."""
+        ats = sorted({int(a) for a in ats})
+        if not ats:
+            return
+
+        def one(layer, p):
+            if not all(self._mask_twin(row, a, p) for a in ats):
+                return
+            grew = ap_masks.own(p) if ap_masks.GENERATOR in ats or len(ats) > 1 else 0
+            fn(layer, p, [a + grew for a in ats] if grew else ats)
+        self._mask_edit(row, title, one, rebuild=rebuild or ap_masks.GENERATOR in ats)
+
+    @Slot(int, "QVariantList", str, "QVariant")
+    def setMasks(self, rid, ats, what, value):
+        """Change masks (the selected ones of the box, or one): ``what`` is "on" (true / false),
+        "mode" or "channel" (an id of ap_masks.MODES / CHANNELS), or "follow" (true: they move
+        with the masked layer)."""
+        row = self._mask_row(rid)
+        if row is None or what not in ("on", "mode", "channel", "follow"):
+            return
+        if what == "follow":
+            def fn(layer, p, places):
+                for a in places:
+                    ap_masks.set_follow(layer, p, a, bool(value))
+            self._mask_many(row, "Mask follows the layer", ats, fn)
+            return
+        title, edit = {"on": ("Switch mask", ap_masks.set_enabled), "mode": ("Mask mode", ap_masks.set_mode),
+                       "channel": ("Mask channel", ap_masks.set_channel)}[what]
+
+        def fn(_layer, p, places):
+            for a in places:
+                edit(p, a, value)
+        self._mask_many(row, title, ats, fn, rebuild=what == "channel" or len(list(ats)) > 1)
+
+    @Slot(int, int, str, "QVariant")
+    def setMask(self, rid, at, what, value):
+        """setMasks for one mask."""
+        self.setMasks(rid, [at], what, value)
+
+    @Slot(int, "QVariantList")
+    def removeMasks(self, rid, ats):
+        """The remove button, for the selected masks or one. A layer that was a mask's picture
+        stays hidden."""
+        row = self._mask_row(rid)
+        if row is None:
+            return
+        gone = [m for m in row.state.get("masks", []) if m["at"] in [int(a) for a in ats]]
+
+        def fn(_layer, p, places):
+            for a in sorted(places, reverse=True):
+                ap_masks.remove(p, a)
+        self._mask_many(row, "Remove mask", ats, fn)
+        hidden = [m["name"].split("|")[-1].strip() for m in gone if m["shown"] is False]
+        if hidden:
+            self.message.emit("%s still hidden: show with the eye in the Outliner or the Timeline." %
+                              (", ".join(hidden) + (" is" if len(hidden) == 1 else " are")))
+
+    @Slot(int, int)
+    def removeMask(self, rid, at):
+        """removeMasks for one mask."""
+        self.removeMasks(rid, [at])
+
+    @Slot(int, "QVariantList", int)
+    def moveMasks(self, rid, ats, before):
+        """Masks were dragged in front of the entry ``before`` (MASK_END: to the end); they keep
+        their order among themselves."""
+        row = self._mask_row(rid)
+        ats = [int(a) for a in ats]
+        if row is None or not ats:
+            return
+        to = None if before == self.MASK_END else int(before)
+
+        def fn(_layer, p, places):
+            grew = places[0] - sorted(ats)[0]
+            grew2 = ap_masks.own(p)         # in front of a picture put straight onto the Param
+            ap_masks.move_many(p, [a + grew2 for a in places], None if to is None else to + grew + grew2)
+        if to is not None and not self._mask_twin(row, to, row.params[0]):
+            return
+        self._mask_many(row, "Move mask", ats, fn)
+
+    @Slot(int, int, int)
+    def moveMask(self, rid, at, before):
+        """moveMasks for one mask."""
+        if at != before:
+            self.moveMasks(rid, [at], before)
+
+    @Slot(int, str)
+    def toggleMaskOption(self, rid, key):
+        """The switches in the box's title: "on" (Enable Mask), "invert" (Invert Mask) and
+        "follow" (Transform Mask), on every target."""
+        row = self._mask_row(rid)
+        if row is None or key not in self.MASK_SWITCHES:
+            return
+        want = not row.state.get(key)
+
+        def one(layer, _p):
+            q = self._mask_option(layer, self.MASK_SWITCHES[key])
+            if q is not None:
+                q.setValue(want, INV, 0, True)
+        self._mask_edit(row, "Mask options", one, rebuild=False)
+
+    @Slot(int, int)
+    def toggleMaskLayer(self, rid, at):
+        """The eye of a mask that is a layer: show or hide that layer itself."""
+        row = self._mask_row(rid)
+        entry = next((e for e in ap_masks.entries(row.params[0]) if e.at == at), None) if row is not None else None
+        if entry is None or entry.source is None or not ap_masks.is_layer_image(entry.source):
+            return
+        layer = ap_masks.linked_layer(entry.source)
+        if _alive(layer):
+            q = layer.param("visible")
+            self._guard("show the mask's layer", lambda: q.setValue(not q.getValues(INV)[0], INV, 0, True))
+            self._refresh_one(row)
 
     # ------------------------------------------------------------------ presets
     # A preset is a snapshot of what the Properties show (a layer, or the generator / modifier
@@ -4642,6 +5051,9 @@ class Backend(QObject):
         is imported first when the project does not have it yet."""
         row = self._rows_by_id.get(rid)
         if self._slot_param(row) is None:
+            return
+        if row.kind == "masks":
+            self._add_mask_items(row, [str(item_name)])
             return
         dim = self._dim(row, dim)
 

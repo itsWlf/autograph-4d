@@ -37,8 +37,8 @@ kind of panel, and the project data per project file path.
 
 This module is part of the plus edition only (ap_build.py; init.py does not load it in the
 standard one, whose release does not hold it). There replace mode is on until the user
-switches it off: ``Autograph 4D > Stop Replacing Autograph's Panels`` in the menu bar writes
-that to the settings file, and it takes effect at the next start. The environment variable
+switches it off: the check mark of ``4D > Replace Autograph's Panels (from the next start)`` in
+the menu bar writes that to the settings file, and it takes effect at the next start. The environment variable
 AG4D_TAKEOVER decides instead when it is set ("1" = every kind, "0" = none, a comma list of
 kinds such as "timeline,viewer", or "default" = as a user gets it). The tests use it, and it keeps the user's files out
 of it: nothing is read or written then, unless AG4D_TAKEOVER_DIR names a folder for the two
@@ -743,8 +743,20 @@ def install(panels, host_qml):
         return False
 
 
+def setting():
+    """Whether replace mode is on from the next start (what the menu entry's check mark shows)."""
+    return bool(store().data.get("on"))
+
+
+def set_setting(on):
+    """The menu entry's check mark was clicked: replace mode on or off from the next start."""
+    if setting() != bool(on):
+        toggle_setting()
+    return setting()
+
+
 def toggle_setting():
-    """Menu entry: switch replace mode on or off for the next start."""
+    """Switch replace mode on or off for the next start."""
     st = store()
     st.data["on"] = not st.data.get("on")
     st.save()

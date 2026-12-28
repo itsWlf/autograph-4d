@@ -11,6 +11,10 @@ Rectangle {
     property real value: -1         // 0..1; below 0: the layer has no opacity (the box keeps its room, empty)
     property string label: ""       // the blend mode's name
     property bool editable: true    // false: something drives the opacity
+    // The Outliner's audio tracks use the box for their volume: the text at the right when it
+    // is not the value itself ("-6.0 dB"), and what the tooltip says then.
+    property string valueText: ""
+    property string tip: ""
     readonly property bool has: value >= 0
     readonly property real u: UICore.Theme.guiScaleFactor   // Preferences > UI scale
 
@@ -48,7 +52,7 @@ Rectangle {
         anchors.right: parent.right
         anchors.rightMargin: 5 * box.u
         anchors.verticalCenter: parent.verticalCenter
-        text: box.has ? box.value.toFixed(2) : ""
+        text: !box.has ? "" : (box.valueText !== "" ? box.valueText : box.value.toFixed(2))
         font.pixelSize: 10 * box.u
     }
     MouseArea {
@@ -88,7 +92,8 @@ Rectangle {
     UICore.ToolTip {
         visible: boxHover.hovered && box.has
         delay: 800
-        text: box.editable ? "Blend mode and opacity. Drag to change the opacity, click to type it (0 to 1)"
+        text: box.tip !== "" ? box.tip
+            : box.editable ? "Blend mode and opacity. Drag to change the opacity, click to type it (0 to 1)"
                            : "Blend mode and opacity (the opacity is driven by a generator)"
     }
 }

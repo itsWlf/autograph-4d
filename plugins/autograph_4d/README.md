@@ -16,9 +16,11 @@ For what the panels do and how to install them, see the [README at the top of th
 
 | File | Role |
 |---|---|
-| `init.py` | Registers the panels and puts them in the "Autograph 4D" sub-menu. Holds the rules that keep Autograph from crashing on quit (module-level factories, live-panel list, close hooks) |
+| `init.py` | Registers the panels and puts them in the "Autograph 4D" sub-menu of the Panels menu; in the plus edition also the menu bar's "4D" menu. Holds the rules that keep Autograph from crashing on quit (module-level factories, live-panel list, close hooks) |
 | `ap_backend.py` / `qml/Main.qml` | **Attributes**: selection sources, Properties rows, edit slots, generators and modifiers, the layer tree, custom tabs, presets |
-| `ol_backend.py` / `qml/Outliner.qml` | **Outliner**: layers, parent tree in render order, bars, keyframe rows, selection and time through the Timeline panel |
+| `ol_backend.py` / `qml/Outliner.qml` | **Outliner**: layers, parent tree in render order, bars, keyframe rows, selection and time through the Timeline panel; below them the tracks of the composition's audio mix, as rows of the same kind in a pane of their own |
+| `ol_audio.py`, `ol_wave.py` | What Autograph's API says about audio mixes and audio layers (no Qt, no state); the waveform of a WAV file, read by the plugin for the bars |
+| `qml/components/PickPopup.qml` | A popup to choose by name from one or more lists with a search field (the Outliner's composition box, audio box and a track's source) |
 | `rq_backend.py` / `qml/RenderQueue.qml` | **Render Queue**: entries, outputs and folders, kept in step with Autograph's render manager |
 | `sp_backend.py` / `qml/Sources.qml` | **Sources**: project items as a tree with an order of its own |
 | `pp_backend.py` / `qml/Presets.qml` | **Presets**: every saved preset in four categories, with favourites and folders; sends a preset to the panel it belongs to |
@@ -35,6 +37,8 @@ For what the panels do and how to install them, see the [README at the top of th
 | `ap_native.py` | Finds Autograph's own QML items in the window |
 | `ap_projsel.py` | Reads the Project panel's selection (there is no API for it) |
 | `ap_catalog.py`, `ap_icons.py` | Names and icons of generators and modifiers |
+| `ap_masks.py` | The masks of a 2D layer as a list: what a mask is made of in Autograph (a Merge modifier on the layer's Mask input over a Constant named "Mask Base") and every edit of the list (no Qt, no state) |
+| `qml/components/MaskBox.qml` | The mask box at the top of a 2D layer's Mask tab: lines with switch, mode and channel, drops of layers and sources, reordering by drag |
 | `ap_hints.py` | What the API does not tell: tab grouping, units, ranges, dimension labels, tabs per effect |
 | `ap_presets.py`, `rq_presets.py` | The preset files (one shared store each, used by every panel) |
 | `qml/components/NativeList.qml` | What can be added to a list Param (a Switch's inputs, uniform parameters, pins) and adding it, through Autograph's own Param object |

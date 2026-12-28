@@ -47,8 +47,20 @@ edition with it. How that is kept simple:
   folders could not be installed side by side anyway, and with one name the user's presets
   stay when the edition is changed.
 - **On by default where it exists.** With the plus edition installed and no settings file,
-  replace mode is on (`ap_takeover.ON_BY_DEFAULT`); the menu entry then reads "Stop Replacing
-  Autograph's Panels (from the next start)". Before the editions it was off until switched on.
+  replace mode is on (`ap_takeover.ON_BY_DEFAULT`); the menu entry "Replace Autograph's Panels
+  (from the next start)" then has its check mark set. Before the editions it was off until
+  switched on. (The check mark: an entry made by `registerMenuItem` can be made checkable from
+  QML, `entry.checkable = true`; a click then gives `toggled` and no longer runs the Python
+  function it was registered with, so `init.py` connects to `toggled` and calls a slot of a
+  small QObject of its own. **tested** 2026-12-27)
+- **The menu in the menu bar is the plus edition's** (the user's rule, 2026-12-27: "The menu
+  item is only for the plus version"). It is called "4D" and holds "New Node Graph Layer...",
+  the replace-mode switch and the sub-menu "Toggle Panels" with one entry per replaced kind.
+  The standard edition registers no menu item at all (`init.py` asks `ap_build.PLUS` for the
+  one entry that is not replace mode's). While replace mode is on, the four panels it shows
+  sit one level deeper in the Panels menu: Panels > Autograph 4D > Replacement Panels.
+  [tested: `standard_adds_no_menu`, `plus_flips_are_a_sub_menu`,
+  `plus_tucks_the_replaced_panels` in the release test]
 - **Testing a build, not the source.** `tools/install-plugin.ps1` installs the folder that
   `AG4D_PLUGIN_SOURCE` names, so every test launcher runs on a built edition unchanged.
   `tools/test-release.ps1` does that for a short test of its own (`probes/test_release.py`:
@@ -83,8 +95,9 @@ root item of that content is found in the main window by its QML type name (**te
    (`attach`) and loads the plugin's panel QML over an opaque rectangle that also swallows
    hover, clicks and the wheel. The native panel is untouched below it.
 3. A **"4D" button in the panel's tab bar** flips that one panel between the plugin's view (on)
-   and Autograph's own (off); entries in the menu bar's "Autograph 4D" menu flip every panel of
-   a kind (`setClassic`). In Autograph's view the host is transparent to the mouse and the
+   and Autograph's own (off); the entries of "Toggle Panels" in the plugin's menu-bar menu "4D"
+   flip every panel of a kind (`setClassic`; how that sub-menu is made is in sources-panel.md
+   "The Panels menu"). In Autograph's view the host is transparent to the mouse and the
    plugin's panel is hidden, which pauses its polling where the panel binds `backend.active` to
    its visibility. The button is `takeover/TabToggle.qml`, put into the row at the right end of
    the tab bar (`WorkspacePanelTabViewTabBarRightArea`, a `RowLayout`: a child given to it takes

@@ -57,8 +57,9 @@ Autograph's scripting API does not cover everything these panels do, so they dri
 
 The plus edition does more than open the panels beside Autograph's own: Autograph's own panels show them. The **Timeline** shows the Outliner, the **Inspector** shows Attributes, the **Project** panel shows Sources and the **Render Manager** shows the Render Queue, in every layout. The standard edition does not have this.
 
-- It is on once the plus edition is installed. **Autograph 4D > Stop Replacing Autograph's Panels (from the next start)** in the menu bar switches it off, and the same entry (it then reads "Replace Autograph's Panels") switches it on again; either takes effect when Autograph is started the next time.
-- Nothing of Autograph's is removed: the built-in panel stays complete underneath. A **4D** button in each replaced panel's tab bar switches that panel between the two views (on = Autograph 4D, off = Autograph's own); the Autograph 4D menu switches all panels of a kind. A value Attributes cannot edit has an **Inspector** button that selects it and switches to Autograph's Inspector.
+- It is on once the plus edition is installed. The plus edition adds a menu **4D** to the menu bar: **4D > Replace Autograph's Panels (from the next start)** has a check mark; click it to switch replace mode off, and again to switch it on. Either takes effect when Autograph is started the next time.
+- Nothing of Autograph's is removed: the built-in panel stays complete underneath. A **4D** button in each replaced panel's tab bar switches that panel between the two views (on = Autograph 4D, off = Autograph's own); the entries of **4D > Toggle Panels** switch all panels of a kind. A value Attributes cannot edit has an **Inspector** button that selects it and switches to Autograph's Inspector.
+- The four panels can still be opened as panels of their own. While replace mode shows them in Autograph's panels they sit one level deeper in the Panels menu, in **Panels > Autograph 4D > Replacement Panels**.
 - In this mode the panels cannot store anything in the workspace or the project file. They keep their layout settings and their per-project data (per project file path) in two files of their own, listed under "Files the plugin writes"; that data does not travel with a project to another computer.
 - Every Timeline, Inspector and Project panel you open gets its own panel and its own 4D button, and each works through the built-in panel it sits in.
 
@@ -72,7 +73,7 @@ The plus edition also rearranges Autograph's own **Viewer**. Nothing of it is re
 - **Bottom bar**: the Timeline the Viewer follows, the time, the playback buttons (backwards and forwards), the frame rate, the format and the render settings.
 - **Viewer options**: the button at the right end of the bottom bar opens a card with everything that has no place in the bars: channels, exposure and gamma, display colour space, parent and used compositions, freeze, overlays, the colour picker, and the composition tree, layer stack and audio meter beside the picture.
 - The tools are at the left of the picture until you fold them away; they can also be buttons of a palette. All bars of the Viewer take the darker colour of the Autograph 4D panels.
-- The **4D** button in the Viewer's tab bar switches to Autograph's own arrangement and back; every control then sits where Autograph has it. Each Viewer panel has its own button, and **Autograph 4D > Viewer: Autograph 4D Layout or Autograph's View** switches all of them.
+- The **4D** button in the Viewer's tab bar switches to Autograph's own arrangement and back; every control then sits where Autograph has it. Each Viewer panel has its own button, and **4D > Toggle Panels > Viewer: Autograph 4D Layout or Autograph's View** in the menu bar switches all of them.
 - It comes with replace mode: on when replace mode is on, and off with it.
 
 It has been run by the automated tests only, not yet by hand. In a narrow Viewer the bars scroll sideways like Autograph's own.
@@ -101,6 +102,7 @@ It has been run by the automated tests only, not yet by hand.
 - **Selection Overview**: one strip per selected layer with its blend mode, opacity and switches, the Source, Mask and Transform inputs below it, and the applied modifiers as tags. Other objects (cameras, lights, meshes, compositions with custom parameters) get the rows that apply to them.
 - **Shapes**: the folders, shapes, fills and strokes of a Shapes generator are listed below Source and in the Properties, each with an on / off button; a plus on every folder adds to it with Autograph's own list.
 - **Properties**: tabs such as Source, Position, Mask, Blend, Time and Misc (Ctrl-click, or press and drag along the bar, shows several at once). Several selected layers are edited together.
+- **Mask box** on a 2D layer's Mask tab: one line per mask with an on / off checkbox, how it masks (Subtract, Union, Intersect, Exclude), whether it moves with the layer or stays in the composition, and what of its picture counts (Alpha or Luma, also inverted). Several masks can be selected and edited, moved or removed (Delete) together. Drag layers in from the Outliner or the Timeline and sources from the Sources or the Project panel, or use the plus; drag a line to change the order. A layer used as a mask is hidden. The masks are plain Autograph (Merge modifiers on the layer's Mask input), so the project renders without the plugin.
 - Keyframe button (press and drag down to set keyframes on several values), unified or separated dimensions, and generator and modifier buttons on every value that takes them. Click a modifier to open it; a breadcrumb leads back to the layer.
 - Right-click on a value: copy and paste, paste as link, paste as shared, unshare, reset, keyframe commands, show in timeline, expose as composition parameter. With several values selected, the entry runs on all of them.
 - A resizable code editor for the Shadertoy's source, fields with the layer list for values that point at a layer (the Transition's Before / After, Layer Image, Distance), and a plus that adds inputs to a Switch and uniform parameters to a Shadertoy.
@@ -123,6 +125,10 @@ It has been run by the automated tests only, not yet by hand.
 - A layer's folder opens its whole parameter tree, as the Timeline does: groups that fold, every value with its editor (numbers, checkboxes, dropdowns, one-line texts) and a keyframe button, keyframes on the time side that you can drag. With the footer's "keyframes only" button on, the folder lists only the keyframed values.
 - An add-layer list, and a right-click menu with the Timeline's own layer commands.
 - Double-click a layer that shows a composition to go into it. The panel can follow a viewer.
+- The composition box opens a list of the project's compositions with a search field.
+- **Audio**: the box beside it chooses the audio mix the composition plays (or makes one) and lists the project's sounds; choosing a sound adds it as an audio track at the current time. The tracks sit in a pane of their own below the layers. Its head is a divider: drag it up or down for the pane's height, double-click it (or use the footer's audio button) to fold the tracks away.
+- An audio track is a row like a layer's: drag it to reorder or to put it below another track (a place in the tree only; a track follows nothing), rename it, switch it on / off or solo, set its volume in dB in the box, move and trim its bar, open its folder for all of its values with their keyframes. The pane has a title bar of its own (Keys, Audio Tracks, Source, Volume, Switches) to reorder and hide those parts apart from the layers'. Sounds dragged in from the Sources or Project panel become tracks; dropped on a track's source they replace its sound.
+- The bars of WAV files show their waveform. Other formats have a plain bar: Autograph does not hand its own waveform to a plugin.
 
 ### Render Queue
 
@@ -163,7 +169,7 @@ The Attributes panel's modifier tags can also be dragged sideways to change the 
 
 A graph is an ordinary composition underneath, so Autograph renders, saves and undoes it like any other. You can turn an existing composition into a graph (it is copied; the original stays), or start with an empty one.
 
-- **New graph:** the plus in the panel's bar, **Autograph 4D > New Node Graph Layer...** in the menu bar, or "Node Graph..." in the add-layer list of the Timeline and of the Outliner.
+- **New graph:** the plus in the panel's bar, "Node Graph..." in the add-layer list of the Timeline and of the Outliner, or, in Autograph 4D+, **4D > New Node Graph Layer...** in the menu bar (the standard edition adds no menu to the menu bar).
 - **Nodes:** a layer node carries its modifiers as tags; a modifier can also be a node of its own in the wire. A Merge takes any number of pictures, a Transform moves every node that follows it. The left side of a node takes a mask, a Transform to follow, or a modifier node to share values with. **Graph Out** is what the graph shows.
 - **Add nodes** with the Generator, Modifier and Utility buttons, a right-click on the board, or by dragging footage and compositions in from the Sources panel, the Project panel or Explorer.
 - **Drag layers in from the Outliner:** each becomes a node, as a copy with its keyframes, modifiers and mask; the original stays in its composition. Dropped on a wire, it is laid over the picture there with its blend mode and opacity.
@@ -184,7 +190,7 @@ The code of one more panel, for the options of the viewer's tools, is in the plu
 - **It leans on Autograph's internals.** Where the scripting API ends, the plugin calls into the QML items of Autograph's own panels. An Autograph update can break parts of it.
 - **Not everything can be undone.** Trimming a bar and moving keyframes in the Outliner, removing a keyframe in Attributes, and edits in the Render Queue have no undo.
 - **Drags from one panel to another are largely untried**, as are some dialogs. The automated tests drive the panels by script; they cannot judge how a control feels under a real mouse.
-- The Outliner has no work area, audio or curve editing. Parenting with cameras, lights and meshes is untested.
+- The Outliner has no work area. Its audio tracks are not shown in Attributes or the Inspector when selected (their values are in their folder), and show a waveform for WAV files only. Parenting with cameras, lights and meshes is untested.
 - Autograph crashes when a layer is switched between 2D and 3D while a layer parented to it was itself switched in the Timeline. The panels repair such a layer when they see it, but only while one of them is visible.
 - The Sources panel has no grid view; it shows a picture of the selected item only.
 - **Node Graph:** 3D layers, cameras and lights are left out when a composition is taken apart (the panel says so). Grouping is refused when the selection takes pictures from several nodes outside, or is used outside in several places. A node folder cuts its picture to the composition's frame; a folder inside a folder that is used several times does not get the outer folder's pictures. A value link across a folder's border ignores the time offset of a retimed layer, and a modifier shared across it becomes a copy. A long chain in which each Merge shows the previous picture plus a modified copy of it gets slow to edit (3 s at five levels, 40 s at eight; the time is spent inside Autograph). Adjustment layers: a blur differs in a rim along the picture's border. Not tried: image sequences, audio, graphs of more than about 50 nodes, third-party effects as nodes.
@@ -243,6 +249,8 @@ panel (its backend slots, and synthetic mouse and key events), writes screenshot
   `test-persistence` (what the panels keep in the workspace and project files, through a
   real workspace switch and a real save and reopen) and `test-new-features` (the features
   added after 0.1.0, with one regression check per fault fixed after the code review).
+  `test-outliner-audio` covers the Outliner's audio tracks and its composition and audio popups,
+  `test-masks` the mask box of the Attributes panel (it compares captures of the viewer).
   `test-takeover` runs replace mode, `test-viewer` the viewer layout and `test-palette` the palettes. The panel tests run on the replaced panels when the
   environment has `AG4D_TAKEOVER=1` (`$env:AG4D_TAKEOVER = "1"` before the command); without
   it a test runs with replace mode off, whatever you have switched on for yourself.

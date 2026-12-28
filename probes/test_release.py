@@ -6,9 +6,10 @@ can be run on a build: see tools/install-plugin.ps1):
 
 - its name and version (ap_build.py), and the line that says so in the plugin's log;
 - every panel's module loaded without an error, and the panels are offered in
-  Panels > Autograph 4D; one of them is opened and loads;
-- replace mode. The standard edition has nothing of it: no module, no files, no entry in the
-  Autograph 4D menu, no host in Autograph's own panels. The plus edition has all of it, and
+  Panels > Autograph 4D (in the plus edition the four that replace mode shows already sit one
+  level deeper, in "Replacement Panels"); one of them is opened and loads;
+- replace mode. The standard edition has nothing of it: no module, no files, no menu of the
+  plugin's in the menu bar ("4D" is the plus edition's), no host in Autograph's own panels. The plus edition has all of it, and
   on without a settings file: AG4D_TAKEOVER is "default" (as a user gets it) and
   AG4D_TAKEOVER_DIR an empty folder, so the user's own settings are neither read nor written.
 
@@ -43,14 +44,20 @@ for _old in (REPORT, os.path.join(OUT, "%s.png" % EDITION)):
 PANELS = ["Attributes", "Render Queue", "Outliner", "Sources", "Presets"]
 NODE_GRAPH = "Node Graph"       # Autograph 2027.1 or newer
 MODULES = ["ap_backend", "rq_backend", "ol_backend", "sp_backend", "pp_backend"]
-MENU = "Autograph 4D"           # the sub-menu of the Panels menu, and the plugin's own menu in the menu bar
+MENU = "Autograph 4D"           # the sub-menu of the Panels menu
+OWN_MENU = "4D"                 # the plugin's own menu in the menu bar
+FLIP_MENU = "Toggle Panels"     # in it, plus edition: the sub-menu with one entry per replaced kind of panel
+REPLACED_MENU = "Replacement Panels"                            # in Panels > Autograph 4D, plus edition
+REPLACED = ["Attributes", "Render Queue", "Outliner", "Sources"]       # the panels that sit in it
 # what replace mode puts into the window, and into the plugin's menu
 HOSTS = {"timeline": "outlinerRoot", "inspector": "attributesPanelRoot", "project": "sourcesRoot", "render": "renderQueueRoot"}
 VIEWER_HOST = "ag4dHost_viewer"                 # the viewer layout's host inside Autograph's own Viewer
 PLUS_MODULES = ("ap_takeover", "vw_backend", "pal_backend", "pal_commands", "pal_store")     # what the standard edition does not hold
 PALETTE = "Palette"                             # the plus edition's panel that can be open several times
 HOST_PREFIX, TOGGLE_NAME = "ag4dHost_", "ag4dTabToggle"
-STOP_ENTRY = "Stop Replacing Autograph's Panels (from the next start)"
+REPLACE_ENTRY = "Replace Autograph's Panels (from the next start)"     # with a check mark: on in the plus edition
+NEW_GRAPH_ENTRY = "New Node Graph Layer..."
+FLIPPED = ("render", "Render Manager: Render Queue or Autograph's View")       # the entry of the sub-menu that is tried
 OPENED = ("Presets", "presetsRoot")     # the panel that is opened: no edition shows it inside a panel of Autograph's
 
 report = {"edition": EDITION, "version": VERSION, "steps": [], "errors": [], "checks": {}}
@@ -147,6 +154,39 @@ QtObject {
         }
         try { walk(button.model) } catch (err) { out = "ERR " + err }
     }
+    // the check mark of the entry of that text: "checked" / "unchecked", "plain" without one
+    function mark(label) {
+        out = "not found"
+        function walk(m) {
+            for (var i = 0; m && m.entries && i < m.entries.length; ++i) {
+                var e = m.entries[i]
+                if ("" + e.text === label) { out = !e.checkable ? "plain" : (e.checked ? "checked" : "unchecked"); return true }
+                if (e.entries && e.entries.length && walk(e))
+                    return true
+            }
+            return false
+        }
+        try { walk(button.model) } catch (err) { out = "ERR " + err }
+    }
+    // run the entry of that text, wherever it sits in the menu
+    function trigger(label) {
+        out = "not found"
+        function walk(m) {
+            for (var i = 0; m && m.entries && i < m.entries.length; ++i) {
+                var e = m.entries[i]
+                if (e.entries && e.entries.length) {
+                    if (walk(e))
+                        return true
+                } else if ("" + e.text === label) {
+                    e.trigger()
+                    out = "triggered"
+                    return true
+                }
+            }
+            return false
+        }
+        try { walk(button.model) } catch (err) { out = "ERR " + err }
+    }
 }
 """
 
@@ -210,24 +250,49 @@ def s_edition():
 
 
 def s_menus():
-    """The panels are in Panels > Autograph 4D; the plugin's own menu has replace mode's entries
-    in the plus edition only."""
+    """The panels are in Panels > Autograph 4D, in the plus edition the replaced ones one level
+    deeper; the plugin's own menu in the menu bar, "4D", is the plus edition's only, with
+    replace mode's entries, the ones for a single kind of panel in a sub-menu."""
     panels = menu("Panels") or []
     want = PANELS + ([NODE_GRAPH] if S.get("new_enough") else [])
-    listed = [p for p in want if "%s / %s" % (MENU, p) in panels]
+
+    def path(p):
+        deeper = [REPLACED_MENU] if EDITION == "plus" and p in REPLACED else []
+        return " / ".join([MENU] + deeper + [p])
+
+    listed = [p for p in want if path(p) in panels]
     check("panels_in_menu", listed == want, "in Panels > %s: %s of %s; the menu: %s" % (MENU, listed, want, [e for e in panels if MENU in e][:12]))
+    tucked = sorted(e for e in panels if REPLACED_MENU in e)
+    if EDITION == "plus":
+        check("plus_tucks_the_replaced_panels", tucked == sorted(["%s / %s" % (MENU, REPLACED_MENU)] + [path(p) for p in REPLACED]), tucked)
+    else:
+        check("standard_tucks_no_panel", not tucked, tucked)
     palettes = [e for e in panels if PALETTE in e]
     if EDITION == "plus":
         check("plus_has_palettes", bool(palettes) and all(MENU in e for e in palettes), "the Panels menu's entries for palettes: %s" % palettes)
     else:
         check("standard_has_no_palettes", not palettes, palettes)
-    own = menu(MENU)
+    own = menu(OWN_MENU)
+    said = "a menu \"%s\" in the menu bar: %s; the menu \"%s\": %s" % (MENU, menu_button(MENU) is not None, OWN_MENU, own)
+    if EDITION == "plus":
+        check("plus_menu_is_short", menu_button(MENU) is None and own is not None, said)
+        if S.get("new_enough"):
+            check("plus_menu_makes_node_graphs", NEW_GRAPH_ENTRY in own, own)
+    else:
+        check("standard_adds_no_menu", menu_button(MENU) is None and own is None, said)
     replace_entries = [e for e in (own or []) if "Replac" in e or "Autograph's View" in e]
     if EDITION == "plus":
-        # the switch for the next start, and one entry per replaced panel and for the Viewer
-        check("plus_menu_entries", STOP_ENTRY in replace_entries and len(replace_entries) == 6, "%s (the menu: %s)" % (replace_entries, own))
+        # the switch for the next start, and in a sub-menu one entry per replaced panel and for the Viewer
+        flips = [e for e in replace_entries if e != REPLACE_ENTRY]
+        check("plus_menu_entries", REPLACE_ENTRY in replace_entries and len(flips) == 5 and all(e.startswith(FLIP_MENU + " / ") for e in flips),
+              "%s (the menu: %s)" % (replace_entries, own))
+        # replace mode is on, and the entry says so with a check mark
+        check("plus_replace_entry_is_checked", menu(OWN_MENU, "mark", REPLACE_ENTRY) == "checked", menu(OWN_MENU, "mark", REPLACE_ENTRY))
+        # the sub-menu is one of the menu's entries, its last, and no menu of the menu bar
+        check("plus_flips_are_a_sub_menu", FLIP_MENU in own and own.index(FLIP_MENU) == len(own) - 6 and menu_button(FLIP_MENU) is None,
+              "the menu: %s; a menu \"%s\" in the menu bar: %s" % (own, FLIP_MENU, menu_button(FLIP_MENU) is not None))
     else:
-        check("standard_menu_has_no_replace_mode", not replace_entries, "%s (the menu: %s)" % (replace_entries, own))
+        check("standard_menu_has_no_replace_mode", not replace_entries and FLIP_MENU not in (own or []), "%s (the menu: %s)" % (replace_entries, own))
 
 
 def s_replace_mode():
@@ -257,6 +322,32 @@ def s_replace_mode():
           "%d buttons named %s" % (sum(1 for it in all_items() if it.objectName() == TOGGLE_NAME), TOGGLE_NAME))
 
 
+def s_flip():
+    """Plus: an entry of the sub-menu still runs its function (it was moved there by the plugin)."""
+    if EDITION != "plus":
+        return
+    import ap_takeover
+    S["classic"] = bool(ap_takeover.hub().classic(FLIPPED[0]))
+    step("%s > %s: %s" % (OWN_MENU, FLIPPED[1], menu(OWN_MENU, "trigger", FLIPPED[1])))
+
+
+def s_flipped():
+    if EDITION != "plus":
+        return
+    import ap_takeover
+    now = bool(ap_takeover.hub().classic(FLIPPED[0]))
+    check("plus_flip_entry_works", now != S["classic"], "the %s kind shows Autograph's view: %s before, %s after the entry" % (FLIPPED[0], S["classic"], now))
+    step("%s > %s: %s" % (OWN_MENU, FLIPPED[1], menu(OWN_MENU, "trigger", FLIPPED[1])))
+
+
+def s_flipped_back():
+    if EDITION != "plus":
+        return
+    import ap_takeover
+    now = bool(ap_takeover.hub().classic(FLIPPED[0]))
+    check("plus_flip_entry_flips_back", now == S["classic"], "the %s kind shows Autograph's view: %s at first, %s now" % (FLIPPED[0], S["classic"], now))
+
+
 def s_open():
     """A panel of the plugin's own, opened from the Panels menu."""
     S["before"] = sum(1 for it in all_items() if it.objectName() == OPENED[1])
@@ -281,20 +372,29 @@ def s_opened():
 
 
 def s_stop():
-    """Plus: "Stop Replacing..." is kept for the next start, in the settings file."""
+    """Plus: the check mark taken away in the menu..."""
+    if EDITION != "plus":
+        return
+    step("%s > %s: %s" % (OWN_MENU, REPLACE_ENTRY, menu(OWN_MENU, "toggle", REPLACE_ENTRY)))
+
+
+def s_stopped():
+    """... is kept for the next start, in the settings file."""
     if EDITION != "plus":
         return
     import ap_takeover
-    now = ap_takeover.toggle_setting()
     try:
         with open(ap_takeover.store().settings_file, encoding="utf-8") as f:
             saved = json.load(f)
     except Exception as e:
         saved = {"error": repr(e)}
-    check("plus_stop_is_kept", now is False and saved.get("on") is False, "toggle gave %r, the file holds %s" % (now, str(saved)[:200]))
+    shown = menu(OWN_MENU, "mark", REPLACE_ENTRY)
+    check("plus_stop_is_kept", ap_takeover.setting() is False and saved.get("on") is False and shown == "unchecked",
+          "the setting is %r, the file holds %s, the entry is %s" % (ap_takeover.setting(), str(saved)[:200], shown))
 
 
-STEPS = [(s_edition, 9000), (s_menus, 500), (s_replace_mode, 2500), (s_open, 500), (s_opened, 3000), (s_stop, 500)]
+STEPS = [(s_edition, 9000), (s_menus, 500), (s_replace_mode, 2500), (s_flip, 500), (s_flipped, 800), (s_flipped_back, 800),
+         (s_open, 500), (s_opened, 3000), (s_stop, 800), (s_stopped, 500)]
 
 
 def run(i=0):

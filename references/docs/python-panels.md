@@ -54,6 +54,8 @@ Signatures (**tested** with `__doc__`, 2027.0.0):
 
 - `registerPanelClass(createFunction, pluginID, label, iconFilePath, isSingleton)`
 - `registerMenuItem(callback, hierarchy, iconFilePath, keySequence)`. `"My Plugin/Hello"` adds a top-level **My Plugin** menu to the menu bar with a **Hello** entry. The callback ran when the entry was clicked (**tested**).
+  - **A hierarchy of three levels makes no sub-menu** (**tested**, 2027.1.0, 2026-12-27), whatever the docstring's example `'My Company/Addon/My Action'` suggests: five entries registered as `"<menu>/Toggle Panels/<entry>"` gave five more menus in the menu bar, each titled "Toggle Panels" and holding one entry, and none of them was in the menu named first. To get a sub-menu, register the entries flat and move them into a `MenuEntry` of your own on the QML side: [sources-panel.md](sources-panel.md) "The Panels menu".
+  - An entry's `entryID` is its text. Entries registered from a script run with `--exe_script` (after start-up) did not show in the menu bar at all (**tested** once, same date): register at plugin load.
 - `CustomPanel` has `createMainItem`, `saveInWorkspace`, `loadFromWorkspace`, `saveInProject`, `loadFromProject`, and the `Panel` properties `displayName`, `maximized`, `visible`.
 
 ### Opening the panel (tested)

@@ -1,8 +1,8 @@
 // The item ap_takeover.py puts into each of Autograph's own panels (Timeline, Inspector, Project
 // panel, Render Manager): it lies over the native panel and shows the plugin's panel for it.
 // The native panel stays complete and working below. The "4D" button in the panel's
-// tab bar (takeover/TabToggle.qml) and the menu bar's "Autograph 4D" entries flip between the
-// two views; the small switch in the corner here shows only when the tab bar has none.
+// tab bar (takeover/TabToggle.qml) and the entries of the menu bar's "4D > Toggle Panels" flip
+// between the two views; the small switch in the corner here shows only when the tab bar has none.
 //
 // Nothing here may throw into the native panel: every call to the hub is guarded, and when
 // the hub hands out no backend the host shows nothing at all.

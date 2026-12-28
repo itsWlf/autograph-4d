@@ -125,7 +125,21 @@ entries.
 - **Consequence for tests**: a panel's entry is no longer found by clicking through the
   menu. Every test opens its panel with `menu_entry(label, True)`, which finds the entry in
   the model, sub-menus included, and toggles it.
-- **Not checked by mouse**: how the sub-menu looks and opens.
+- **A second level works the same way** (**tested** 2026-12-27, 2027.1.0): in the plus edition
+  with replace mode on, the four panels that Autograph's own panels show already are moved on
+  into "Replacement Panels" inside the sub-menu (`tuck` in the helper; the ids come from
+  `_menu["tucked"]`, filled where the panels are registered). A sub-menu made this way has no
+  icon; it gets the arrow at the right like Autograph's own.
+- **So does a menu made by `registerMenuItem`** (**tested**, same date): the plugin's own menu
+  in the menu bar ("4D", plus edition only) is a `MenuBarButton` whose `model` holds
+  `MenuActionEntry` objects with their text as `entryID`. `registerMenuItem` cannot make a
+  sub-menu there (python-panels.md), so the entries that flip one kind of replaced panel are
+  registered flat and moved into a `MenuEntry` "Toggle Panels" by the same timer (`group`,
+  `_group_own_menu`). A moved entry still runs its Python function: `entry.trigger()` from the
+  sub-menu flipped the panels, and a second time flipped them back (the release test's
+  `plus_flip_entry_works`).
+- **Seen in captures, opened by synthetic clicks** (2026-12-27): both sub-menus open beside
+  their entry like Autograph's own. Not tried with a real mouse.
 
 ## Arrow keys (2026-12-01)
 

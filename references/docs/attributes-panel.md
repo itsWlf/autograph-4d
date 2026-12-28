@@ -676,3 +676,133 @@ before reading positions.
 - [tested] The handle is declared inside the ListView. **A child of a ListView (a Flickable)
   becomes a child of its content item and scrolls with the rows**: it is held in place with
   `y: rowList.contentY`.
+
+## The mask box
+
+The list at the top of a 2D layer's Mask tab (`ap_masks.py`, `ap_backend.py` "the mask box",
+`qml/components/MaskBox.qml`; test `tools\test-masks.ps1`), after the "Masks" tab of Cavalry's
+shapes. The rows `mask` and `maskOptions` are still below it and show the same things in full.
+
+**What Autograph has (tested, `probes/probe_mask1.py` to `probe_mask3.py`, measured in captures of
+the viewer).** A layer has one mask picture, the image input `mask`, and four switches in
+`maskOptions`: `enableMask`, `invertMask`, `useMaskBbox`, `transformMask`.
+
+- **Only the alpha of the picture counts.** Opaque black shows the whole layer, white with alpha 0.5
+  half of it. There is no switch for the brightness.
+- `transformMask` on (Autograph's default): the mask moves with the layer. Off: it stays where it is
+  in the composition, which is what a Layer Image of another layer needs to mask where that layer
+  is seen.
+- **Several masks are Merge modifiers on `mask`**, the picture in `foreground`. What their modes do to
+  the alpha of what is above them:
+
+| In the box | Merge `mode` | Picture A, then B |
+|---|---|---|
+| Union | `SourceOver` | A and B |
+| Subtract | `DestinationOut` | A without B |
+| Intersect | `DestinationIn` | only where both are |
+| Exclude | `XOR` | where one of them is, not both |
+
+- **What the list starts from matters.** The generator below the Merges is a Constant named "Mask
+  Base" (its output is unbounded by default, so it reaches past the frame). It is transparent when the
+  first mask that is on is Union or Exclude, opaque when it is Subtract or Intersect or when
+  everything is off. `ap_masks.settle` sees to it after every edit. The base is told by its display
+  name, which copies and presets keep.
+- **One mask read by its brightness or inverted**: a Shuffle with `alpha` = `LuminanceRec709`, an
+  Invert with only `process_alpha` on and `infinite` on, at the end of the modifiers of that
+  Merge's `foreground`. Without `infinite` only the picture's own rectangle is inverted (Autograph's
+  own description). Brightness is measured in linear light: pure red counts as 21 %.
+- A generator can be taken off `mask` and put on a Merge's `foreground` in one undo step: it is the
+  same object afterwards, with its settings, and one undo puts it back.
+- `canSetGeneratorEffect(layerImage)` says False when the picture uses the layer itself, directly or
+  through other layers' masks, also through a Merge. It wants an Effect: for a project item ask with
+  `getMainEffectInstance()`.
+- A mask whose layer was deleted (a Layer Image without a layer) makes the whole masked layer
+  disappear. The box writes "(deleted layer)" in red.
+- The viewer can lag behind edits made by a script by several captures in a row: wait for the picture
+  that is expected (`look` in the test), do not capture after a fixed pause.
+
+**What the box does.** It reads whatever is on `mask`, however it was made, and changes nothing by
+reading. A picture put straight onto the Param (in the Inspector) is the first line; it gets a Merge of
+its own only when an edit needs one (`_own_merge`). A Merge in another mode is listed with that
+mode's name, a modifier that is no Merge as a line without a mode. An added layer is a Layer Image
+(`LinkedLayer`, `SourceWithEffects`), the layer is hidden (it masks either way), and `transformMask`
+goes off when it is the first mask; with a source or a generator as the first mask it goes on.
+
+- The box is a row of the kind `masks` whose `params` are the `mask` Params of the targets, so the
+  generator popup works on it unchanged: `setGenerator`, `setGeneratorFromItem` and
+  `setLayerImageFrom` add a mask when the row is a box.
+- Slots: `dropMaskLayers`, `dropMaskSource`, `setMask(rid, at, "on" | "mode" | "channel", value)`,
+  `moveMask`, `removeMask`, `toggleMaskOption`, `toggleMaskLayer`. `at` is the place in the modifier
+  list, -1 for a picture put straight onto the Param. `_mask_edit` makes each of them one undo step.
+- Several layers selected: the primary's list is shown (yellow title when the others differ). A new
+  mask goes onto all of them, any other edit onto those that have the same mask at the same place.
+- **Height.** The list is a window of three lines over the lines (a `Flickable` that is not
+  interactive, because the lines are dragged to change their order; the wheel is taken by a
+  `MouseArea` below it, which leaves the event to the Properties' list when there is nothing to
+  scroll). A grip below it changes the height in whole lines; `maskHeight` / `setMaskHeight`
+  keep it (px at 100 %, one value for every layer, in the workspace state as `maskHeight`).
+- [tested] **The box is made anew with the rows after every change of its list**, so what has to
+  survive that is kept by the panel (`Main.qml` `maskScroll`, `maskGrowFrom`): how far the list
+  is scrolled, and that a mask was added at the end, so that the new box shows it.
+- **Another mode**: one line in `ap_masks.MODES` (id, label, the Merge's mode, whether a list that
+  starts with it starts from nothing). Measure first what the mode does to the alpha.
+
+**Testing it** (`probes/test_masks.py`): [tested] `comp.getLayerByUniqueName(name) is layer` is
+False for one and the same layer, and `==` too: two wrappers of one Autograph object are not the
+same Python object, so compare unique names (the box refused every dropped layer until then).
+The viewer draws the selected layer's handles over the picture: sample a capture away from the
+middle line. More in testing-in-autograph.md.
+
+**Second round (what changed, and why).**
+
+- **What the list starts from is one rule** (`ap_masks.START`): `"whole"`, the base is always opaque,
+  so a mask does the same wherever it stands and changing the first mask's mode no longer changes
+  what the others seem to do. `"first"` is the earlier rule described above (transparent when the
+  first mask that is on adds). A picture put straight onto the Param is an Intersect under the
+  new rule (`NATIVE_MODE`), which is what it does over the whole layer. A new mask is a Subtract
+  (`DEFAULT_MODE`).
+- [tested] **One mask can follow the layer while the others stay** (`set_follow`,
+  `probes/probe_maskfollow.py`): with `transformMask` off, a "Transform (Raster)" modifier
+  (`Autograph.Transform2DModifier`) on the mask's picture whose `transform` is driven by the
+  layer's (`setDriverParam(layer.param("transform"), -1, -1, undo)`) moves and scales the picture
+  exactly as `transformMask` on does (compared in captures, moved and scaled). When all masks
+  follow it is `transformMask` again and no modifier.
+- **Several masks**: `setMasks` / `moveMasks` / `removeMasks` take a list of places; the old single
+  slots call them. `ap_masks.own` gives a native picture its Merge first and says by how much the
+  places grew; `move_many` keeps the moved entries' order. The selection lives in QML (line
+  numbers, kept by the panel across the box being made anew, with the layer's name).
+- [tested] **The handle between names and values lay over the box** (`Main.qml` `labelDivider`: a
+  child of the ListView itself, 7 px wide, down the whole list) and took presses on a mask's
+  name at that x. A delegate's `z` does not help against a child of the view; the handle now
+  refuses the press when the row under it is the box (`mouse.accepted = false` in `onPressed`
+  lets it through to the items below).
+- [tested] **Icons of renamed effects**: icons go by UI name, so "Mask Base" and a Merge named
+  after its layer had none. `_class_name` reads the name of a fresh effect of `getClassID()`
+  (2027.1), once per class, as the fallback in `_eff_icon` and `source_icon`.
+- **Ending the test**: `test_masks.py` ends the process outright (`os._exit`) after closing the
+  project, because of the next point.
+
+[tested] **Autograph 2027.1 does not come to an end when it quits while a Layer Image sits on a
+layer's `mask`**, in a scene whose layers a script made: the process stays, without using the
+processor. Measured from "about to quit" in the log to the end of the process, one case per
+run: no mask 2 s; a Layer Image put on `mask` with the API alone (no plugin code involved):
+never; the same on `source`: 10 s; put on `mask` and taken off again: 11 s. A test therefore
+takes its masks off before it quits. [untested] Whether a project made by hand does the same.
+
+**Not done / not tried:** feather (Cavalry has one for all masks; here a Blur on `mask` or on a Merge's
+`foreground`); animated switches and modes (the box shows and sets the constant value and says so when
+Autograph refuses; keyframe them in the rows below); a masked 3D layer; adjustment layers as masks
+(a Layer Image shows nothing of them, node-graph.md); a real mouse, and real drags out of the
+Outliner, the Sources panel and Autograph's own Timeline and Project panel.
+
+## Tabs remembered between objects
+
+The tabs shown are one list of ids (`Backend._active_tabs`). An object with other tabs (the
+active composition when nothing is selected, a camera, an effect opened in the breadcrumb)
+replaced that list, so the next 2D layer started on Position again. `_remember_tabs` now notes
+the shown tabs under the tuple of the present tabs' ids (`_tab_memory`) whenever the tabs are
+rebuilt and when the breadcrumb is entered or left, and `_build_tabs` takes them back when the
+tabs it built are the same set and none of the current ids fits. Going from one layer straight
+to another of the same kind never dropped the tabs and still does not use the memory. The
+memory is per kind of object (same tab ids), not per object, and lives for the session.
+Test: `tabs_remembered` in `test_panel.py`.

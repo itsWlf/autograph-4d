@@ -3,7 +3,8 @@
 alternative to the Project panel), Presets (every saved preset, in folders) and Node Graph
 (compositing with nodes; Autograph 2027.1 or newer). One more, Tool Settings (the viewer's tool
 options in a panel of their own), is registered only when the environment variable
-AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu.
+AG4D_TOOL_PANEL is 1. In the Panels menu they sit together in an "Autograph 4D" sub-menu; the
+plus edition also has a menu of its own in the menu bar, "4D".
 The plus edition (ap_build.py says which one this is) also shows four of them inside
 Autograph's own panels (replace mode, ap_takeover.py) and rearranges the controls of
 Autograph's own Viewer (the viewer layout, vw_backend.py), and it has the palettes: panels
@@ -24,7 +25,7 @@ import sys
 import traceback
 
 import Autograph
-from PySide6.QtCore import QByteArray, QMetaObject, QTimer, QUrl, Q_ARG
+from PySide6.QtCore import QByteArray, QMetaObject, QObject, QTimer, QUrl, Q_ARG, Slot
 from PySide6.QtQml import QQmlComponent
 from PySide6.QtQuick import QQuickItem  # noqa: F401  registers PySide's QQuickItem converters
 
@@ -124,7 +125,11 @@ if SUPPORTED:
             log("palettes: import failed:" + chr(10) + traceback.format_exc())
 
 ID_PREFIX = "com.wolfnimations.autograph."      # every panel of this plugin; the menu code relies on it
-MENU_TITLE = "Autograph 4D"
+MENU_TITLE = "4D"                               # the plus edition's own menu in the menu bar: short, it takes room there
+FLIP_MENU = "Toggle Panels"                     # its sub-menu with one entry per replaced kind of panel (replace mode)
+REPLACE_ENTRY = "Replace Autograph's Panels (from the next start)"      # its entry with a check mark: replace mode
+PANELS_MENU_TITLE = "Autograph 4D"              # the sub-menu of the Panels menu that holds the plugin's panels
+REPLACED_MENU_TITLE = "Replacement Panels"      # inside it: the panels that replace mode already shows in Autograph's own
 PANEL_ID = "com.wolfnimations.autograph.AttributesPanel"
 PANEL_LABEL = "Attributes"
 
@@ -440,7 +445,8 @@ def _new_node_graph_layer():
 
 
 # ---------------------------------------------------------------------------------------------
-# The Panels menu: our panels in one "Autograph 4D" sub-menu.
+# The Panels menu: our panels in one "Autograph 4D" sub-menu (and, in replace mode, the panels
+# that Autograph's own panels show already in a "Replacement Panels" sub-menu inside it).
 #
 # registerPanelClass has no way to say where the entry goes, and a "/" in the label would also
 # end up on the panel's tab. The menu itself is a tree of MenuEntry objects on the QML side
@@ -471,6 +477,112 @@ QtObject {
                     out = "yes"
         } catch (e) { out = "ERR " + e }
     }
+    // where an entry of that text goes in a menu that is kept in name order
+    function place(menu, text) {
+        var at = 0
+        while (at < menu.entries.length && ("" + menu.entries[at].text).toLowerCase() < ("" + text).toLowerCase())
+            ++at
+        return at
+    }
+    // Inside the sub-menu `subId`: move the entries whose id is one of `ids` (with "|" between
+    // them; an entry's id is the panel's id and a version behind a dot) into a sub-menu of
+    // their own.
+    function tuck(ids, subId, title, innerId) {
+        out = "0"
+        try {
+            var m = button.model
+            var home = null
+            for (var i = 0; i < m.entries.length; ++i)
+                if ("" + m.entries[i].entryID === subId)
+                    home = m.entries[i]
+            if (!home)
+                return
+            var want = ("" + ids).split("|")
+            var mine = []
+            var found = null
+            for (var j = 0; j < home.entries.length; ++j) {
+                var e = home.entries[j]
+                var id = "" + e.entryID
+                if (id === innerId)
+                    found = e
+                else
+                    for (var w = 0; w < want.length; ++w)
+                        if (want[w] !== "" && id.indexOf(want[w] + ".") === 0) {
+                            mine.push(e)
+                            break
+                        }
+            }
+            if (mine.length === 0)
+                return
+            if (!found) {
+                found = maker.createObject(home, { text: title, entryID: innerId })
+                home.insertEntry(place(home, title), found)
+            }
+            for (var k = 0; k < mine.length; ++k) {
+                home.removeAndRetainEntry(mine[k])
+                found.insertEntry(place(found, mine[k].text), mine[k])
+            }
+            out = "" + mine.length
+        } catch (e2) { out = "ERR " + e2 }
+    }
+    // In the menu of `menuButton`: give the entry `id` a check mark that shows `on`. A click on
+    // a checkable entry does not run the function it was registered with (it gives toggled, not
+    // triggered), so the click is handed to `bridge` (Python: checked(id, on)).
+    property QtObject bridge: null
+    property var marked: []
+    function check(menuButton, id, on) {
+        out = "not found"
+        try {
+            var m = menuButton.model
+            for (var i = 0; i < m.entries.length; ++i) {
+                var e = m.entries[i]
+                if ("" + e.entryID !== id)
+                    continue
+                if (!e.checkable)
+                    e.checkable = true
+                if (e.checked !== on)
+                    e.checked = on          // set from here, this gives no toggled
+                if (marked.indexOf(e) < 0) {
+                    marked = marked.concat([e])
+                    var entry = e
+                    e.toggled.connect(function() { if (bridge) bridge.checked("" + entry.entryID, !!entry.checked) })
+                }
+                out = "ok"
+            }
+        } catch (err) { out = "ERR " + err }
+    }
+    // In the menu of `menuButton`: move the entries whose id is one of `ids` ("|" between them;
+    // an entry made by registerMenuItem has its text as its id) into a sub-menu `title` at the
+    // menu's end, in the order of `ids`.
+    function group(menuButton, ids, title, groupId) {
+        out = "0"
+        try {
+            var m = menuButton.model
+            var want = ("" + ids).split("|")
+            var mine = []
+            var found = null
+            for (var i = 0; i < m.entries.length; ++i) {
+                var e = m.entries[i]
+                var id = "" + e.entryID
+                if (id === groupId)
+                    found = e
+                else if (want.indexOf(id) >= 0)
+                    mine.push(e)
+            }
+            if (mine.length === 0)
+                return
+            if (!found) {
+                found = maker.createObject(m, { text: title, entryID: groupId })
+                m.insertEntry(m.entries.length, found)
+            }
+            mine.sort(function (a, b) { return want.indexOf("" + a.entryID) - want.indexOf("" + b.entryID) })
+            for (var k = 0; k < mine.length; ++k) {
+                m.removeAndRetainEntry(mine[k])
+                found.insertEntry(found.entries.length, mine[k])
+            }
+            out = "" + mine.length
+        } catch (e2) { out = "ERR " + e2 }
+    }
     // Move every top-level entry whose id starts with prefix into the sub-menu `title`.
     function nest(prefix, title, subId) {
         out = "0"
@@ -495,11 +607,7 @@ QtObject {
             sub = found
             for (var k = 0; k < mine.length; ++k) {
                 m.removeAndRetainEntry(mine[k])
-                // keep the sub-menu in name order
-                var at = 0
-                while (at < sub.entries.length && ("" + sub.entries[at].text).toLowerCase() < ("" + mine[k].text).toLowerCase())
-                    ++at
-                sub.insertEntry(at, mine[k])
+                sub.insertEntry(place(sub, mine[k].text), mine[k])
             }
             out = "" + mine.length
         } catch (e2) { out = "ERR " + e2 }
@@ -507,14 +615,36 @@ QtObject {
 }
 """
 
-_menu = {"timer": None, "comp": None, "helper": None, "button": None, "failed": False, "runs": 0}
+# "tucked": the ids of the panels that go one level deeper, into REPLACED_MENU_TITLE, and
+# "flips": the entries of the plugin's own menu that go into its sub-menu FLIP_MENU (both filled
+# where the panels are registered, for the kinds that replace mode replaces). "button" is the
+# menu bar's Panels button, "own" the button of the plugin's own menu.
+_menu = {"timer": None, "comp": None, "helper": None, "button": None, "own": None, "own_looks": 0,
+         "failed": False, "runs": 0, "tucked": [], "flips": [], "bridge": None, "check": False}
+
+
+class _MenuBridge(QObject):
+    """What the menu helper calls when a check mark of the plugin's own menu was clicked."""
+
+    @Slot(str, bool)
+    def checked(self, entry, on):
+        """The entry's check mark is `on` now."""
+        try:
+            if entry == REPLACE_ENTRY and ap_takeover is not None:
+                ap_takeover.set_setting(on)
+        except Exception:
+            log("own menu: %s failed:%s%s" % (entry, chr(10), traceback.format_exc()))
+OWN_MENU_LOOKS = 30     # how often in a row the window is searched for the plugin's own menu before giving up
 
 
 def _nest_panels_menu():
     """Timer callback: move the plugin's entries of the Panels menu into the "Autograph 4D"
-    sub-menu. It first has to find the menu bar's Panels button (the one whose menu holds
-    Autograph's own Project panel entry), then the QML helper above moves the entries. It keeps
-    running, slowly, because Autograph rebuilds the menu now and then."""
+    sub-menu, and inside it the panels that replace mode shows in Autograph's own panels into
+    "Replacement Panels". It first has to find the menu bar's Panels button (the one whose menu
+    holds Autograph's own Project panel entry), then the QML helper above moves the entries. It
+    keeps running, slowly, because Autograph rebuilds the menu now and then.
+
+    The same pass gives the plugin's own menu its sub-menu (_group_own_menu)."""
     try:
         _menu["runs"] += 1
         if _menu["runs"] == 12:
@@ -532,40 +662,93 @@ def _nest_panels_menu():
                 return
             _menu["comp"], _menu["helper"] = comp, helper
         helper = _menu["helper"]
-        button = _menu["button"]
-        if not ap_native.alive(button):
+        button, own = _menu["button"], _menu["own"]
+        look_own = ((bool(_menu["flips"]) or _menu["check"]) and not ap_native.alive(own)
+                    and _menu["own_looks"] < OWN_MENU_LOOKS)
+        if not ap_native.alive(button) or look_own:
+            # one walk through the window for both buttons
             button = None
+            own = own if ap_native.alive(own) else None
+            _menu["own_looks"] += 1 if look_own else 0
             for it in ap_native.window_items():
-                if ap_native.class_name(it).startswith("MenuBarButton"):
+                if not ap_native.class_name(it).startswith("MenuBarButton"):
+                    continue
+                if it.property("text") == MENU_TITLE:
+                    own = own or it
+                elif button is None:
                     helper.setProperty("button", it)
                     QMetaObject.invokeMethod(helper, "isPanels")
                     if helper.property("out") == "yes":
                         button = it
-                        break
-            _menu["button"] = button
-            if button is None:
-                helper.setProperty("button", None)
-                return
+            _menu["button"], _menu["own"] = button, own
+            if own is not None:
+                _menu["own_looks"] = 0      # the limit is for a menu that is not there, not for one that was rebuilt
+        _group_own_menu(helper, own)
+        if button is None:
+            helper.setProperty("button", None)
+            return
         helper.setProperty("button", button)
         # The Node Graph panel keeps the id of the plug-in it came from, which begins otherwise.
         for prefix in [ID_PREFIX] + ([ng_plugin.PANEL_ID] if ng_plugin is not None else []):
-            QMetaObject.invokeMethod(helper, "nest", Q_ARG("QVariant", prefix), Q_ARG("QVariant", MENU_TITLE),
+            QMetaObject.invokeMethod(helper, "nest", Q_ARG("QVariant", prefix), Q_ARG("QVariant", PANELS_MENU_TITLE),
                                      Q_ARG("QVariant", ID_PREFIX + "menu"))
             result = str(helper.property("out"))
             if result.startswith("ERR"):
                 _menu["failed"] = True
                 log("panels menu: %s" % result)
-                break
+                return
             if result != "0":
-                log("panels menu: %s panel(s) moved into \"%s\"" % (result, MENU_TITLE))
+                log("panels menu: %s panel(s) moved into \"%s\"" % (result, PANELS_MENU_TITLE))
+        if _menu["tucked"]:
+            QMetaObject.invokeMethod(helper, "tuck", Q_ARG("QVariant", "|".join(_menu["tucked"])),
+                                     Q_ARG("QVariant", ID_PREFIX + "menu"), Q_ARG("QVariant", REPLACED_MENU_TITLE),
+                                     Q_ARG("QVariant", ID_PREFIX + "menu.replaced"))
+            result = str(helper.property("out"))
+            if result.startswith("ERR"):
+                _menu["failed"] = True
+                log("panels menu: %s" % result)
+            elif result != "0":
+                log("panels menu: %s panel(s) moved on into \"%s\"" % (result, REPLACED_MENU_TITLE))
     except Exception:
         _menu["failed"] = True
         log("panels menu: failed:" + chr(10) + traceback.format_exc())
 
 
+def _group_own_menu(helper, own):
+    """The plugin's own menu in the menu bar (`own`, its button): the replace-mode entry gets
+    its check mark, and the entries that flip one kind of replaced panel go into the sub-menu
+    FLIP_MENU. They are registered flat and moved here,
+    because registerMenuItem makes no sub-menu: with a hierarchy of three levels, Autograph
+    2027.1 gives every such entry a menu of its own in the menu bar, titled like the middle
+    level. A moved entry still runs its function."""
+    if not ap_native.alive(own):
+        return
+    if _menu["check"] and ap_takeover is not None:
+        # the check mark of the replace-mode entry: what the setting says now
+        if _menu["bridge"] is None:
+            _menu["bridge"] = _MenuBridge()
+            helper.setProperty("bridge", _menu["bridge"])
+        QMetaObject.invokeMethod(helper, "check", Q_ARG("QVariant", own), Q_ARG("QVariant", REPLACE_ENTRY),
+                                 Q_ARG("QVariant", bool(ap_takeover.setting())))
+        result = str(helper.property("out"))
+        if result != "ok":
+            _menu["check"] = False      # it stays an entry without a check mark, which toggles when clicked
+            log("own menu: the check mark was not set: %s" % result)
+    if not _menu["flips"]:
+        return
+    QMetaObject.invokeMethod(helper, "group", Q_ARG("QVariant", own), Q_ARG("QVariant", "|".join(_menu["flips"])),
+                             Q_ARG("QVariant", FLIP_MENU), Q_ARG("QVariant", ID_PREFIX + "menu.flips"))
+    result = str(helper.property("out"))
+    if result.startswith("ERR"):
+        _menu["flips"] = []         # they stay where they are, in the menu itself
+        log("own menu: %s" % result)
+    elif result != "0":
+        log("own menu: %s entries moved into \"%s\"" % (result, FLIP_MENU))
+
+
 def _start_menu_timer():
-    """Start the timer that keeps the Panels menu tidy (kept in _menu so that it is not
-    collected)."""
+    """Start the timer that keeps the Panels menu and the plugin's own menu tidy (kept in _menu
+    so that it is not collected)."""
     timer = QTimer()
     timer.setInterval(1000)
     timer.timeout.connect(_nest_panels_menu)
@@ -606,7 +789,8 @@ def _hosted_backends():
 
 
 def _toggle_takeover():
-    """Menu entry: replace mode on or off, from the next start of Autograph."""
+    """Menu entry without its check mark: replace mode on or off, from the next start of
+    Autograph. (With the check mark, _MenuBridge.checked sets it.)"""
     try:
         ap_takeover.toggle_setting()
     except Exception:
@@ -709,7 +893,7 @@ def _on_application_closing():
     """Autograph is quitting: stop every timer first, then drop the Autograph objects."""
     if _menu["timer"] is not None:
         _menu["timer"].stop()
-    _menu["button"] = None
+    _menu["button"] = _menu["own"] = None
     hosted = _hosted_backends()
     hub = ap_takeover.hub() if ap_takeover is not None else None
     if hub is not None:
@@ -730,7 +914,10 @@ if SUPPORTED:
     Autograph.app.onProjectAboutToClose(_on_project_about_to_close)
     Autograph.app.onProjectClosed(_on_project_closed)
     Autograph.app.onApplicationClosing(_on_application_closing)
-    if ng_plugin is not None:
+    # The plugin's own menu in the menu bar is the plus edition's: the standard edition adds
+    # nothing to the menu bar (a node graph layer is made there from the Node Graph panel's
+    # plus, or from "Node Graph..." in the add-layer lists).
+    if ng_plugin is not None and ap_build.PLUS:
         Autograph.app.registerMenuItem(_new_node_graph_layer, MENU_TITLE + "/New Node Graph Layer...", ng_plugin.ICON, "")
     if ap_takeover is not None:
         # Starts a timer that puts the plugin's panels into Autograph's own once they exist.
@@ -738,17 +925,26 @@ if SUPPORTED:
         Autograph.app.onProjectLoaded(_on_project_loaded)
         _replaced = _takeover_panels()
         _replacing = ap_takeover.install(_replaced, HOST_QML)
-        Autograph.app.registerMenuItem(_toggle_takeover, MENU_TITLE + "/" + (
-            "Stop Replacing Autograph's Panels (from the next start)" if _replacing
-            else "Replace Autograph's Panels (from the next start)"), "", "")
+        # The menu timer gives it a check mark (_group_own_menu); until then, and should that
+        # fail, a click toggles the setting.
+        Autograph.app.registerMenuItem(_toggle_takeover, MENU_TITLE + "/" + REPLACE_ENTRY, "", "")
+        _menu["check"] = True
         if _replacing:
-            for _kind, _fn, _text in (("timeline", _flip_timeline, "Timeline: Outliner or Autograph's View"),
-                                      ("inspector", _flip_inspector, "Inspector: Attributes or Autograph's View"),
-                                      ("project", _flip_project, "Project Panel: Sources or Autograph's View"),
-                                      ("render", _flip_render, "Render Manager: Render Queue or Autograph's View"),
-                                      ("viewer", _flip_viewer, "Viewer: Autograph 4D Layout or Autograph's View")):
+            # One entry per replaced kind; the menu timer moves them into a sub-menu of their
+            # own (_group_own_menu). The panel of the plugin's that such a kind shows is still in
+            # the Panels menu, one level deeper than the others: it is already on screen inside
+            # Autograph's own panel.
+            for _kind, _fn, _text, _panel_id in (
+                    ("timeline", _flip_timeline, "Timeline: Outliner or Autograph's View", OL_PANEL_ID),
+                    ("inspector", _flip_inspector, "Inspector: Attributes or Autograph's View", PANEL_ID),
+                    ("project", _flip_project, "Project Panel: Sources or Autograph's View", SP_PANEL_ID),
+                    ("render", _flip_render, "Render Manager: Render Queue or Autograph's View", RQ_PANEL_ID),
+                    ("viewer", _flip_viewer, "Viewer: Autograph 4D Layout or Autograph's View", "")):
                 if _kind in _replaced and ap_takeover.store().on(_kind):
                     Autograph.app.registerMenuItem(_fn, MENU_TITLE + "/" + _text, "", "")
+                    _menu["flips"].append(_text)
+                    if _panel_id:
+                        _menu["tucked"].append(_panel_id)
     Autograph.app.registerPanelClass(_make_panel, PANEL_ID, PANEL_LABEL, ICON, True)
     log("registered panel %s from %s (Autograph %s)" % (PANEL_ID, PLUGIN_DIR, Autograph.VERSION_STRING))
     if rq_backend is not None:

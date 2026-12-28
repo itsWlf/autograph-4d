@@ -20,9 +20,18 @@ Everything goes through the Python API:
 The order of the rows is the render order: brothers are listed top of the stack first, and a
 reorder in the Outliner rewrites the composition's stack so that it reads like the tree, top
 row first (``_apply_order``). The number on a row is the layer's place in the render order.
+
+Below the layers come the tracks of the audio mix the composition plays (``_refresh_audio``;
+``ol_audio.py`` says what Autograph's audio is made of). A track is a ``_Layer`` with ``audio``
+set and a row of the same kind as a layer's: the same tree, switches, bar and folder, read and
+written through the names of ``NAMES``. What differs: a track follows nothing (its place in the
+tree is the Outliner's own, ``_audio_places``), the Timeline can neither select it nor say
+where its bar is, and its sections are ordered apart from the layers' (``AUDIO_SECTIONS``, the
+bar in the head row of the audio part).
 """
 import json
 import math
+import os
 import time
 import traceback
 
@@ -43,11 +52,20 @@ from ap_log import log
 import ap_hints as hints
 import ap_parent
 import ap_shortcuts
+import ol_audio
+import ol_wave
 
 POLL_MS = 150
 INV = Autograph.KeyFrame.InvalidTime
 ICONS = "image://plugin-res/com.leftangle.AppLib/Icons/"
 FLAGS = {"visible": "visible", "solo": "solo", "locked": "locked", "threeD": "enable3D"}
+# The Params behind a row, by what the Outliner calls them: of a layer, and of an audio track
+# (ol_audio.py says what an audio track is made of). "vis": the on / off keyframes that are the
+# ends of the bar; "offset": what moves the bar in time.
+NAMES = {False: dict(FLAGS, vis="animatedVisibility", offset="time_offset"),
+         True: dict(ol_audio.FLAGS, vis=ol_audio.VIS, offset=ol_audio.OFFSET)}
+AUDIO_KEY = "a:"            # an audio track's key begins with it: tracks and layers can share a unique name
+AUDIO_HEIGHT = (60.0, 132.0, 2000.0)    # the audio pane's rows: least, default and most height in unscaled pixels
 
 # The layer menu (right click on a layer): which entries go into which of its lists. The
 # names are entryIDs of the Timeline's own layer menu, which components/OlNativeMenu.qml reads:
@@ -185,12 +203,14 @@ def _log_once(what, key):
 class _Layer:
     """One layer of the shown composition as the Outliner sees it: its tree place, real
     parent, strip and keyframed values (rebuilt by _refresh_layers)."""
-    __slots__ = ("uid", "layer", "name", "parent", "real", "differs", "unlinked", "kids", "depth", "index", "keyed", "keyed_params",
-                 "pnodes", "a", "scale", "segs", "local_keys", "last")
+    __slots__ = ("uid", "layer", "audio", "key", "name", "parent", "real", "differs", "unlinked", "kids", "depth", "index", "keyed",
+                 "keyed_params", "pnodes", "a", "scale", "segs", "local_keys", "last")
 
-    def __init__(self, uid, layer):
+    def __init__(self, uid, layer, audio=False):
         self.uid = uid
         self.layer = layer
+        self.audio = audio          # a track of the composition's audio mix (an Autograph.AudioLayer)
+        self.key = ""               # what the folds are kept by: the unique name (an audio track's behind AUDIO_KEY)
         self.name = ""
         self.parent = None          # _Layer: the parent in the tree
         self.real = None            # _Layer: the layer it is really parented to
@@ -207,6 +227,21 @@ class _Layer:
         self.segs = []              # visible ranges in comp time
         self.local_keys = []        # [(layer time, bool)] of animatedVisibility
         self.last = False
+
+    def pname(self, what):
+        """The unique name of the Param behind `what` (NAMES), or None when this kind of row
+        has none (an audio track has no lock and no 2D / 3D)."""
+        return NAMES[self.audio].get(what)
+
+    def p(self, what):
+        """That Param, or None."""
+        name = NAMES[self.audio].get(what)
+        if not name:
+            return None
+        try:
+            return self.layer.param(name)
+        except Exception:
+            return None
 
 
 class _PNode:
@@ -244,6 +279,13 @@ SECTIONS = [("keys", "Keys", 25, True, ICONS + "ProjectWindow/Folder", None),
             ("source", "Source", 27, True, ICONS + "Medias_Types/Video", None),
             ("settings", "Settings", 158, True, "", (86, 600)),     # blend mode, opacity (takes the width), 2D / 3D
             ("switches", "Switches", 80, True, "", None)]           # visible, solo, lock
+# The same for the rows of the audio tracks, which have a bar of sections of their own (the head
+# row of the audio part): the user orders and hides them apart from the layers'.
+AUDIO_SECTIONS = [("keys", "Keys", 25, True, ICONS + "ProjectWindow/Folder", None),
+                  ("tree", "Audio Tracks", 0, False, "", None),
+                  ("source", "Source", 27, True, ICONS + "Params/Sound", None),
+                  ("settings", "Volume", 158, True, "", (86, 600)),     # the volume box takes the width
+                  ("switches", "Switches", 80, True, "", None)]         # on / off, solo (as wide as the layers', so that both line up)
 
 
 def _guide_param(layer):
@@ -271,6 +313,7 @@ class Backend(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows = RowModel(self)
+        self._arows = RowModel(self)        # the rows of the audio tracks: a pane of their own below the layers
         self._project = None
         self._tl = None
         self._tl_first = None
@@ -307,6 +350,19 @@ class Backend(QObject):
         self._split = 0.36
         self._sections = [[x[0], True] for x in SECTIONS]     # [id, shown] in the user's order
         self._sec_widths = {}       # id -> width, for the sections the user resized
+        self._asections = [[x[0], True] for x in AUDIO_SECTIONS]    # the same for the rows of the audio tracks
+        self._asec_widths = {}
+        self._mix = None            # the audio mix the composition plays (Autograph.AudioMix) ...
+        self._mix_item = None       # ... its project item ...
+        self._mix_id = ""           # ... and that item's unique name ("": the composition has no audio)
+        self._mixes = []            # [{id, name}] of the project's audio mixes, for the audio popup
+        self._audio = []            # _Layer of the mix's tracks, in display order
+        self._audio_open = True     # the audio pane shows its tracks (the footer's button, the arrow in its head)
+        self._audio_height = AUDIO_HEIGHT[1]    # height of the pane's rows, in unscaled pixels (its head is dragged)
+        self._audio_places = {}     # mix id -> {track unique name: unique name of the track it hangs below}
+        self._audio_keep = []       # audio layers made here, kept referenced (as _keep)
+        self._audio_recopy = []     # (when, original, copy): bars of copied tracks to set once more
+        self._arow_sig = None
         self._tick = 0
         self._scan_at = 0
         self._drag = None
@@ -364,6 +420,7 @@ class Backend(QObject):
     # ------------------------------------------------------------------ properties for QML
 
     rows = Property(QObject, lambda self: self._rows, constant=True)
+    audioRows = Property(QObject, lambda self: self._arows, constant=True)
     compId = Property(str, lambda self: self._comp_id, notify=changed)
     compName = Property(str, lambda self: self._comp_name(), notify=changed)
     compositions = Property("QVariantList", lambda self: self._compositions, notify=changed)
@@ -377,6 +434,12 @@ class Backend(QObject):
     curveMode = Property(bool, lambda self: self._curve_mode, notify=changed)
     snapTime = Property(float, lambda self: self._snap_time, notify=snapChanged)
     multiEdit = Property("QVariantMap", lambda self: dict(self._multi), notify=multiChanged)
+    hasAudio = Property(bool, lambda self: self._mix is not None, notify=changed)
+    audioName = Property(str, lambda self: self._mix_name(), notify=changed)
+    audioId = Property(str, lambda self: self._mix_id, notify=changed)
+    audioOpen = Property(bool, lambda self: self._audio_open, notify=changed)
+    audioCount = Property(int, lambda self: len(self._audio), notify=changed)
+    audioHeight = Property(float, lambda self: self._audio_height, notify=changed)
     keyBox = Property("QVariantMap", lambda self: dict(self._key_box), notify=keyBoxChanged)
 
     def _set_snap(self, t):
@@ -431,6 +494,12 @@ class Backend(QObject):
         self._compositions = []
         self._layers = []
         self._by_uid = {}
+        self._mix = self._mix_item = None
+        self._mix_id = ""
+        self._mixes = []
+        self._audio = []
+        self._audio_places = {}
+        self._audio_keep = []
         self._sel = []
         self._key_sel = set()
         self._marquee_base = None
@@ -438,7 +507,7 @@ class Backend(QObject):
         self._viewer_want = None
         self._drag = None
         self._keep = []
-        self._row_sig = None
+        self._row_sig = self._arow_sig = None
         self._prow = {}
         self._pcur = None
         self._choice_cache = {}
@@ -449,6 +518,7 @@ class Backend(QObject):
         self._key_box = {"on": False}
         self.keyBoxChanged.emit()
         self._rows.reset([])
+        self._arows.reset([])
         self.changed.emit()
 
     def shutdown(self):
@@ -469,7 +539,10 @@ class Backend(QObject):
         and the viewer the panel follows when it follows one. (init.py packs this before
         Autograph gets it: see ap_store.py.)"""
         state = {"split": self._split, "sections": [[i, bool(on)] for i, on in self._sections],
-                 "sectionWidths": dict(self._sec_widths)}
+                 "sectionWidths": dict(self._sec_widths),
+                 "audioSections": [[i, bool(on)] for i, on in self._asections],
+                 "audioSectionWidths": dict(self._asec_widths), "audioOpen": bool(self._audio_open),
+                 "audioHeight": round(float(self._audio_height), 1)}
         if self._link:
             state["link"] = self._link
         return state
@@ -484,12 +557,24 @@ class Backend(QObject):
             pass
         link = data.get("link")
         self._link = link if isinstance(link, str) and link.strip() and link.isprintable() else ""
-        known = [x[0] for x in SECTIONS]
+        self._sections, self._sec_widths = self._load_sections(data.get("sections"), data.get("sectionWidths"), SECTIONS)
+        self._asections, self._asec_widths = self._load_sections(data.get("audioSections"), data.get("audioSectionWidths"),
+                                                                 AUDIO_SECTIONS)
+        self._audio_open = bool(data.get("audioOpen", True))
+        try:
+            self._audio_height = max(AUDIO_HEIGHT[0], min(AUDIO_HEIGHT[2], float(data.get("audioHeight", AUDIO_HEIGHT[1]))))
+        except (TypeError, ValueError):
+            self._audio_height = AUDIO_HEIGHT[1]
+        self.changed.emit()
+
+    def _load_sections(self, saved, saved_widths, table):
+        """([[id, shown]], {id: width}) of the sections of `table`, from what the workspace kept."""
+        known = [x[0] for x in table]
         got = []
-        for e in data.get("sections") or []:
+        for e in saved or []:
             try:
                 if e[0] in known and e[0] not in [g[0] for g in got]:
-                    got.append([e[0], bool(e[1]) or not self._section(e[0])[3]])
+                    got.append([e[0], bool(e[1]) or not self._section(e[0], table)[3]])
             except Exception:
                 pass
         # a section this version has and the saved data has not: shown, right behind the one
@@ -499,72 +584,113 @@ class Backend(QObject):
                 before = [g[0] for g in got]
                 at = before.index(known[k - 1]) + 1 if k > 0 and known[k - 1] in before else len(got)
                 got.insert(at, [sid, True])
-        self._sections = got
-        self._sec_widths = {}
-        widths = data.get("sectionWidths")
-        for sid, w in (widths.items() if isinstance(widths, dict) else []):
-            sec = self._section(sid)
+        widths = {}
+        for sid, w in (saved_widths.items() if isinstance(saved_widths, dict) else []):
+            sec = self._section(sid, table)
             try:
                 if sec is not None and sec[5]:
-                    self._sec_widths[sid] = max(sec[5][0], min(sec[5][1], float(w)))
+                    widths[sid] = max(sec[5][0], min(sec[5][1], float(w)))
             except (TypeError, ValueError):
                 pass
-        self.changed.emit()
+        return got, widths
 
     # ------------------------------------------------------------------ sections of a row
+    # Two sets: of the layers' rows, and (audio=True) of the audio tracks' rows.
 
     @staticmethod
-    def _section(sid):
-        return next((x for x in SECTIONS if x[0] == sid), None)
+    def _section(sid, table=SECTIONS):
+        return next((x for x in table if x[0] == sid), None)
 
-    def _section_list(self):
-        return [{"id": i, "title": self._section(i)[1], "width": self._sec_widths.get(i, self._section(i)[2]),
-                 "icon": self._section(i)[4], "resizable": bool(self._section(i)[5])}
-                for i, on in self._sections if on]
+    def _secs(self, audio):
+        """(the table, [[id, shown]], {id: width}) of one of the two sets."""
+        return (AUDIO_SECTIONS, self._asections, self._asec_widths) if audio else (SECTIONS, self._sections, self._sec_widths)
+
+    def _section_list(self, audio=False):
+        table, shown, widths = self._secs(audio)
+        return [{"id": i, "title": self._section(i, table)[1], "width": widths.get(i, self._section(i, table)[2]),
+                 "icon": self._section(i, table)[4], "resizable": bool(self._section(i, table)[5])}
+                for i, on in shown if on]
 
     sections = Property("QVariantList", lambda self: self._section_list(), notify=changed)
+    audioSections = Property("QVariantList", lambda self: self._section_list(True), notify=changed)
+
+    def _section_menu(self, audio):
+        table, shown, _widths = self._secs(audio)
+        return [{"id": i, "label": self._section(i, table)[1], "checked": bool(on), "off": not self._section(i, table)[3]}
+                for i, on in shown]
+
+    def _toggle_section(self, sid, audio):
+        table, shown, _widths = self._secs(audio)
+        for e in shown:
+            if e[0] == sid and self._section(sid, table)[3]:
+                e[1] = not e[1]
+                self.changed.emit()
+        return self._section_menu(audio)
+
+    def _set_section_width(self, sid, width, audio):
+        table, _shown, widths = self._secs(audio)
+        sec = self._section(sid, table)
+        if sec is None or not sec[5]:
+            return
+        w = max(sec[5][0], min(sec[5][1], float(width)))
+        if abs(w - widths.get(sid, sec[2])) > 0.5:
+            widths[sid] = w
+            self.changed.emit()
+
+    def _move_section(self, sid, to, audio):
+        _table, secs, _widths = self._secs(audio)
+        cur = next((e for e in secs if e[0] == sid), None)
+        if cur is None:
+            return
+        shown = [e for e in secs if e[1] and e is not cur]
+        hidden = [e for e in secs if not e[1] and e is not cur]
+        to = max(0, min(len(shown), int(to)))
+        shown.insert(to, cur)
+        new = shown + hidden
+        if [e[0] for e in new] != [e[0] for e in secs]:
+            secs[:] = new
+            self.changed.emit()
 
     @Slot(result="QVariantList")
     def sectionMenu(self):
         """The list behind a right click on the titles above the rows: every section, checked
         when shown. The tree itself cannot be hidden."""
-        return [{"id": i, "label": self._section(i)[1], "checked": bool(on), "off": not self._section(i)[3]}
-                for i, on in self._sections]
+        return self._section_menu(False)
 
     @Slot(str, result="QVariantList")
     def toggleSection(self, sid):
         """Show or hide a section of the rows. Returns the menu as it is now."""
-        for e in self._sections:
-            if e[0] == sid and self._section(sid)[3]:
-                e[1] = not e[1]
-                self.changed.emit()
-        return self.sectionMenu()
+        return self._toggle_section(sid, False)
 
     @Slot(str, float)
     def setSectionWidth(self, sid, width):
         """The width of a section that can be resized, in unscaled pixels."""
-        sec = self._section(sid)
-        if sec is None or not sec[5]:
-            return
-        w = max(sec[5][0], min(sec[5][1], float(width)))
-        if abs(w - self._sec_widths.get(sid, sec[2])) > 0.5:
-            self._sec_widths[sid] = w
-            self.changed.emit()
+        self._set_section_width(sid, width, False)
 
     @Slot(str, int)
     def moveSection(self, sid, to):
         """Put a section at place `to` among the shown ones."""
-        cur = next((e for e in self._sections if e[0] == sid), None)
-        if cur is None:
-            return
-        shown = [e for e in self._sections if e[1] and e is not cur]
-        hidden = [e for e in self._sections if not e[1] and e is not cur]
-        to = max(0, min(len(shown), int(to)))
-        shown.insert(to, cur)
-        new = shown + hidden
-        if [e[0] for e in new] != [e[0] for e in self._sections]:
-            self._sections = new
-            self.changed.emit()
+        self._move_section(sid, to, False)
+
+    @Slot(result="QVariantList")
+    def audioSectionMenu(self):
+        """sectionMenu for the rows of the audio tracks."""
+        return self._section_menu(True)
+
+    @Slot(str, result="QVariantList")
+    def toggleAudioSection(self, sid):
+        """toggleSection for the rows of the audio tracks."""
+        return self._toggle_section(sid, True)
+
+    @Slot(str, float)
+    def setAudioSectionWidth(self, sid, width):
+        """setSectionWidth for the rows of the audio tracks."""
+        self._set_section_width(sid, width, True)
+
+    @Slot(str, int)
+    def moveAudioSection(self, sid, to):
+        """moveSection for the rows of the audio tracks."""
+        self._move_section(sid, to, True)
 
     def save_project(self):
         """What the project file keeps: the tree places that are not the real parents (shared
@@ -575,6 +701,9 @@ class Backend(QObject):
         state.update(ap_parent.save())      # "organised", "resetParent", "inheritDimension", "unlinked"
         if self._comp_id:
             state["composition"] = self._comp_id
+        places = {mix: dict(p) for mix, p in self._audio_places.items() if p}
+        if places:
+            state["audioPlaces"] = places       # where audio tracks hang in the tree (only the Outliner knows)
         return state
 
     def load_project(self, data):
@@ -670,6 +799,11 @@ class Backend(QObject):
             else:   # a project saved before the folds were kept per composition
                 self._fold[str(data.get("composition") or self._comp_id)] = (set(str(x) for x in data.get("collapsed") or []), set())
             self._collapsed, self._keys_open = self._fold.setdefault(self._comp_id, (set(), set()))
+            # where the audio tracks hang in the tree (applied here, not when the data arrives:
+            # the first poll of a project drops what belonged to the one before)
+            places = data.get("audioPlaces")
+            self._audio_places = {str(mix): {str(k): str(v) for k, v in p.items()}
+                                  for mix, p in (places.items() if isinstance(places, dict) else []) if isinstance(p, dict)}
             want = self._comp_objs.get(str(data.get("composition") or ""))
             if want is not None and not self._link:
                 self._use_composition(want)
@@ -683,6 +817,9 @@ class Backend(QObject):
         if self._curve_mode:
             self._curve_upkeep()
         self._scan_keys()
+        if ol_wave.busy():
+            ol_wave.work()          # a sound file's waveform is read a slice per poll
+        self._audio_recopy_tick()
         self._refresh_rows()
 
     def bind_native(self, item, label_of):
@@ -736,6 +873,11 @@ class Backend(QObject):
         except Exception:
             log("outliner: listing compositions failed:\n" + traceback.format_exc())
             return
+        mixes = self._guard("audio mixes", lambda: [{"id": item.getUniqueName(), "name": item.getDisplayName()}
+                                                    for item, _mix in ol_audio.mixes(self._project)]) or []
+        if mixes != self._mixes:
+            self._mixes = mixes
+            self.changed.emit()
         viewers = [{"id": "", "label": "Not linked"}]
         for p in self._project.getPanels():
             if isinstance(p, Autograph.ViewerPanel):
@@ -844,6 +986,7 @@ class Backend(QObject):
         self._comp_id = comp.getUniqueName() if comp is not None else ""
         self._collapsed, self._keys_open = self._fold.setdefault(self._comp_id, (set(), set()))
         self._layers, self._by_uid, self._uids, self._sel = [], {}, {}, []
+        self._audio, self._mix, self._mix_item, self._mix_id = [], None, None, ""      # read again for the new composition
         self._key_sel = set()
         self._3d_prev, self._parents_prev, self._ghost_watch = {}, None, None
         self._row_sig = None
@@ -911,7 +1054,7 @@ class Backend(QObject):
         self._parents_prev = {names[id(L)]: (names[id(L.real)] if L.real is not None else None) for L in items}
 
     def _locked(self, L):
-        return bool(_val(L.layer.param("locked"), False))
+        return bool(_val(L.p("locked"), False))        # an audio track has no lock
 
     def _unlocked(self, layers, what):
         """Layers that may be changed; says so when a locked one was left out."""
@@ -927,21 +1070,24 @@ class Backend(QObject):
         by their place in the composition's stack, top first."""
         comp = self._comp
         if comp is None:
-            if self._layers:
-                self._layers, self._by_uid = [], {}
+            if self._layers or self._audio or self._mix is not None:
+                self._layers, self._by_uid, self._audio = [], {}, []
+                self._mix = self._mix_item = None
+                self._mix_id = ""
             return
         raw = list(comp.getLayers())
         known = {id(L.layer): L for L in self._layers}
         items = []
         for i, layer in enumerate(raw):
             L = known.get(id(layer))
+            uname = layer.getUniqueName()
             if L is None or L.layer is not layer:
-                uname = layer.getUniqueName()
                 uid = self._uids.get(uname)
                 if uid is None:
                     self._uid += 1
                     uid = self._uids[uname] = self._uid
                 L = _Layer(uid, layer)
+            L.key = uname
             L.index = i
             L.name = layer.getDisplayName()
             L.kids = []
@@ -952,7 +1098,7 @@ class Backend(QObject):
             items.append(L)
         # Matched by unique name: the wrapper a link hands back is not always the one the
         # composition lists (switching a layer between 2D and 3D broke the tree).
-        by_name = {L.layer.getUniqueName(): L for L in items}
+        by_name = {L.key: L for L in items}
         for L in items:
             p = self._guard("parent", self._parent_layer, L.layer)
             P = by_name.get(self._guard("parent name", p.getUniqueName)) if p is not None else None
@@ -993,30 +1139,113 @@ class Backend(QObject):
             if L.parent is None:
                 walk(L, 0)
         self._layers = flat
-        self._by_uid = {L.uid: L for L in flat}
         tl = self._tl
         for L in flat:
             self._guard("strip", self._read_strip, L, tl)
+        self._guard("audio tracks", self._refresh_audio)
+        self._by_uid = {L.uid: L for L in flat + self._audio}
+
+    def _mix_name(self):
+        try:
+            return self._mix_item.getDisplayName() if self._mix_item is not None else ""
+        except Exception:
+            return ""
+
+    def _refresh_audio(self):
+        """Read the audio mix the composition plays (ol_audio.linked_name) and its tracks, top
+        of the mix first, as _refresh_layers reads the layers. An audio track follows nothing:
+        the track it hangs below in the tree is a place the Outliner keeps (_audio_places, saved
+        in the project)."""
+        name = ol_audio.linked_name(self._comp)
+        if name != self._mix_id or (name and not ap_backend._alive(self._mix)):
+            item = self._project.getItemByName(name) if name else None
+            mix = item.getMainEffectInstance() if item is not None else None
+            if not isinstance(mix, Autograph.AudioMix):
+                item = mix = None
+            self._mix, self._mix_item, self._mix_id = mix, item, (name if mix is not None else "")
+            self._audio = []
+            self._row_sig = None
+            self.changed.emit()
+        mix = self._mix
+        if mix is None:
+            self._audio = []
+            return
+        raw = list(mix.getLayers())                     # bottom to top
+        known = {id(L.layer): L for L in self._audio}
+        items = []
+        for i, layer in enumerate(raw):
+            L = known.get(id(layer))
+            key = AUDIO_KEY + layer.getUniqueName()
+            if L is None or L.layer is not layer:
+                uid = self._uids.get(key)
+                if uid is None:
+                    self._uid += 1
+                    uid = self._uids[key] = self._uid
+                L = _Layer(uid, layer, True)
+            L.key = key
+            L.index = i
+            L.name = layer.getDisplayName()
+            L.kids = []
+            L.parent = None
+            items.append(L)
+        places = self._audio_places.get(self._mix_id) or {}
+        by_name = {L.key[len(AUDIO_KEY):]: L for L in items}
+        for L in items:
+            P = by_name.get(places.get(L.key[len(AUDIO_KEY):], ""))
+            L.parent = P if P is not L else None
+        for L in items:         # a loop of places shows flat
+            seen, p = set(), L.parent
+            while p is not None:
+                if p is L or id(p) in seen:
+                    L.parent = None
+                    break
+                seen.add(id(p))
+                p = p.parent
+        items.sort(key=lambda L: -L.index)
+        for L in items:
+            if L.parent is not None:
+                L.parent.kids.append(L)
+        flat = []
+
+        def walk(L, depth):
+            L.depth = depth
+            flat.append(L)
+            for k, kid in enumerate(L.kids):
+                kid.last = k == len(L.kids) - 1
+                walk(kid, depth + 1)
+        for L in items:
+            if L.parent is None:
+                walk(L, 0)
+        self._audio = flat
+        for L in flat:
+            self._guard("audio bar", self._read_strip, L, None)
 
     def _read_strip(self, L, tl):
         """Read a layer's bar: where its time 0 sits in the composition and how fast its time
         runs (asked from the Timeline for two points), and the ranges in which it is visible,
-        from the on / off keyframes of its animatedVisibility Param."""
-        vis = L.layer.param("animatedVisibility")
+        from the on / off keyframes of its animatedVisibility Param. An audio track: the same
+        from its on / off keyframes (Autograph sets them to the sound's length), placed by its
+        time offset and speed, which the Timeline cannot be asked for (ol_audio.bar)."""
+        vis = L.p("vis")
         if vis is None:
             L.segs, L.local_keys = [], []
             return
-        a, b = 0.0, 1.0
-        if tl is not None:
-            a = float(tl.mapParamToTimelineTime(vis, 0.0))
-            b = float(tl.mapParamToTimelineTime(vis, 1.0))
-        L.a, L.scale = a, (b - a) if abs(b - a) > 1e-9 else 1.0
+        if L.audio:
+            a, L.scale = ol_audio.bar(L.layer)
+            L.a = a
+        else:
+            a, b = 0.0, 1.0
+            if tl is not None:
+                a = float(tl.mapParamToTimelineTime(vis, 0.0))
+                b = float(tl.mapParamToTimelineTime(vis, 1.0))
+            L.a, L.scale = a, (b - a) if abs(b - a) > 1e-9 else 1.0
         keys = sorted((float(k.time), bool(k.value)) for k in vis.getCurve(0).getKeyFrames())
         L.local_keys = keys
         lo, hi = self._start, self._start + self._duration
         segs = []
         if not keys:
-            if _val(vis, True):
+            # a track without keyframes has no sound yet: no bar, where a layer's fills the composition
+            if _val(vis, True) and not L.audio:
                 segs.append([lo, hi])
         else:
             on_from = None
@@ -1041,6 +1270,8 @@ class Backend(QObject):
         except Exception:
             return
         sel = [L.uid for L in self._layers if any(e is L.layer for e in effects)]
+        # audio tracks are no rows of the Timeline's selection (ol_audio.py): theirs stays as it is
+        sel += [u for u in self._sel if u in self._by_uid and self._by_uid[u].audio]
         if set(sel) != set(self._sel):
             primary = [u for u in self._sel if u in sel]
             self._sel = [u for u in sel if u not in primary] + primary
@@ -1056,7 +1287,7 @@ class Backend(QObject):
         rows = []
         for uid in self._sel:
             L = self._by_uid.get(uid)
-            if L is not None:
+            if L is not None and not L.audio:
                 row = self._guard("row", tl.getRow, L.layer)
                 if row is not None:
                     rows.append(row)
@@ -1082,9 +1313,9 @@ class Backend(QObject):
         out = []
         for uid in self._sel:
             L = self._by_uid.get(uid)
-            if L is None:
-                continue
-            if L.layer.getUniqueName() not in self._keys_open:
+            if L is None or L.audio:
+                continue        # an audio track's values have no rows in the Timeline's selection
+            if L.key not in self._keys_open:
                 # closed key rows are only rescanned now and then
                 self._walk_soft(L)
             for _label, p, path in L.keyed_params[:MAX_KEY_ROWS]:
@@ -1218,6 +1449,7 @@ class Backend(QObject):
         nodes = []
         layer = L.layer
         vis_path = [None]
+        vis_name = L.pname("vis")       # the on / off keyframes that are the bar's ends
 
         def add(kind, path, label, obj, depth, parent, pcls=""):
             nodes.append(_PNode(kind, path, label, obj, depth, parent, pcls))
@@ -1232,7 +1464,7 @@ class Backend(QObject):
                 log("outliner: forms of %s not read:\n%s" % (_cls(eff), traceback.format_exc()))
                 return
             try:
-                remap = bool(_val(eff.param("enableTimeRemap"), False))
+                remap = False if isinstance(eff, Autograph.AudioLayer) else bool(_val(eff.param("enableTimeRemap"), False))
                 skip = set()
                 if isinstance(eff, Autograph.Layer2D):
                     skip = {"transform"} if bool(_val(eff.param("enable3D"), False)) else {"transform3D"}
@@ -1274,7 +1506,7 @@ class Backend(QObject):
                 # the default curve of a time remap that is off is not drawn; the visibility's
                 # two default keyframes are the strip's ends, which do not count
                 nodes[i].lane = not (name == "timeRemap" and not remap)
-                if name == "animatedVisibility":
+                if name == vis_name:
                     try:
                         nodes[i].counts = p.getCurve(0).getKeyFrameCount() > 2
                     except Exception:
@@ -1341,23 +1573,25 @@ class Backend(QObject):
         # The layer's visibility. Its two default keyframes are just the strip's ends, so alone
         # they do not make the layer "keyframed"; with other rows, or more keys, it is listed.
         try:
-            vis = layer.param("animatedVisibility")
+            vis = L.p("vis")
             n = vis.getCurve(0).getKeyFrameCount() if vis is not None else 0
             if n > 2 or (n > 0 and keyed):
-                keyed.insert(0, ("Visible", vis, vis_path[0] or "/@visible"))
+                keyed.insert(0, ("Enabled" if L.audio else "Visible", vis, vis_path[0] or "/@visible"))
         except Exception:
             log("outliner: visibility keyframes not read:\n" + traceback.format_exc())
         L.pnodes = nodes
         L.keyed_params = keyed
         L.keyed = bool(keyed)
 
-    def _any_keys(self, layer):
+    def _any_keys(self, L):
         """Whether a layer has keyframes that count (the red folder), by the rules of
         _walk_layer, without building its tree: it stops at the first one found, and it does not
         look at the generators and modifiers of single values (those of the source, an image
         input or a transform it does)."""
+        layer = L.layer
+        vis_name = L.pname("vis")
         try:
-            vis = layer.param("animatedVisibility")
+            vis = L.p("vis")
             if vis is not None and vis.getCurve(0).getKeyFrameCount() > 2:
                 return True
         except Exception:
@@ -1367,7 +1601,7 @@ class Backend(QObject):
         def found(owner, depth):
             """True when a Param below this layer / generator / modifier counts."""
             try:
-                remap = bool(_val(owner.param("enableTimeRemap"), False))
+                remap = False if isinstance(owner, Autograph.AudioLayer) else bool(_val(owner.param("enableTimeRemap"), False))
                 forms = list(owner.getForms())
                 skip = set()        # the transform a 2D layer does not use, as in _walk_layer
                 if isinstance(owner, Autograph.Layer2D):
@@ -1379,7 +1613,7 @@ class Backend(QObject):
                 p = stack.pop()
                 try:
                     name = p.getUniqueName()
-                    if (not name or name in hints.HIDDEN or name in skip or name == "animatedVisibility"
+                    if (not name or name in hints.HIDDEN or name in skip or name == vis_name
                             or (name == "timeRemap" and not remap)):
                         continue
                     if _cls(p) in ap_backend.VALUE_CLASSES:
@@ -1408,16 +1642,17 @@ class Backend(QObject):
         layers whose folder is open every OPEN_WALK_EVERY polls, and those an edit asked for. A
         layer whose folder is closed is only asked whether it has keyframes (_any_keys); its
         tree is walked when the folder opens."""
-        if not self._layers or self._drag is not None:
+        rows = self._layers + self._audio
+        if not rows or self._drag is not None:
             return
-        is_open = {L.uid for L in self._layers if L.layer.getUniqueName() in self._keys_open}
-        todo = [L for L in self._layers if L.uid in self._walk_now]
+        is_open = {L.uid for L in rows if L.key in self._keys_open}
+        todo = [L for L in rows if L.uid in self._walk_now]
         if self._tick % OPEN_WALK_EVERY == 0:
-            todo += [L for L in self._layers if L.uid in is_open and L not in todo]
+            todo += [L for L in rows if L.uid in is_open and L not in todo]
         self._walk_now = set()
-        n = len(self._layers)
+        n = len(rows)
         for k in range(min(KEY_SCAN_PER_POLL, n)):
-            L = self._layers[(self._scan_at + k) % n]
+            L = rows[(self._scan_at + k) % n]
             # an open folder is walked on its own beat above, not by this round as well
             if L.uid not in is_open and L not in todo:
                 todo.append(L)
@@ -1426,7 +1661,7 @@ class Backend(QObject):
             if L.uid in is_open:
                 self._walk_soft(L)
             else:
-                L.keyed = bool(self._guard("keyframes", self._any_keys, L.layer))
+                L.keyed = bool(self._guard("keyframes", self._any_keys, L))
 
     def _walk_soft(self, L):
         """_walk_layer for the polls and the rows: a layer whose parameters cannot be walked
@@ -1531,14 +1766,11 @@ class Backend(QObject):
     def _layer_state(self, L):
         """What a layer's row shows right now: name, colour, number, switches, blend mode,
         opacity and its bar."""
+        if L.audio:
+            return self._audio_state(L)
         layer = L.layer
-        color = "#808080"
-        try:
-            c = layer.param("uiColor").getValues(INV)
-            color = "#%02x%02x%02x" % tuple(max(0, min(255, int(round(float(x) * 255)))) for x in c[:3])
-        except Exception:
-            pass
-        uname = layer.getUniqueName()
+        color = self._color(layer)
+        uname = L.key
         st = {"name": L.name, "color": color, "number": "%03d" % (len(self._layers) - L.index),
               "hasKids": bool(L.kids), "expanded": uname not in self._collapsed,
               "selected": L.uid in self._sel, "primary": bool(self._sel) and self._sel[-1] == L.uid,
@@ -1559,13 +1791,45 @@ class Backend(QObject):
         st["guide"] = bool(_val(g, False)) if g is not None else False
         return st
 
-    def _value_now(self, p, default=None):
+    @staticmethod
+    def _color(layer):
+        """A layer's (or audio track's) colour as "#rrggbb"."""
+        try:
+            c = layer.param("uiColor").getValues(INV)
+            return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(float(x) * 255)))) for x in c[:3])
+        except Exception:
+            return "#808080"
+
+    def _audio_state(self, L):
+        """What an audio track's row shows right now. The keys are those of a layer's row
+        (_layer_state), so that the same row draws both; what a track does not have is None or
+        empty there. "visible" is its on / off switch, "volume" its gain in dB and "volumeShare"
+        how far that fills the volume box."""
+        layer = L.layer
+        item = ol_audio.source_item(layer)
+        db = float(self._value_now(layer.param(ol_audio.VOLUME), 0.0, L) or 0.0)
+        # the waveform, once ol_wave has read the file (WAV only): "wave" changes when there
+        # is one to ask for (the waveform slot), "a" and "scale" place it in the bar
+        wave = self._guard("waveform", ol_wave.peaks, item.getFilePath()) if item is not None else None
+        return {"name": L.name, "color": self._color(layer), "number": "%03d" % (len(self._audio) - L.index),
+                "wave": "%d:%d" % (L.uid, len(wave["peaks"])) if wave else "", "a": L.a, "scale": L.scale,
+                "hasKids": bool(L.kids), "expanded": L.key not in self._collapsed,
+                "selected": L.uid in self._sel, "primary": bool(self._sel) and self._sel[-1] == L.uid,
+                "keyed": L.keyed, "keysOpen": L.key in self._keys_open, "segs": L.segs,
+                "icon": (ol_audio.ICON_FILM if self._guard("item", item.hasVideo) else ol_audio.ICON_SOUND) if item is not None else "",
+                "hasSource": True, "sourceName": item.getDisplayName() if item is not None else "",
+                "compId": "", "blend": "", "differs": False, "follows": "", "unlinked": False, "isAdjustment": False,
+                "opacity": -1.0, "volume": db, "volumeShare": ol_audio.volume01(db),
+                "visible": bool(_val(L.p("visible"), True)), "solo": bool(_val(L.p("solo"), False)),
+                "locked": None, "threeD": None, "guide": False}
+
+    def _value_now(self, p, default=None, L=None):
         """A Param's first value as it is at the current time. A keyframed Param has to be
         asked at a time (in its own time, which a layer's offset shifts); asked for its
         constant it answers with a value that is not the one on screen."""
         try:
-            if self._tl is not None and p.hasKeyFrames():
-                return p.getValues(self._tl.mapTimelineToParamTime(p, self._time))[0]
+            if p.hasKeyFrames() and (self._tl is not None or (L is not None and L.audio)):
+                return p.getValues(self._ptime(p, L))[0]
         except Exception:
             pass
         return _val(p, default)
@@ -1573,10 +1837,17 @@ class Backend(QObject):
     def _visible_layers(self):
         """The layers to show, in order: without the children of folded layers, and with a
         filter on, only the matches and the layers they hang below."""
+        return self._visible(self._layers)
+
+    def _visible_audio(self):
+        """The same for the audio tracks (none while the audio part is folded away)."""
+        return self._visible(self._audio) if self._mix is not None and self._audio_open else []
+
+    def _visible(self, layers):
         text = self._filter.strip().lower()
         out = []
         hidden_below = None
-        for L in self._layers:
+        for L in layers:
             if hidden_below is not None:
                 if L.depth > hidden_below:
                     continue
@@ -1589,7 +1860,7 @@ class Backend(QObject):
                 if not matches(L):
                     continue
             out.append(L)
-            if L.layer.getUniqueName() in self._collapsed and L.kids:
+            if L.key in self._collapsed and L.kids:
                 hidden_below = L.depth
         return out
 
@@ -1597,7 +1868,7 @@ class Backend(QObject):
         """Whether a group of the parameter tree is unfolded: as the user left it (kept per
         composition: layer unique names repeat from one to the next), else unfolded when
         keyframed values are below it."""
-        return self._pfold.get((self._comp_id, L.layer.getUniqueName(), node.path), node.keyed_below)
+        return self._pfold.get((self._comp_id, L.key, node.path), node.keyed_below)
 
     def _param_rows(self, L):
         """The parameter rows of an open folder: (kind, node, id) for every node whose groups
@@ -1616,23 +1887,27 @@ class Backend(QObject):
                 hide_below = node.depth
         return out
 
-    def _refresh_rows(self):
-        """Build the rows: one per visible layer, followed, when its folder is open, by its
-        parameter tree (or, in the keyframes-only view, one row per keyframed value). The model
-        is reset only when the rows themselves changed; otherwise each row just gets its new
-        state."""
+    def _all_rows(self):
+        """Every row: the layers' (with their folders), then the audio tracks'. An index into
+        this list tells QML a row of either pane (Outliner.qml rowIntoView)."""
+        return self._rows.rows + self._arows.rows
+
+    def _flat_rows(self, layers):
+        """(what the rows of these layers are, what makes them different ones): one per layer,
+        followed, when its folder is open, by its parameter tree (or, in the keyframes-only
+        view, one row per keyframed value). The state (values, keyframes) is not in the
+        signature."""
         flat = []
-        for L in self._visible_layers():
+        for L in layers:
             # tree lines: for each ancestor level, whether a line continues below this row
             lines, p = [], L
             while p.parent is not None:
                 lines.append(not p.last)
                 p = p.parent
             flat.append(("layer", L, None, L.uid * ROW_ID_STRIDE, tuple(reversed(lines))))
-            if L.layer.getUniqueName() in self._keys_open:
+            if L.key in self._keys_open:
                 for kind, extra, rid in self._param_rows(L):
                     flat.append((kind, L, extra, rid, ()))
-        # what makes the rows different ones: the state (values, keyframes) is not in it
         sig = []
         for kind, L, extra, rid, lines in flat:
             if kind in PARAM_KINDS:
@@ -1640,23 +1915,35 @@ class Backend(QObject):
                             bool(extra.kids and self._open(L, extra)), _cls(extra.obj)))
             else:
                 sig.append((kind, rid, L.depth, L.last, lines, extra[0] if extra else ""))
-        sig = tuple(sig)
-        if sig != self._row_sig:
-            self._row_sig = sig
-            rows = []
+        return flat, tuple(sig)
+
+    def _make_rows(self, flat):
+        rows = []
+        for kind, L, extra, rid, lines in flat:
+            static = {"id": rid, "kind": kind, "uid": L.uid, "depth": L.depth, "last": L.last, "lines": list(lines),
+                      "label": extra[0] if kind == "key" else "", "audio": L.audio}
+            if kind in PARAM_KINDS:
+                static.update(self._guard("parameter row", self._param_static, L, extra) or {"label": extra.label})
+            row = Row(rid, kind, L.depth, None, str(rid), static)
+            row.params = self._row_params(L, kind, extra)
+            row.state = self._row_state(row)
+            rows.append(row)
+            if kind in PARAM_KINDS:
+                self._prow[rid] = row
+        return rows
+
+    def _refresh_rows(self):
+        """Build the rows of the two panes: the layers (self._rows) and, below them in a pane of
+        their own, the tracks of the audio mix (self._arows). A model is reset only when its
+        rows themselves changed (both at once, since the parameter rows of both are kept in one
+        place); otherwise each row just gets its new state."""
+        flat, sig = self._flat_rows(self._visible_layers())
+        aflat, asig = self._flat_rows(self._visible_audio())
+        if sig != self._row_sig or asig != self._arow_sig:
+            self._row_sig, self._arow_sig = sig, asig
             self._prow = {}
             self._choice_cache = {}
-            for kind, L, extra, rid, lines in flat:
-                static = {"id": rid, "kind": kind, "uid": L.uid, "depth": L.depth, "last": L.last, "lines": list(lines),
-                          "label": extra[0] if kind == "key" else ""}
-                if kind in PARAM_KINDS:
-                    static.update(self._guard("parameter row", self._param_static, L, extra) or {"label": extra.label})
-                row = Row(rid, kind, L.depth, None, str(rid), static)
-                row.params = self._row_params(L, kind, extra)
-                row.state = self._row_state(row)
-                rows.append(row)
-                if kind in PARAM_KINDS:
-                    self._prow[rid] = row
+            rows, arows = self._make_rows(flat), self._make_rows(aflat)
             if self._pcur is not None and self._pcur not in self._prow:
                 self._pcur = None
             # A reset makes every row's items anew: a number field or a bar that was being
@@ -1665,21 +1952,24 @@ class Backend(QObject):
                 self.endEdit()
             self._drop_drag()
             self._rows.reset(rows)
+            self._arows.reset(arows)
             self.changed.emit()
             self._update_key_box()
             return
-        for i, row in enumerate(self._rows.rows):
-            kind, L, extra, _rid, _lines = flat[i]
-            row.params = self._row_params(L, kind, extra)
-            state = self._row_state(row)
-            if state != row.state:
-                row.state = state
-                self._rows.touch(i, RowModel.StateRole)
+        for model, what in ((self._rows, flat), (self._arows, aflat)):
+            for i, row in enumerate(model.rows):
+                kind, L, extra, _rid, _lines = what[i]
+                row.params = self._row_params(L, kind, extra)
+                state = self._row_state(row)
+                if state != row.state:
+                    row.state = state
+                    model.touch(i, RowModel.StateRole)
         self._update_key_box()
 
     def _update_key_box(self):
         """The box around the selected keyframes (as the Timeline draws one): from the earliest
-        to the latest selected keyframe in time, over the rows they are on. Shown when they are
+        to the latest selected keyframe in time, over the rows they are on (the layers' pane
+        only: keyframes selected on audio tracks move without a box). Shown when they are
         on two or more different times. Its rows are given as counts of the tall (layer, key)
         and low (parameter) rows above its top and its bottom, since only QML knows the
         heights in pixels."""
@@ -1783,9 +2073,12 @@ class Backend(QObject):
                 state["text"] = "…"
         return state
 
-    def _ptime(self, p):
-        """The current time in a Param's own time (a layer's offset and speed shift it)."""
+    def _ptime(self, p, L=None):
+        """The current time in a Param's own time (a layer's offset and speed shift it). For a
+        Param of an audio track (L) the Outliner works it out: the Timeline does not know them."""
         try:
+            if L is not None and L.audio:
+                return (self._time - L.a) / (L.scale or 1.0)
             if self._tl is not None:
                 return self._tl.mapTimelineToParamTime(p, self._time)
         except Exception:
@@ -1798,7 +2091,7 @@ class Backend(QObject):
         state (0 none, 1 animated, 2 a key now), the generator's name, and for a dropdown or a
         text the text it shows."""
         editor = row.static.get("editor")
-        t = self._ptime(p)
+        t = self._ptime(p, row.params[0])
         vals = list(p.getValues(t))
         nd = len(vals)
         stored, keys, onkey = [], 0, 0
@@ -1895,6 +2188,8 @@ class Backend(QObject):
         that shows a node graph opens it in the Node Graph panel instead (a graph's composition
         holds its nodes as hidden layers, which is nothing to work on here)."""
         L = self._by_uid.get(uid)
+        if L is not None and L.audio:
+            return
         try:
             ng = ap_backend.node_graph()
             graph = ng.graph_of(L.layer) if ng is not None and L is not None else ""
@@ -2016,7 +2311,7 @@ class Backend(QObject):
         clicked layer)."""
         if uid not in self._by_uid:
             return
-        order = [L.uid for L in self._visible_layers()]
+        order = [L.uid for L in self._visible_layers() + self._visible_audio()]
         if shift and self._anchor in order and uid in order:
             a, b = sorted((order.index(self._anchor), order.index(uid)))
             self._sel = [u for u in order[a:b + 1] if u != uid] + [uid]
@@ -2092,8 +2387,9 @@ class Backend(QObject):
 
     @Slot()
     def selectAll(self):
-        """Select every visible layer."""
-        self._sel = [L.uid for L in self._visible_layers()]
+        """Select every visible layer; every audio track instead when one was selected last."""
+        last = self._by_uid.get(self._sel[-1]) if self._sel else None
+        self._sel = [L.uid for L in (self._visible_audio() if last is not None and last.audio else self._visible_layers())]
         self._key_sel = set()
         self._push_selection()
         self.changed.emit()
@@ -2104,7 +2400,7 @@ class Backend(QObject):
         """Fold or unfold a layer's children."""
         L = self._by_uid.get(uid)
         if L is not None:
-            self._collapsed.symmetric_difference_update({L.layer.getUniqueName()})
+            self._collapsed.symmetric_difference_update({L.key})
             self._refresh_rows()
 
     @Slot(result=bool)
@@ -2126,14 +2422,14 @@ class Backend(QObject):
             got = self._param_nav(key)
             if got is not None:
                 return got
-        vis = self._visible_layers()
+        vis = self._visible_layers() + self._visible_audio()
         order = [L.uid for L in vis]
         if not order:
             return -1
         cur = self._sel[-1] if self._sel and self._sel[-1] in order else None
 
         def row_of(uid):
-            for i, row in enumerate(self._rows.rows):
+            for i, row in enumerate(self._all_rows()):
                 if row.kind == "layer" and row.static.get("uid") == uid:
                     return i
             return -1
@@ -2147,7 +2443,7 @@ class Backend(QObject):
         if cur is None or key not in ("left", "right"):
             return -1
         chosen = [self._by_uid[u] for u in self._sel if u in order]
-        name = lambda L: L.layer.getUniqueName()
+        name = lambda L: L.key
         me = self._by_uid[cur]
         if key == "right":
             closed = [L for L in chosen if L.kids and name(L) in self._collapsed]
@@ -2164,10 +2460,10 @@ class Backend(QObject):
                 if i < len(order) and vis[i].parent is me:
                     self.select(order[i], False, False)
             elif not self._key_only and name(me) in self._keys_open:
-                first = next((r for r in self._rows.rows if r.kind in PARAM_KINDS and r.static.get("uid") == me.uid), None)
+                first = next((r for r in self._all_rows() if r.kind in PARAM_KINDS and r.static.get("uid") == me.uid), None)
                 if first is not None:
                     self._set_cursor(first.id)
-                    return self._rows.rows.index(first)
+                    return self._all_rows().index(first)
         else:
             opened = [L for L in chosen if L.kids and name(L) not in self._collapsed]
             keys = [L for L in chosen if not L.kids and name(L) in self._keys_open]
@@ -2188,7 +2484,7 @@ class Backend(QObject):
         L = self._by_uid.get(uid)
         if L is None:
             return
-        name = L.layer.getUniqueName()
+        name = L.key
         self._keys_open.symmetric_difference_update({name})
         if name in self._keys_open:
             self._guard("parameters", self._walk_layer, L)
@@ -2197,7 +2493,7 @@ class Backend(QObject):
     # ------------------------------------------------------------------ slots: the parameter tree
 
     def _layer_row_index(self, uid):
-        return next((i for i, r in enumerate(self._rows.rows) if r.kind == "layer" and r.static.get("uid") == uid), -1)
+        return next((i for i, r in enumerate(self._all_rows()) if r.kind == "layer" and r.static.get("uid") == uid), -1)
 
     def _set_cursor(self, rid):
         """Put the arrow keys' mark on a parameter row (None: back on the layers)."""
@@ -2210,7 +2506,7 @@ class Backend(QObject):
         a group and then goes to its first row, left folds it and then goes to the group above
         (from the top level: back to the layer). Returns the row to bring into view, or None
         when the mark is gone."""
-        rows = self._rows.rows
+        rows = self._all_rows()
         i = next((k for k, r in enumerate(rows) if r.id == self._pcur), -1)
         if i < 0:
             self._pcur = None
@@ -2220,7 +2516,7 @@ class Backend(QObject):
         mine = lambda r: r.kind in PARAM_KINDS and r.static.get("uid") == uid      # noqa: E731
 
         def index_of(rid):
-            return next((k for k, r in enumerate(self._rows.rows) if r.id == rid), -1)
+            return next((k for k, r in enumerate(self._all_rows()) if r.id == rid), -1)
 
         def to_layer():
             self._set_cursor(None)
@@ -2265,7 +2561,7 @@ class Backend(QObject):
         if row is None or not row.static.get("hasKids"):
             return
         L = row.params[0]
-        self._pfold[(self._comp_id, L.layer.getUniqueName(), row.static.get("path", ""))] = not row.static.get("open")
+        self._pfold[(self._comp_id, L.key, row.static.get("path", ""))] = not row.static.get("open")
         self._refresh_rows()
 
     @Slot(int)
@@ -2313,7 +2609,7 @@ class Backend(QObject):
             d = int(dim)
             if p.numDimensions > 1 and p.getDimensionMode() == ap_backend.DM.Single:
                 d = 0
-            t = self._ptime(p) if p.hasKeyFrames(d) else INV
+            t = self._ptime(p, L) if p.hasKeyFrames(d) else INV
             p.setValue(v, t, d, True)
             if v is True and name == "isAdjustmentLayer":
                 ap_backend.refresh_stack(self._comp)    # with the flag alone the composition renders black
@@ -2368,7 +2664,7 @@ class Backend(QObject):
         row, L, p = got
 
         def run():
-            t = self._ptime(p)
+            t = self._ptime(p, L)
             dims = range(max(1, int(p.numDimensions or 1)))
             on_key = all(p.getCurve(d).hasKeyFrameAtTime(t) for d in dims)
             for d in dims:
@@ -2405,7 +2701,7 @@ class Backend(QObject):
         if L is None:
             return {}
         t0 = time.perf_counter()
-        keyed = self._any_keys(L.layer)
+        keyed = self._any_keys(L)
         quick = (time.perf_counter() - t0) * 1000.0
         t0 = time.perf_counter()
         self._walk_layer(L)
@@ -2429,17 +2725,16 @@ class Backend(QObject):
     def toggleFlag(self, uid, flag):
         """Switch one of a layer's toggles (visible, solo, locked, 2D / 3D). All selected layers
         take the new value when the layer is one of them."""
-        pname = FLAGS.get(flag)
         L = self._by_uid.get(uid)
-        if pname is None or L is None:
+        if flag not in FLAGS or L is None or L.pname(flag) is None:
             return
-        cur = _val(L.layer.param(pname), False)
+        cur = _val(L.p(flag), False)
         if flag == "threeD":
             cur = ap_parent.wants_3d(self._comp, L.layer)      # a switch may still be waiting
 
         def run():
             for x in self._scope(uid):
-                p = x.layer.param(pname)
+                p = x.p(flag)       # None: this kind of row has no such switch
                 if p is None:
                     continue
                 if flag == "threeD":
@@ -2461,11 +2756,11 @@ class Backend(QObject):
         until flagPaintEnd is one undo step."""
         self.flagPaintEnd()
         L = self._by_uid.get(uid)
-        if L is None or flag not in ("visible", "solo", "locked"):
+        if L is None or flag not in ("visible", "solo", "locked") or L.pname(flag) is None:
             return False
-        cur = bool(_val(L.layer.param(FLAGS[flag]), False))
+        cur = bool(_val(L.p(flag), False))
         if flag == "visible":
-            g = _guide_param(L.layer)
+            g = None if L.audio else _guide_param(L.layer)
             guide = bool(_val(g, False)) if g is not None else False
             if alt:
                 if g is None:
@@ -2492,16 +2787,16 @@ class Backend(QObject):
         """Give a layer (with Ctrl: and the layers below it in the tree) the value of the
         switch drag."""
         flag, value, deep = self._paint
-        todo = [x for x in self._layers if self._below(x, L)] if deep else [L]
+        todo = [x for x in (self._audio if L.audio else self._layers) if self._below(x, L)] if deep else [L]
         for x in todo:
             try:
-                p = x.layer.param(FLAGS[flag])
+                p = x.p(flag)
                 if p is None:
                     continue
                 on = value[0] if flag == "visible" else value
                 if bool(_val(p, False)) != on:
                     p.setValue(on, INV, 0, True)
-                if flag == "visible" and value[1] is not None:      # an Alt press: guide on or off
+                if flag == "visible" and value[1] is not None and not x.audio:      # an Alt press: guide on or off
                     g = _guide_param(x.layer)
                     if g is not None and bool(_val(g, False)) != value[1]:
                         g.setValue(value[1], INV, 0, True)
@@ -2512,9 +2807,14 @@ class Backend(QObject):
     def flagPaintRange(self, first, last):
         """The drag started on a switch passed the rows first..last of the list (by index, so
         rows that are scrolled out of sight count too): their layers take the same value."""
+        self.flagPaintRangeIn(False, first, last)
+
+    @Slot(bool, int, int)
+    def flagPaintRangeIn(self, audio, first, last):
+        """flagPaintRange for one of the two panes: the layers' rows, or (audio) the tracks'."""
         if self._paint is None:
             return
-        rows = self._rows.rows
+        rows = self._arows.rows if audio else self._rows.rows
         lo, hi = max(0, min(first, last)), min(len(rows) - 1, max(first, last))
         for i in range(lo, hi + 1):
             if rows[i].kind == "layer":
@@ -2573,6 +2873,32 @@ class Backend(QObject):
         self._macro("Outliner: opacity", run)
         self._refresh_rows()
 
+    @Slot(int, float)
+    def setVolume(self, uid, db):
+        """Set an audio track's volume in dB, on every selected track when the track is part of
+        the selection. One undo step; on a keyframed volume the value goes into a keyframe at
+        the current time."""
+        lo, hi = ol_audio.VOLUME_RANGE
+        db = max(lo, min(hi, round(float(db), 1)))
+
+        def run():
+            for x in self._scope(uid):
+                p = x.layer.param(ol_audio.VOLUME) if x.audio else None
+                if p is not None:
+                    try:
+                        keyed = p.hasKeyFrames()
+                    except Exception:
+                        keyed = False
+                    p.setValue(db, self._ptime(p, x) if keyed else INV, 0, True)
+        self._macro("Outliner: volume", run)
+        self._refresh_rows()
+
+    @Slot(int, float)
+    def setVolumeShare(self, uid, share):
+        """The volume box was dragged: `share` is how far it is filled (0 to 1 over
+        ol_audio.VOLUME_RANGE)."""
+        self.setVolume(uid, ol_audio.db_of(share))
+
     @Slot(int, str)
     def rename(self, uid, name):
         """Rename a layer."""
@@ -2604,13 +2930,26 @@ class Backend(QObject):
         """Remove the selected layers, except locked ones. One undo step."""
         comp = self._comp
         chosen = [self._by_uid[u] for u in self._sel if u in self._by_uid]
-        layers = [L.layer for L in self._unlocked(chosen, "removed")]
-        if comp is None or not layers:
+        layers = [L.layer for L in self._unlocked([L for L in chosen if not L.audio], "removed")]
+        tracks = [L for L in chosen if L.audio] if self._mix is not None else []
+        if (comp is None or not layers) and not tracks:
             return
 
         def run():
             for layer in layers:
                 comp.removeLayer(layer, True)
+            places = self._audio_places.get(self._mix_id) or {}
+            for L in tracks:
+                self._mix.removeLayer(L.layer, True)
+                # what hung below it comes up to where it was
+                name = L.key[len(AUDIO_KEY):]
+                up = places.pop(name, None)
+                for kid, parent in list(places.items()):
+                    if parent == name:
+                        if up:
+                            places[kid] = up
+                        else:
+                            del places[kid]
         self._macro("Outliner: remove layers", run)
         self._sel = []
         self._poll()
@@ -2620,7 +2959,7 @@ class Backend(QObject):
         """The two arrows of the toolbar: selected layers one place up (+1) or down (-1) in
         the render order. The rows follow: brothers are listed in render order."""
         comp = self._comp
-        chosen = [self._by_uid[u] for u in self._sel if u in self._by_uid]
+        chosen = [self._by_uid[u] for u in self._sel if u in self._by_uid and not self._by_uid[u].audio]
         if comp is None or not chosen:
             return
         n = comp.getNumLayers()
@@ -2734,6 +3073,9 @@ class Backend(QObject):
         target = self._by_uid.get(target_uid) if where != "end" else None
         if dragged is None or (target is None and where != "end"):
             return
+        if dragged.audio or (target is not None and target.audio):
+            self._drop_audio(dragged, target, where)
+            return
         moving = [self._by_uid[u] for u in self._sel if u in self._by_uid] if drag_uid in self._sel else [dragged]
         moving = self._unlocked([L for L in self._layers if L in moving], "moved in the tree")
         if not moving:
@@ -2749,20 +3091,7 @@ class Backend(QObject):
         self._ghost_watch = None
         # the new order of the rows, top first: the moved blocks taken out and put back where
         # the drop was made
-        names = [L.layer.getUniqueName() for L in self._layers]
-        block = []
-        for m in moving:
-            block.extend(L.layer.getUniqueName() for L in self._layers if below(L, m))
-        rest = [n for n in names if n not in block]
-        if where == "end" or target is None:
-            at = len(rest)
-        else:
-            at = rest.index(target.layer.getUniqueName())
-            if where != "before":
-                # after the target and everything below it
-                sub = [L.layer.getUniqueName() for L in self._layers if below(L, target)]
-                at = max(rest.index(n) for n in sub if n in rest) + 1
-        order = rest[:at] + block + rest[at:]
+        order = self._order_after_drop(self._layers, moving, target, where)
 
         def run():
             """Give every moved layer its new place in the tree (and its new parent when it
@@ -2776,8 +3105,77 @@ class Backend(QObject):
             self._apply_order(order)
         self._macro("Outliner: move layers", run)
         if where == "into" and target is not None:
-            self._collapsed.discard(target.layer.getUniqueName())
+            self._collapsed.discard(target.key)
         if drag_uid not in self._sel:
+            self._sel = [m.uid for m in moving]
+            self._key_sel = set()
+            self._push_selection()
+            self.changed.emit()
+        self._refresh_layers()
+        self._refresh_rows()
+
+    def _order_after_drop(self, rows, moving, target, where):
+        """The keys of `rows` (layers, or audio tracks) in their order after a drop: the moved
+        blocks (each with what hangs below it) taken out and put back where the drop was made."""
+        below = self._below
+        names = [L.key for L in rows]
+        block = []
+        for m in moving:
+            block.extend(L.key for L in rows if below(L, m))
+        rest = [n for n in names if n not in block]
+        if where == "end" or target is None:
+            at = len(rest)
+        else:
+            at = rest.index(target.key)
+            if where != "before":
+                # after the target and everything below it
+                sub = [L.key for L in rows if below(L, target)]
+                at = max(rest.index(n) for n in sub if n in rest) + 1
+        return rest[:at] + block + rest[at:]
+
+    def _drop_audio(self, dragged, target, where):
+        """dropLayer for audio tracks. A track follows nothing, so "into" only gives it a place
+        in the tree (kept in _audio_places); the mix's order then follows the rows, top row on
+        top, as the composition's does for layers."""
+        if self._mix is None or not dragged.audio or (target is not None and not target.audio):
+            self.message.emit("Audio tracks stay among the audio tracks, and layers among the layers.")
+            return
+        moving = [self._by_uid[u] for u in self._sel if u in self._by_uid] if dragged.uid in self._sel else [dragged]
+        moving = [L for L in self._audio if L in moving]
+        if not moving:
+            return
+        below = self._below
+        if target is not None and any(below(target, m) for m in moving):
+            self.message.emit("An audio track cannot be put below itself or one of the tracks below it.")
+            return
+        moving = [m for m in moving if not any(below(m.parent, o) for o in moving if o is not m)]
+        new_parent = target if where == "into" else (target.parent if target is not None else None)
+        order = self._order_after_drop(self._audio, moving, target, where)
+        cut = len(AUDIO_KEY)
+        places = dict(self._audio_places.get(self._mix_id) or {})
+        for m in moving:
+            if new_parent is None:
+                places.pop(m.key[cut:], None)
+            else:
+                places[m.key[cut:]] = new_parent.key[cut:]
+        self._audio_places[self._mix_id] = places
+        mix = self._mix
+
+        def run():
+            """The mix's stack in the order of the rows, top row on top."""
+            layers = list(mix.getLayers())                  # bottom to top
+            by_name = {x.getUniqueName(): x for x in layers}
+            want = [by_name[k[cut:]] for k in order if k[cut:] in by_name]
+            named = {x.getUniqueName() for x in want}
+            target_order = [x for x in layers if x.getUniqueName() not in named] + list(reversed(want))
+            for i, layer in enumerate(target_order):
+                cur = mix.getLayerIndex(layer)
+                if cur != i and cur >= 0:
+                    mix.moveLayer(cur, i, True)
+        self._macro("Outliner: move audio tracks", run)
+        if where == "into" and target is not None:
+            self._collapsed.discard(target.key)
+        if dragged.uid not in self._sel:
             self._sel = [m.uid for m in moving]
             self._key_sel = set()
             self._push_selection()
@@ -2793,6 +3191,9 @@ class Backend(QObject):
         tl = self._tl
         dragged = self._by_uid.get(drag_uid)
         if tl is None or dragged is None:
+            return
+        if dragged.audio:
+            self._copy_audio(dragged, self._by_uid.get(target_uid), where)
             return
         moving = [self._by_uid[u] for u in self._sel if u in self._by_uid] if drag_uid in self._sel else [dragged]
         tops = [m for m in moving if not any(self._below(m.parent, o) for o in moving if o is not m)]
@@ -2980,6 +3381,8 @@ class Backend(QObject):
         layer is part of the selection. Returns how many layers got it."""
         if self._project is None or uid not in self._by_uid:
             return 0
+        if self._by_uid[uid].audio:
+            return self._drop_sound_on(uid, drag_text)
         items = [i for i in (self._guard("dragged items", self._dragged_items, drag_text) or [])
                  if self._guard("item effect", i.getMainEffectInstance) is not None]
         if not items:
@@ -2990,7 +3393,8 @@ class Backend(QObject):
         if self._comp is not None and isinstance(eff, Autograph.Composition) and eff.getUniqueName() == self._comp.getUniqueName():
             self.message.emit("A composition cannot be the source of one of its own layers.")
             return 0
-        scope = [L for L in self._unlocked(self._scope(uid), "given another source") if L.layer.param("source") is not None]
+        scope = [L for L in self._unlocked(self._scope(uid), "given another source")
+                 if not L.audio and L.layer.param("source") is not None]
         done = []
 
         def run():
@@ -3028,9 +3432,10 @@ class Backend(QObject):
         """A tree drag left the panel and became a system drag: tell the Attributes panel
         which layers it carries (the selection when the dragged row is part of it)."""
         L = self._by_uid.get(uid)
-        if L is None:
+        if L is None or L.audio:
             return
-        layers = [self._by_uid[u].layer for u in self._sel if u in self._by_uid] if uid in self._sel else [L.layer]
+        layers = ([self._by_uid[u].layer for u in self._sel if u in self._by_uid and not self._by_uid[u].audio]
+                  if uid in self._sel else [L.layer])
         ap_backend.DRAGGED["layers"] = layers
         ap_backend.DRAGGED["comp"] = self._comp        # for the Node Graph, which copies them over
         ap_backend.DRAGGED["time"] = time.monotonic()
@@ -3051,7 +3456,7 @@ class Backend(QObject):
         import ap_presets
         import pp_backend
         L = self._by_uid.get(uid)
-        if L is None:
+        if L is None or L.audio:
             return ""
         store = ap_presets.shared()
         key = "item:" + _cls(L.layer)
@@ -3127,6 +3532,22 @@ class Backend(QObject):
 
         def sep(label=""):
             out.append({"id": "", "label": label, "sep": True})
+        if L.audio:
+            add("Rename\u2026", "rename")
+            add("Remove", "remove")
+            sep("Switches")
+            add("Switch Off" if st.get("visible") else "Switch On", "visible")
+            add("Solo off" if st.get("solo") else "Solo", "solo")
+            sep("Tree")
+            if L.parent is not None or many:
+                add("Unparent", "unparent")
+            if L.kids:
+                add("Select Children", "children")
+            sep("Timeline")
+            add("Move Start to Playhead", "start")
+            add("Trim Start at Playhead", "trimIn")
+            add("Trim End at Playhead", "trimOut")
+            return out
         if st.get("compId") and not many:
             add("Open Composition", "open")
         add("Save as Layer Preset\u2026", "savePreset")
@@ -3171,6 +3592,8 @@ class Backend(QObject):
             native = json.loads(native_json or "[]")
         except ValueError:
             native = []
+        if L is not None and L.audio:
+            native = []         # the Timeline's layer menu is for layers: an audio track gets the Outliner's own
         if L is None or not native:
             return self.layerMenu(uid)
         st = self._guard("layer state", self._layer_state, L) or {}
@@ -3302,8 +3725,12 @@ class Backend(QObject):
             self.dropLayerCopy(uid, uid, "before")
         elif arg == "remove":
             self.removeSelected()
+        elif arg == "unparent" and L.audio:
+            places = self._audio_places.get(self._mix_id) or {}
+            for x in self._scope(uid):
+                places.pop(x.key[len(AUDIO_KEY):], None)
         elif arg == "unparent":
-            scope = self._unlocked(self._scope(uid), "moved in the tree")
+            scope = self._unlocked([x for x in self._scope(uid) if not x.audio], "moved in the tree")
 
             def run():
                 """No parent at all: top level in the tree, and following no layer (Reset Parent
@@ -3315,14 +3742,14 @@ class Backend(QObject):
         elif arg == "groupNull":
             self.groupUnderNull()
         elif arg == "children":
-            self._sel = [x.uid for x in self._layers if self._below(x, L) and x is not L]
+            self._sel = [x.uid for x in (self._audio if L.audio else self._layers) if self._below(x, L) and x is not L]
             self._push_selection()
             self.changed.emit()
         elif arg in ("up", "down"):
             self.moveInRender(1 if arg == "up" else -1)
         elif arg in ("start", "trimIn", "trimOut"):
             self._strip_to_playhead(uid, arg)
-        elif arg == "reveal" and self._tl is not None:
+        elif arg == "reveal" and self._tl is not None and not L.audio:
             self._guard("reveal", lambda: self._tl.revealItem(self._tl.getRow(L.layer)))
         self._poll()
 
@@ -3349,7 +3776,7 @@ class Backend(QObject):
         """The times a dragged bar can snap to: the playhead, the composition's ends and the
         edges of the other layers' bars."""
         pts = [self._time, self._start, self._start + self._duration]
-        for L in self._layers:
+        for L in self._layers + self._audio:
             if L not in moving:
                 for s, e in L.segs:
                     pts.extend((s, e))
@@ -3367,11 +3794,11 @@ class Backend(QObject):
             return
         snap = []
         # in list order: the multi-edit ratios count the layers from the top row down
-        place = {L.uid: i for i, L in enumerate(self._layers)}
+        place = {L.uid: i for i, L in enumerate(self._layers + self._audio)}
         scope = sorted(scope, key=lambda L: place.get(L.uid, 0))
         for L in scope:
             self._guard("strip", self._read_strip, L, self._tl)
-            off = L.layer.param("time_offset")
+            off = L.p("offset")
             snap.append({"L": L, "offset": float(_val(off, 0.0) or 0.0), "a": L.a, "segs": [list(s) for s in L.segs],
                          "keys": list(L.local_keys), "in": None, "out": None, "ratio": 1.0})
         self._drag = {"mode": mode, "items": snap, "lead": self._by_uid[uid], "points": self._snap_points(scope),
@@ -3496,8 +3923,12 @@ class Backend(QObject):
         L = it["L"]
         layer = L.layer
         if mode == "move":
-            off = layer.param("time_offset")
+            off = L.p("offset")
             if off is None:
+                return
+            if L.audio:
+                # the bar starts at minus the offset, in the track's own seconds (ol_audio.bar)
+                off.setValue(it["offset"] - dt / (L.scale or 1.0), INV, 0, True)
                 return
             # comp time = layer time - offset (speed 1); checked after setting, corrected once
             off.setValue(it["offset"] - dt, INV, 0, True)
@@ -3507,7 +3938,7 @@ class Backend(QObject):
                 if abs(got - dt) > 1e-6 and abs(got) > 1e-9:
                     off.setValue(it["offset"] - dt * (dt / got), INV, 0, True)
             return
-        vis = layer.param("animatedVisibility")
+        vis = L.p("vis")
         if vis is None or not it["segs"]:
             return
         curve = vis.getCurve(0)
@@ -3571,7 +4002,7 @@ class Backend(QObject):
             targets = set(self._key_sel) if dragged in self._key_sel else {dragged}
         else:
             targets = set(self._key_sel)
-        rows = {r.id: (i, r) for i, r in enumerate(self._rows.rows) if r.kind in LANE_KINDS}
+        rows = {r.id: (i, r) for i, r in enumerate(self._all_rows()) if r.kind in LANE_KINDS}
         out, locked = [], False
         for krid, kt in targets:
             got = rows.get(krid)
@@ -3662,7 +4093,7 @@ class Backend(QObject):
         plan = {k: v for k, v in plan.items() if abs(v - k[1]) > 1e-9}
         if not plan:
             return
-        rows = {r.id: r for r in self._rows.rows if r.kind in LANE_KINDS}
+        rows = {r.id: r for r in self._all_rows() if r.kind in LANE_KINDS}
         by_row = {}
         for (krid, kt), new in plan.items():
             by_row.setdefault(krid, []).append((kt, new))
@@ -3700,12 +4131,324 @@ class Backend(QObject):
                 if abs(L.a + scale * float(k.time) - t) < 2e-5:
                     _move_key(curve, float(k.time), (new - L.a) / scale)
 
+    # ------------------------------------------------------------------ audio: the mix and its tracks
+
+    @Slot(result="QVariantList")
+    def compositionList(self):
+        """The project's compositions for the composition popup: [{id, name, icon, current}]."""
+        ng = ap_backend.node_graph()
+        out = []
+        for e in self._compositions:
+            comp = self._comp_objs.get(e["id"])
+            graph = bool(ng is not None and comp is not None and self._guard("graph", ng.is_graph, comp))
+            out.append({"id": e["id"], "name": e["label"], "current": e["id"] == self._comp_id,
+                        "icon": ng.GRAPH_ICON if graph else ap_backend.MEDIA_ICONS + "Composition"})
+        return out
+
+    @Slot(result="QVariantList")
+    def audioMixList(self):
+        """The audio popup's first list: no audio, the project's audio mixes (the one the
+        composition plays is marked), and a new one."""
+        out = [{"id": "", "name": "No Audio", "icon": ol_audio.ICON_NONE, "current": self._mix is None}]
+        out += [{"id": m["id"], "name": m["name"], "icon": ol_audio.ICON_MIX, "current": m["id"] == self._mix_id}
+                for m in self._mixes]
+        out.append({"id": "+", "name": "New Audio Mix", "icon": ol_audio.ICON_NEW, "action": True})
+        return out
+
+    @Slot(result="QVariantList")
+    def audioSources(self):
+        """The audio popup's second list, and the list behind a track's source: the project's
+        items that have sound, then Autograph's own sounds (an id that begins with
+        ap_backend.ASSET_PREFIX: the file is imported when it is chosen)."""
+        out = []
+        if self._project is None:
+            return out
+        have = set()
+        for item, film in self._guard("sounds", ol_audio.sounds, self._project) or []:
+            out.append({"id": item.getUniqueName(), "name": item.getDisplayName(),
+                        "icon": ol_audio.ICON_FILM if film else ol_audio.ICON_SOUND})
+            try:
+                have.add(os.path.normcase(os.path.normpath(item.getFilePath() or "")))
+            except Exception:
+                pass
+        base = ap_backend.assets_dir()
+        for name in sorted(os.listdir(base), key=str.lower) if base else []:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() in ol_audio.SOUND_TYPES and os.path.normcase(os.path.normpath(os.path.join(base, name))) not in have:
+                out.append({"id": ap_backend.ASSET_PREFIX + name, "name": stem.replace("_", " ") + "  (Autograph's)",
+                            "icon": ol_audio.ICON_SOUND})
+        return out
+
+    def _sound_item(self, item_id):
+        """The project item behind an id of audioSources; a sound of Autograph's own is
+        imported first (into the project's root, in the undo step the caller has open)."""
+        if not str(item_id).startswith(ap_backend.ASSET_PREFIX):
+            return self._project.getItemByName(item_id)
+        base = ap_backend.assets_dir()
+        path = os.path.join(base, os.path.basename(str(item_id)[len(ap_backend.ASSET_PREFIX):])) if base else ""
+        if not path or not os.path.isfile(path):
+            return None
+        for item in self._project.getAllProjectItems():
+            try:
+                if item.getFilePath() and os.path.normcase(os.path.normpath(item.getFilePath())) == os.path.normcase(os.path.normpath(path)):
+                    return item
+            except Exception:
+                continue
+        eff = self._project.importFootage(path, False, None, True)
+        item = eff.getProjectItem() if eff is not None else None
+        if item is not None:
+            self._guard("name", item.setDisplayName, os.path.splitext(os.path.basename(path))[0].replace("_", " "))
+        return item
+
+    def _link_mix(self, item):
+        """Make the composition play this mix item (None: no audio), and show the audio part."""
+        ol_audio.link(self._comp, item)
+        self._audio_open = True
+
+    @Slot(str)
+    def setAudioMix(self, mix_id):
+        """The audio popup's first list: the composition plays that mix ("": none; "+": a new
+        one, made in the project's root and named after the composition). One undo step."""
+        comp = self._comp
+        if comp is None or self._project is None:
+            self.message.emit("There is no composition to give audio to.")
+            return
+
+        def run():
+            if mix_id == "+":
+                mix = self._project.createAudioMix(None, True)
+                self._audio_keep.append(mix)
+                item = mix.getProjectItem()
+                self._guard("name", item.setDisplayName, "%s Audio" % (self._comp_name() or "Composition"))
+                self._link_mix(item)
+            else:
+                self._link_mix(self._project.getItemByName(mix_id) if mix_id else None)
+        self._macro("Outliner: audio mix", run)
+        self._refresh_lists()
+        self._poll()
+
+    @Slot(str)
+    def addAudioTrack(self, item_id):
+        """The audio popup's second list: the sound of that project item becomes a new track on
+        top of the composition's audio mix, starting at the current time. A composition without
+        a mix gets a new one first. One undo step; the new track is selected."""
+        comp = self._comp
+        if comp is None or self._project is None:
+            self.message.emit("There is no composition to add an audio track to.")
+            return
+        made = []
+
+        def run():
+            item = self._sound_item(item_id)
+            if item is None:
+                self.message.emit("That sound is not in the project any more.")
+                return
+            if self._mix is None:
+                mix = self._project.createAudioMix(None, True)
+                self._audio_keep.append(mix)
+                mix_item = mix.getProjectItem()
+                self._guard("name", mix_item.setDisplayName, "%s Audio" % (self._comp_name() or "Composition"))
+                self._link_mix(mix_item)
+            else:
+                mix, mix_item = self._mix, self._mix_item
+            layer = ol_audio.add_track(mix_item, mix, item)
+            self._audio_keep.append(layer)
+            if abs(self._time) > 1e-9:
+                layer.param(ol_audio.OFFSET).setValue(-self._time, INV, 0, True)       # the bar starts at minus the offset
+            made.append(layer)
+        self._macro("Outliner: add audio track", run)
+        self._audio_open = True
+        self._refresh_lists()
+        self._refresh_layers()
+        new = [L.uid for L in self._made_tracks(made)]
+        if new:
+            self._sel = new
+            self._key_sel = set()
+            self._push_selection()
+        self._poll()
+        self.changed.emit()
+
+    @Slot(int, str)
+    def setAudioSource(self, uid, item_id):
+        """A track's source slot: that project item's sound plays on the track, and on every
+        selected track when the track is part of the selection. One undo step."""
+        done = []
+
+        def run():
+            item = self._sound_item(item_id)
+            if item is None:
+                self.message.emit("That sound is not in the project any more.")
+                return
+            for L in self._scope(uid):
+                if L.audio:
+                    ol_audio.set_source(L.layer, item)
+                    done.append(L)
+        self._macro("Outliner: set audio source", run)
+        self._poll()
+        return len(done)
+
+    def _drop_sound_on(self, uid, drag_text):
+        """dropSourceOn for an audio track: the first dragged item that has sound."""
+        items = [i for i in (self._guard("dragged items", self._dragged_items, drag_text) or [])
+                 if isinstance(i, Autograph.AVProjectItem) and self._guard("sound", i.hasAudio)]
+        if not items:
+            self.message.emit("This drag holds nothing with sound in it.")
+            return 0
+        return self.setAudioSource(uid, items[0].getUniqueName()) or 0
+
+    AUDIO_RECOPY = (1.0, 3.0)       # seconds after a copy at which its bar is copied once more
+
+    def _copy_audio(self, dragged, target, where):
+        """Ctrl + drag of audio tracks: copies of the dragged tracks (the selected ones when the
+        dragged one is selected), dropped where the line is. A copy below a copied track stays
+        below that track's copy."""
+        if self._mix is None or self._mix_item is None or (target is not None and not target.audio):
+            self.message.emit("Audio tracks stay among the audio tracks, and layers among the layers.")
+            return
+        moving = [self._by_uid[u] for u in self._sel if u in self._by_uid] if dragged.uid in self._sel else [dragged]
+        moving = [L for L in self._audio if L in moving]
+        if not moving:
+            return
+        mix, mix_item, cut = self._mix, self._mix_item, len(AUDIO_KEY)
+        made = []       # (original's unique name, the copy)
+
+        def run():
+            for L in moving:
+                new = ol_audio.copy_track(mix_item, mix, L.layer)
+                self._audio_keep.append(new)
+                made.append((L.key[cut:], new))
+        self._macro("Outliner: duplicate audio tracks", run)
+        if not made:
+            self.message.emit("The audio tracks could not be duplicated.")
+            return
+        twin = {old: self._guard("name", new.getUniqueName) for old, new in made}
+        places = dict(self._audio_places.get(self._mix_id) or {})
+        for old, new in twin.items():
+            if new and places.get(old) in twin:
+                places[new] = twin[places[old]]
+        self._audio_places[self._mix_id] = places
+        due = time.monotonic()
+        self._audio_recopy = [(due + wait, old, new) for wait in self.AUDIO_RECOPY for old, new in twin.items() if new]
+        self._refresh_layers()
+        copies = self._made_tracks([new for _old, new in made])
+        if not copies:
+            return
+        self._sel = [L.uid for L in copies]
+        self._key_sel = set()
+        lead = next((L for L in copies if L.key[cut:] == twin.get(dragged.key[cut:])), copies[0])
+        self._drop_audio(lead, target, where)
+        self._push_selection()
+        self._refresh_rows()
+
+    def _audio_recopy_tick(self):
+        """Autograph gives a new audio layer's bar the length of its sound a moment after the
+        layer got its source: a copy's bar is set to the original's again when that is over."""
+        todo = getattr(self, "_audio_recopy", None)
+        if not todo or self._mix is None:
+            return
+        now = time.monotonic()
+        ready = [x for x in todo if x[0] <= now]
+        if not ready:
+            return
+        self._audio_recopy = [x for x in todo if x[0] > now]
+        by_name = {x.getUniqueName(): x for x in self._guard("audio layers", self._mix.getLayers) or []}
+        for _due, old, new in ready:
+            if old in by_name and new in by_name:
+                self._guard("copy the bar", ol_audio.copy_values, by_name[old], by_name[new], (ol_audio.VIS,))
+
+    def _made_tracks(self, layers):
+        """The rows of audio layers that were just made (matched by unique name: the wrapper
+        the mix hands back is not the one that was put in)."""
+        names = set()
+        for layer in layers:
+            name = self._guard("name", layer.getUniqueName)
+            if name:
+                names.add(AUDIO_KEY + name)
+        return [L for L in self._audio if L.key in names]
+
+    def _dragged_sounds(self, drag_text):
+        """The project items of a Project / Sources panel drag that have sound."""
+        return [i for i in (self._guard("dragged items", self._dragged_items, drag_text) or [])
+                if isinstance(i, Autograph.AVProjectItem) and self._guard("sound", i.hasAudio)]
+
+    @Slot(str, result=bool)
+    def dragHasSound(self, drag_text):
+        """Whether a drag from the Project or Sources panel holds something with sound (asked
+        while it is over the audio tracks)."""
+        return bool(self._mix is not None and self._project is not None and self._dragged_sounds(drag_text))
+
+    @Slot(str, int, str, result=int)
+    def dropSounds(self, drag_text, target_uid, where):
+        """Sounds dragged from the Project or Sources panel were dropped on the audio tracks:
+        each becomes a track, placed where the line was ('before' / 'after' a track, 'end').
+        One undo step; returns how many tracks were made."""
+        if self._mix is None or self._project is None:
+            return 0
+        items = self._dragged_sounds(drag_text)
+        made = []
+
+        def run():
+            for item in items:
+                layer = ol_audio.add_track(self._mix_item, self._mix, item)
+                self._audio_keep.append(layer)
+                made.append(layer)
+        if not items:
+            self.message.emit("This drag holds nothing with sound in it.")
+            return 0
+        self._macro("Outliner: add audio tracks", run)
+        self._refresh_layers()
+        new = self._made_tracks(made)
+        if new:
+            self._sel = [L.uid for L in new]
+            self._key_sel = set()
+            self._push_selection()
+            target = self._by_uid.get(int(target_uid))
+            if where == "end" or (where in ("before", "after") and target is not None and target.audio and target not in new):
+                self._drop_audio(new[0], target if where != "end" else None, where)
+        self._poll()
+        self.changed.emit()
+        return len(new)
+
+    @Slot(int, result="QVariantMap")
+    def waveform(self, uid):
+        """The waveform of an audio track's sound: {"rate": peaks per second, "peaks": [0..1]},
+        or {} when there is none (ol_wave.py says which files have one)."""
+        L = self._by_uid.get(uid)
+        item = ol_audio.source_item(L.layer) if L is not None and L.audio else None
+        got = self._guard("waveform", ol_wave.peaks, item.getFilePath()) if item is not None else None
+        return dict(got) if got else {}
+
+    @Slot(float)
+    def setAudioHeight(self, height):
+        """The head of the audio pane was dragged: the height of its rows, in unscaled pixels."""
+        h = max(AUDIO_HEIGHT[0], min(AUDIO_HEIGHT[2], float(height)))
+        if abs(h - self._audio_height) > 0.5:
+            self._audio_height = h
+            self.changed.emit()
+
+    @Slot(bool)
+    def setAudioOpen(self, on):
+        """The footer's audio button, and the arrow in the pane's head: show the audio tracks or
+        fold them away (the head stays)."""
+        if bool(on) != self._audio_open:
+            self._audio_open = bool(on)
+            self.changed.emit()
+            self._refresh_rows()
+
+    @Slot(result="QVariantMap")
+    def audioState(self):
+        """A snapshot of the audio part (used by the tests)."""
+        return {"mix": self._mix_id, "name": self._mix_name(), "open": self._audio_open,
+                "tracks": [{"uid": L.uid, "name": L.name, "depth": L.depth, "index": L.index, "segs": L.segs,
+                            "parent": L.parent.name if L.parent is not None else ""} for L in self._audio],
+                "places": dict(self._audio_places.get(self._mix_id) or {})}
+
     # ------------------------------------------------------------------ for the test script
 
     @Slot(result="QVariantList")
     def debugRows(self):
         """A plain snapshot of the rows (used by the tests)."""
-        return [dict(r.state, **r.static) for r in self._rows.rows]
+        return [dict(r.state, **r.static) for r in self._all_rows()]
 
     @Slot(bool, result="QVariantMap")
     def pollStats(self, reset):

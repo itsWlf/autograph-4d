@@ -371,7 +371,9 @@ def s_ready():
     others = [menu_entry(x, False) for x in ("Attributes", "Render Queue", "Outliner")]
     # the Tool Settings panel is not offered for now (init.py TOOL_PANEL_ENABLED)
     tool = menu_entry("Tool Settings", False)
-    check("panels_menu_nested", where == "found in: Autograph 4D" and all(o == "found in: Autograph 4D" for o in others)
+    # in replace mode the panels that Autograph's own panels show sit one level deeper
+    home = "found in: " + ("Replacement Panels" if HOSTED else "Autograph 4D")
+    check("panels_menu_nested", where == home and all(o == home for o in others) and menu_entry("Presets", False) == "found in: Autograph 4D"
           and menu_entry("Render Manager", False) == "found in: " and tool == "not found", "%s %s, Tool Settings: %s" % (where, others, tool))
     b = backend()
     b._order, b._expanded = {}, set()       # a workspace or project of an earlier run must not decide

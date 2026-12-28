@@ -4,6 +4,7 @@
 //   info     a Param without an editor of ours: a note, or Autograph's own editors embedded
 //            (NativeParam)
 //   tabs     a tab bar inside the list: the tabs of a generator / modifier shown in place
+//   masks    the list of a layer's masks (MaskBox)
 // Column order: keyframe button, name, value fields, then the unified/separated button, the
 // generator button and the modifier button.
 import QtQuick
@@ -84,7 +85,26 @@ Item {
                        : d.kind === "effect" ? effectComp
                        : d.kind === "section" ? sectionComp
                        : d.kind === "tabs" ? tabsComp
+                       : d.kind === "masks" ? masksComp
                        : infoComp
+    }
+
+    // ------------------------------------------------------------------ masks
+    Component {
+        id: masksComp
+        MaskBox {
+            id: maskBox
+            row: d.row
+            st: d.st
+            backend: d.backend
+            panel: d.panel
+            Binding {
+                target: d
+                property: "extraHeight"
+                value: maskBox.implicitHeight - 26 * d.u
+            }
+            Component.onDestruction: d.extraHeight = 0
+        }
     }
 
     // The two slot buttons, shared by value and group rows.

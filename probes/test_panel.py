@@ -599,6 +599,9 @@ def s_text_generator():
     tl = S["tl"]
     tl.setSelectedRows([tl.getRow(S["b"])])
     call("refreshNow")
+    # a composition and a camera were shown since a layer's Source tab was: it is remembered
+    shown = [t["id"] for t in backend().property("tabs") if t["active"]]
+    check("tabs_remembered", shown == ["source"], str(shown))
     call("clickTab", "source", False)
     report["rows_text_source"] = [(r["kind"], r["depth"], r["label"], r["editor"]) for r in rows()]
     b = backend()

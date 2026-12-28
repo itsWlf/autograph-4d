@@ -639,3 +639,126 @@ still loads its one list for the composition it names).
 - **A drag onto a node graph** (same day): `beginExternalDrag` now also notes the composition
   the dragged layers are in (`ap_backend.DRAGGED["comp"]`); the Node Graph copies them from
   there ([node-graph.md](node-graph.md), "Layers from the Outliner...").
+
+## Audio tracks, and the two popups in the header (2026-12-27, Autograph 2027.1.0)
+
+The user: "there should be a second popup for adding an audio track to the outliner. Also make
+the outliner support audio track editing like in the normal timeline", then "The interface for
+the audio tracks should be made with the components of the regular outliner layers. So give the
+audio tracks also top parts that you can re-order ... and have the audio layers act similarly to
+the regular outliner layers so you can visually parent them as well", and "the audio track part
+... should be able to be dragged up and down like a divider".
+
+### What audio is in Autograph [tested, by probes]
+
+- An **audio mix** is a project item of its own (`Project.createAudioMix`; the item's main
+  effect is an `Autograph.AudioMix`). It holds **audio layers** (`Autograph.AudioLayer`) as a
+  composition holds layers: `getLayers()` is bottom first, `addLayer` puts one on top,
+  `moveLayer(old, new, True)`, `removeLayer(layer, True)`, `getLayerIndex`.
+- **A composition plays one mix**: its Param `audioCompLink` ("Audio Source" in the
+  composition's properties), a choice whose value is the **unique name of the mix's project
+  item**; `"None"` is no audio and a new composition has `""`. `getMenu().getEntries()` lists
+  `("None", "None")` and one `(unique name, display name)` per mix. Setting the display name is
+  refused ("is not a selectable Choice option"). The Timeline's second selector
+  (`activeAudioCompositionComboBox`, a `ProjectItemSelector`) sets the same Param; after
+  `setValue` the Timeline shows its audio part at once (`compositionPanel.hasActiveAudioComposition`).
+- **Making an audio layer**: `AudioLayer(the mix's project item)`. With the sound's own item
+  the constructor raises "factory function returned nullptr". Its sound is the generator of its
+  `audioSource` Param: `setGeneratorEffect(item.createAudioEffectSharedInstance(), 0, True)`
+  (or `getMainAudioEffectInstance()`; both are an `Autograph.ReadAudioEffect`). The project item
+  itself is refused there ("incompatible generator type, arity or dependency"), unlike on a
+  layer's `source`. `AVProjectItem.hasAudio()` says whether an item has sound.
+- **Its Params**: `enable` (the Timeline's speaker switch), `solo`, `animatedEnabled`,
+  `audioSource` (with the channel remapping below it), `volumeGain` in dB, and in the group
+  `retiming`: `timeOffset` and `outputSpeed`; `uiColor`. No lock, no 2D / 3D.
+- **The bar is the on / off keyframes of `animatedEnabled`**, as `animatedVisibility` is for a
+  layer: `(0, on)` and `(length, off)`. Autograph sets them when the source is given, at first
+  to the mix's duration (30 s) and **a moment later** to the sound's length; a test has to wait
+  for that. The bar starts at **minus `timeOffset`** (an offset of -8 starts it at 8 s).
+- **The Timeline's API does not know audio layers**: `mapParamToTimelineTime(param, t)`
+  answers `t` for a Param of an audio layer whatever its offset, and
+  `setSelectedRows([getRow(audioLayer)])` leaves `getSelectedRows()` empty (the audio tree has
+  a selection model of its own, `compositionPanel.activeLayerStackAudioSelectionModel`).
+- **The waveform** is drawn by Autograph in a row of its own deep in the audio tree (layer >
+  Audio Source > the reader > "Waveform"); no call hands out the samples or the picture.
+- [tested, not used] Autograph's own audio part can be shown elsewhere: the audio tree view
+  (`compositionPanel.activeLayerStackAudioTreeView`) and the audio dope sheet (the item named
+  `audioDopesheet`) draw in a new visual parent. The tree view keeps `anchors.fill` on the
+  frame it came from (set `anchors.fill` to the new parent) and goes back to that frame when
+  the composition's audio mix changes. The dope sheet's `viewport.sceneRect` is the visible
+  range **in frames**; `viewport.fitX(a, b)` sets it for that sheet alone (the layers' sheet
+  kept its range); `zoomXAroundPoint` with guessed arguments left it at NaN. This was the
+  first plan, as for the curve editor; the user asked for rows of the Outliner's own instead.
+
+### How the Outliner shows them
+
+- **Rows of the same kind.** A track is a `_Layer` with `audio` set, and its row is a "layer"
+  row whose static data says `audio`. The backend reads and writes both kinds through the
+  names in `NAMES` (`L.p("vis")`, `L.p("offset")`, `L.p("visible")`...), so the tree, the
+  switches (also dragged over several rows), the bar (move, trim, snap, the multi-edit modes),
+  the folder with the whole parameter tree and its keyframes, rename, remove and the
+  right-click menu are the layers' code. What a track does not have is `None` in its state
+  (`locked`, `threeD`) and its row leaves that control out. `ol_audio.py` holds what the API
+  needs (no Qt, no state).
+- **A pane of its own, with a divider.** The tracks have a second row model
+  (`Backend.audioRows`) and a second list below the layers'; the same delegate draws both.
+  The pane's head is pinned: it holds the titles of the tracks' sections, the fold arrow, the
+  mix's name, and it is the divider (`olAudioDivider`): dragged up or down it sets the pane's
+  height (`audioHeight`, kept in the workspace; the layers keep at least three rows); a double
+  click folds the tracks away, as the footer's audio button does. `Backend._all_rows()` is
+  both models in a row: an index into it tells QML a row of either pane (`rowIntoView`).
+- **Sections of their own.** `AUDIO_SECTIONS` (Keys, Audio Tracks, Source, Volume, Switches)
+  with their own order, visibility and widths (`audioSections`, kept in the workspace), set in
+  the bar of the pane's head exactly as the layers' are set in theirs. A row takes its
+  section places from the layout of its kind (`r.lay`, `r.sTree`... in `Outliner.qml`).
+- **The tree is the Outliner's own.** An audio layer follows nothing, so "below another
+  track" is only a place: `_audio_places` (mix -> {track: the track above it}), saved with the
+  project (`audioPlaces`). A drop in the tree writes the place and then puts the mix's stack
+  in the order of the rows, top row on top (`_drop_audio`), as a drop among layers does for
+  the composition. Tracks stay among tracks and layers among layers.
+- **Selection is the Outliner's own** for tracks (the Timeline cannot hold it):
+  `_refresh_selection` keeps the selected tracks when it takes over the Timeline's selection,
+  `_push_selection` leaves them out. So the Inspector and the Attributes panel do not show a
+  selected track; its values are in its folder.
+- **Time**: `_read_strip` places a track's bar with `ol_audio.bar` (minus the offset; the
+  speed's part is by reasoning, not seen in Autograph), and `_ptime(p, L)` works out the time
+  of a track's Param itself. A keyframe of a track is drawn where the bar puts it and moves
+  with the bar [tested].
+- **Volume** sits where a layer has blend mode and opacity: the same box, filled from -48 dB
+  to +12 dB (`ol_audio.VOLUME_RANGE`), drag or click to type dB.
+- **Waveform**: read by the plugin from the file (`ol_wave.py`): **WAV only** (integers and
+  floats; the standard library's `wave` refuses float files, so the header is parsed there),
+  a slice per poll, cached by file, drawn by a `Canvas` in the bar. Other formats have a
+  plain bar.
+- **Drops**: a sound dragged from the Sources or Project panel onto the pane becomes a track
+  where the line is (`dropSounds`), on a track's source input it replaces that track's sound
+  (`dropSourceOn` -> `_drop_sound_on`). The pane has a drop area of its own; the layers' drop
+  area still hands its drops to the Timeline.
+
+### The two popups
+
+`components/PickPopup.qml`: one or more lists side by side, each with a search field, in the
+look of the generator popup. The composition box opens it with the project's compositions
+(`compositionList`); the audio box beside it with the audio mixes ("No Audio", the mixes, "New
+Audio Mix": `setAudioMix`) and the project's sounds (`audioSources` -> `addAudioTrack`: a new
+track at the current time; a composition without a mix gets one, named "<composition> Audio").
+A track's source slot opens it with the sounds. Autograph's own sounds are listed too and
+imported when chosen.
+
+### Choices made here, and what is not there
+
+- Tested by `probes/test_outliner_audio.py` (launcher `tools/test-outliner-audio.ps1`; in
+  `run-all-factory.ps1` it is `-Tests outliner-audio`), with real (synthetic) clicks on the
+  popups, the speaker, the fold arrow and the footer button, and real drags of a track's name
+  and of the divider. **Not tried**: a real mouse; a real drag of a sound from another panel
+  (the test tells the backend what the drag holds); a speed other than 1; sounds inside films;
+  undo.
+- **Ctrl + drag duplicates tracks** (`_copy_audio`, `ol_audio.copy_track`): a new `AudioLayer` with the same
+  source, name, `timeOffset`, `outputSpeed`, `volumeGain`, switches and the keyframes of
+  `animatedEnabled`. [tested] Autograph sets a new layer's `animatedEnabled` keys to the sound's
+  length a moment after the layer got its source, which would undo a copied trim: the bar is
+  copied once more one and three seconds later (`_audio_recopy_tick`).
+- **Not built**: the keyframe selection box over
+  tracks (keyframes of tracks select and move without it); curves of a track's values in the
+  curve editor; a track shown in the Attributes panel; waveforms of anything but WAV; snapping
+  to beats or markers.

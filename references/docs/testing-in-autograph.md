@@ -89,6 +89,12 @@ Pitfalls:
 - `import PySide6.QtQuick` first, or every item access fails with `Can't find converter for 'QQuickItem*'`.
 - Keep the PySide wrappers you get from `childItems()` alive in a list while walking the tree. Temporary wrappers are freed and their `id()` values reused, so an `id()`-based "seen" set silently prunes most of the tree.
 - Many properties have types PySide cannot convert (`QQmlListProperty`, enums such as `QQuickLoader::Status`, Autograph's `la_QtQuick::*`). Reading them raises `RuntimeError: Can't find converter`. Read a different property instead (for example `loader.property("item")` rather than `status`).
+- **Clicks made of mouse events** (`QMouseEvent` press and release sent to the window) work, with three traps (**tested**, 2026-12-27, `probes/test_masks.py`):
+  - A press leaves the mouse "over" the item for Qt Quick, because no move follows it. A hover-enabled `MouseArea` or a button then opens its tooltip after its delay, and **an open tooltip takes the next press that falls inside it** (the press goes to the window's overlay and the button under it never sees it). One click was lost after every drag that way. Send a `MouseMove` to the target before the press, as a real mouse does: the item under the last click learns that the mouse left and its tooltip closes.
+  - A click on a tab's title does not bring the tab to the front when the container is narrow: the title is partly hidden and the press lands on another item. Set `currentIndex` on the tab view instead (the item above the panel that has `tabs`, `currentIndex` and `currentTabContent`).
+  - To learn where a lost press went: read `window.mouseGrabberItem()` between the press and the release.
+- **Two wrappers of one Autograph object are not the same Python object** (**tested** for layers and effects): `comp.getLayerByUniqueName(name) is layer` is False for the very layer, and so is `==`. Compare `getUniqueName()`, or for effects a value you set on purpose.
+- **Captures of the viewer**: the first picture of a new composition can take seconds on a busy machine, and the viewer can lag behind a script's edits by several captures: wait for the expected picture in a loop. The viewer draws the selected layer's handles over the picture (a frame, arrows and a cross around the layer's middle): sample away from the middle line.
 
 ## The ready-made harness
 

@@ -59,8 +59,12 @@ Rectangle {
     // in the section bar (backend.sections):
     // [{id, title, x, width, icon}] in pixels. The one without a width of its own (the tree)
     // takes what the others leave. secX / secOn: a section's x, and whether it is shown.
-    readonly property var secLayout: {
-        var list = backend.sections, fixed = 0, out = [], x = 0, treeAt = list.length
+    readonly property var secLayout: layoutOf(backend.sections)
+    // The same for the rows of the audio tracks, which have sections of their own (the bar in
+    // the head row of the audio part).
+    readonly property var asecLayout: layoutOf(backend.audioSections)
+    function layoutOf(list) {
+        var fixed = 0, out = [], x = 0, treeAt = list.length
         for (var i = 0; i < list.length; ++i) {
             fixed += list[i].width * u
             if (list[i].width <= 0)
@@ -77,10 +81,11 @@ Rectangle {
         return out
     }
     // The laid-out section with this id, or null when it is hidden.
-    function sec(id) {
-        for (var i = 0; i < secLayout.length; ++i)
-            if (secLayout[i].id === id)
-                return secLayout[i]
+    function sec(id) { return secOf(secLayout, id) }
+    function secOf(layout, id) {
+        for (var i = 0; i < layout.length; ++i)
+            if (layout[i].id === id)
+                return layout[i]
         return null
     }
     readonly property var secKeys: sec("keys")
@@ -101,6 +106,8 @@ Rectangle {
     // Dragging layers in the tree.
     property bool dragging: false
     property int dragUid: -1
+    property bool dragAudio: false      // the dragged row is an audio track: it stays among the tracks
+    property Item dragList: null        // the list the drag began in (the layers' or the audio tracks')
     property int dropRow: -1            // row id that shows the mark
     property int dropTarget: -1         // layer uid told to the backend
     property string dropWhere: ""
@@ -110,7 +117,29 @@ Rectangle {
 
     Binding { target: root.backend; property: "active"; value: root.visible }
 
+    // The list of the layers has the keyboard for both panes (the audio tracks' rows too).
+    readonly property Item layerList: list
     function focusList() { list.forceActiveFocus() }
+
+    // Bring a row into view: `at` counts the layers' rows first, then the audio tracks'
+    // (ol_backend._all_rows).
+    function rowIntoView(at) {
+        if (at < list.count)
+            list.positionViewAtIndex(at, ListView.Contain)
+        else if (audioPane.visible)
+            audioList.positionViewAtIndex(at - list.count, ListView.Contain)
+    }
+    // The row of the layer (or audio track) selected last, or null.
+    function primaryRow() {
+        var panes = [list, audioList]
+        for (var n = 0; n < panes.length; ++n)
+            for (var i = 0; i < panes[n].count; ++i) {
+                var it = panes[n].itemAtIndex(i)
+                if (it && it.isLayer && it.st.primary)
+                    return it
+            }
+        return null
+    }
 
     // "up" / "down" / "left" / "right" for an arrow key without Ctrl or Alt, else "".
     function arrowKey(event) {
@@ -140,6 +169,7 @@ Rectangle {
     // The middle of a layer's row means "make it a child of this layer", the upper and lower edge
     // "place it above / below"; below the last row is the end of the list.
     function dragMoved(y) {
+        var list = dragList ? dragList : layerList      // the pane the drag began in
         scroller.y = y
         var cy = y + list.contentY
         var i = list.indexAt(10, cy)
@@ -151,7 +181,7 @@ Rectangle {
             dropWhere = last ? "end" : ""
             return
         }
-        if (item.row.kind !== "layer" || item.row.uid === dragUid) {
+        if (item.row.kind !== "layer" || item.row.uid === dragUid || !!item.row.audio !== dragAudio) {
             dropWhere = ""
             dropRow = -1
             return
@@ -195,26 +225,34 @@ Rectangle {
         }
         if (!marquee)
             return
-        var top = Math.min(my0, my1) - list.y + list.contentY
-        var bottom = Math.max(my0, my1) - list.y + list.contentY
         var t0 = xt(Math.min(mx0, mx1) - stripX)
         var t1 = xt(Math.max(mx0, mx1) - stripX)
         var pad = 5 * u / pxPerSec
         var uids = [], keys = []
-        for (var i = 0; i < list.count; ++i) {
-            var it = list.itemAtIndex(i)
-            if (!it || it.y + it.height < top || it.y > bottom)
+        var panes = audioPane.visible ? [layerList, audioList] : [layerList]
+        for (var n = 0; n < panes.length; ++n) {
+            var pane = panes[n]
+            var paneY = pane.mapToItem(content, 0, 0).y
+            // the part of the rectangle that lies over this pane, in the pane's rows
+            var top = Math.max(Math.min(my0, my1), paneY) - paneY + pane.contentY
+            var bottom = Math.min(Math.max(my0, my1), paneY + pane.height) - paneY + pane.contentY
+            if (bottom < top)
                 continue
-            if (it.row.kind === "layer") {
-                uids.push(it.row.uid)
-            } else {
-                var times = it.st.times ? it.st.times : []
-                var hit = []
-                for (var k = 0; k < times.length; ++k)
-                    if (times[k] >= t0 - pad && times[k] <= t1 + pad)
-                        hit.push(times[k])
-                if (hit.length)
-                    keys.push([it.row.id, hit])
+            for (var i = 0; i < pane.count; ++i) {
+                var it = pane.itemAtIndex(i)
+                if (!it || it.y + it.height < top || it.y > bottom)
+                    continue
+                if (it.row.kind === "layer") {
+                    uids.push(it.row.uid)
+                } else {
+                    var times = it.st.times ? it.st.times : []
+                    var hit = []
+                    for (var k = 0; k < times.length; ++k)
+                        if (times[k] >= t0 - pad && times[k] <= t1 + pad)
+                            hit.push(times[k])
+                    if (hit.length)
+                        keys.push([it.row.id, hit])
+                }
             }
         }
         backend.marqueeSelect(uids, JSON.stringify(keys))
@@ -600,7 +638,9 @@ Rectangle {
     function openLayerMenu(item, x, y, rowItem) {
         placeMenu(item, x, y)
         var uid = rowItem.row.uid
-        openList(menuAnchor, layerMenuEntries(uid), "", function(id) {
+        // an audio track has the Outliner's own short menu: the Timeline's is for layers
+        var entries = rowItem.isAudio ? (backend.menuOn(uid), backend.layerMenu(uid)) : layerMenuEntries(uid)
+        openList(menuAnchor, entries, "", function(id) {
             if (id === "rename")
                 rowItem.startRename()
             else if (id === "savePreset")
@@ -653,6 +693,54 @@ Rectangle {
 
     // Something dragged in from the Project panel moved over the list: show where the new layer
     // would go.
+    // A sound dragged over the audio pane, at height y of its list (above it: over the pane's
+    // head): the line where the new track would go. Over the head: above the first track.
+    function audioLineAt(y) {
+        extDrag = true
+        var cy = Math.max(0, y) + audioList.contentY
+        var i = audioList.indexAt(10, cy)
+        var item = i >= 0 ? audioList.itemAtIndex(i) : null
+        var first = audioList.count > 0 ? audioList.itemAtIndex(0) : null
+        if (y < 0 && first && first.isLayer) {
+            dropRow = first.row.id; dropTarget = first.row.uid; dropWhere = "before"
+        } else if (!item) {
+            var last = audioList.count > 0 ? audioList.itemAtIndex(audioList.count - 1) : null
+            dropRow = last ? last.row.id : -1; dropTarget = -1; dropWhere = "end"
+        } else {
+            dropRow = item.row.id
+            dropTarget = item.row.uid
+            // on a row of a track's folder: below that track
+            dropWhere = !item.isLayer ? "after" : ((cy - item.y) < item.height / 2 ? "before" : "after")
+        }
+    }
+    function audioLineClear() {
+        extDrag = false
+        dropWhere = ""
+        dropRow = -1
+    }
+    // The source input of the audio track at (x, y) of the audio pane, or -1.
+    function audioSlotAt(x, y) {
+        var ly = y - audioList.y
+        var i = ly >= 0 ? audioList.indexAt(10, ly + audioList.contentY) : -1
+        var item = i >= 0 ? audioList.itemAtIndex(i) : null
+        if (!item || !item.isLayer || !item.sourceSlotItem || !item.sourceSlotItem.visible)
+            return -1
+        var slot = item.sourceSlotItem
+        var p = slot.mapFromItem(audioPane, x, y)
+        var pad = 5 * root.u
+        if (p.x < -pad || p.x > slot.width + pad || p.y < 0 || p.y > slot.height)
+            return -1
+        dropSlotAll = !!item.st.selected && backend.selectionCount > 1
+        return item.row.uid
+    }
+    function audioDropped(data) {
+        var target = dropTarget, where = dropWhere
+        extDrag = false
+        dropWhere = ""
+        dropRow = -1
+        backend.dropSounds(data, target, where === "" ? "end" : where)
+    }
+
     function extMoved(y) {
         extDrag = true
         var cy = y + list.contentY
@@ -787,6 +875,36 @@ Rectangle {
     EffectPopup {
         id: effectPopup
         backend: root.backend
+    }
+
+    // The same kind of popup for a choice by name: the composition, the audio mix (with the
+    // project's sounds beside it) and the sound of an audio track.
+    PickPopup { id: pickPopup; objectName: "olPick"; namePrefix: "olPick" }
+
+    function openCompositions(item) {
+        pickPopup.openAt(item, [{ title: "", placeholder: "Type a composition's name", rows: 10,
+                                  items: backend.compositionList(), empty: "The project has no composition yet." }],
+                         function(list, entry) { root.backend.setComposition(entry.id) })
+    }
+    // Left: which audio mix the composition plays. Right: the project's sounds; one of them
+    // becomes a new track of that mix (a composition without a mix gets one first).
+    function openAudio(item) {
+        pickPopup.openAt(item, [{ title: "Audio mix of this composition", placeholder: "Type an audio mix's name", rows: 8,
+                                  items: backend.audioMixList() },
+                                { title: "Add a track", placeholder: "Type a sound's name", rows: 8,
+                                  items: backend.audioSources(), empty: "The project has no sound yet. Import one in the Sources panel." }],
+                         function(list, entry) {
+                             if (list === 0)
+                                 root.backend.setAudioMix(entry.id)
+                             else
+                                 root.backend.addAudioTrack(entry.id)
+                         })
+    }
+    // The source slot of an audio track: the project's sounds.
+    function openAudioSource(item, uid) {
+        pickPopup.openAt(item, [{ title: "Sound of this track", placeholder: "Type a sound's name", rows: 8,
+                                  items: backend.audioSources(), empty: "The project has no sound yet. Import one in the Sources panel." }],
+                         function(list, entry) { root.backend.setAudioSource(uid, entry.id) })
     }
 
     // Tree arrow: a filled triangle, pointing right when closed.
@@ -957,8 +1075,24 @@ Rectangle {
                     Layout.maximumWidth: 200 * root.u
                     iconUrl: root.appIcons + "Medias_Types/Composition"
                     text: root.backend.hasComposition ? root.backend.compName : "No composition"
-                    onActivated: root.openList(compChoice, root.backend.compositions, root.backend.compId,
-                                               function(id) { root.backend.setComposition(id) })
+                    onActivated: root.openCompositions(compChoice)
+                }
+                // The audio mix the composition plays, and the way to add an audio track
+                ChoiceBox {
+                    id: audioChoice
+                    objectName: "olAudio"
+                    Layout.preferredWidth: (root.backend.hasAudio ? 104 : 46) * root.u
+                    Layout.minimumWidth: 46 * root.u
+                    iconUrl: root.appIcons + "ProjectWindow/Audio_Mix"
+                    text: root.backend.hasAudio ? root.backend.audioName : ""
+                    opacity: root.backend.hasComposition ? 1 : 0.5
+                    onActivated: if (root.backend.hasComposition) root.openAudio(audioChoice)
+                    UICore.ToolTip {
+                        visible: audioHover.hovered
+                        delay: 800
+                        text: "Audio: the audio mix this composition plays, and the sounds of the project to add as tracks"
+                    }
+                    HoverHandler { id: audioHover }
                 }
                 ChoiceBox {
                     id: linkChoice
@@ -985,19 +1119,6 @@ Rectangle {
                     enabled: root.backend.hasTimeline
                     opacity: enabled ? 1 : 0.5
                     onClicked: root.backend.setCurveMode(!root.backend.curveMode)
-                }
-                // How several selected bars or keyframes move together (the Timeline's
-                // "Uniform" dropdown; inside the Timeline its own one in the tab bar is used)
-                BarButton {
-                    id: multiBtn
-                    objectName: "olMulti"
-                    visible: !root.hosted
-                    // (Autograph names a "Uniform" icon its resources do not have: MultiEdit stands in)
-                    iconPath: "Params/MultiEditParams/" + (root.multiMode <= 0 ? "MultiEdit" : root.multiModeNames[Math.min(6, root.multiMode)])
-                    tip: "Several selected: " + (root.multiMode === 2 ? "Relative" : root.multiModeNames[Math.max(0, Math.min(6, root.multiMode))])
-                         + "\nHow the other selected bars and keyframes follow the dragged one (the Timeline's mode)"
-                         + "\nWhile dragging: C = next mode, Up / Down = its setting"
-                    onClicked: root.openMultiMenu(multiBtn)
                 }
                 Item { Layout.fillWidth: true }
             }
@@ -1167,6 +1288,57 @@ Rectangle {
                     onDoubleClicked: root.backend.fitView()
                 }
             }
+
+            // How several selected bars or keyframes move together (the Timeline's "Uniform"
+            // dropdown; inside the Timeline its own one in the tab bar is used). Above the
+            // strips at the right, in line with the curve editor's tools, with the mode's name
+            // beside its icon.
+            Rectangle {
+                id: multiBtn
+                objectName: "olMulti"
+                visible: !root.hosted
+                readonly property string label: root.multiMode === 2 ? "Relative" : root.multiModeNames[Math.max(0, Math.min(6, root.multiMode))]
+                x: root.stripX + root.stripWidth - width - 6 * root.u
+                y: 3 * root.u
+                width: multiRow.implicitWidth + 14 * root.u
+                height: 22 * root.u
+                radius: 2 * root.u
+                color: multiHover.hovered ? Qt.lighter(root.buttonColor, 1.25) : root.buttonColor
+                Row {
+                    id: multiRow
+                    anchors.centerIn: parent
+                    spacing: 5 * root.u
+                    IconImage {
+                        anchors.verticalCenter: parent.verticalCenter
+                        // (Autograph names a "Uniform" icon its resources do not have: MultiEdit stands in)
+                        source: root.appIcons + "Params/MultiEditParams/" + (root.multiMode <= 0 ? "MultiEdit" : root.multiModeNames[Math.min(6, root.multiMode)])
+                        sourceSize: Qt.size(15 * root.u, 15 * root.u)
+                        color: UICore.Theme.textColor
+                    }
+                    UICore.Text {
+                        objectName: "olMultiLabel"
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: multiBtn.label
+                    }
+                    Chevron { anchors.verticalCenter: parent.verticalCenter; enabled: false }
+                }
+                HoverHandler { id: multiHover }
+                // the list hangs below the button and ends at its right edge, inside the panel
+                Item {
+                    id: multiAnchor
+                    width: Math.max(listPopup.minWidth, multiBtn.width)
+                    x: multiBtn.width - width
+                    height: parent.height
+                }
+                MouseArea { anchors.fill: parent; onClicked: root.openMultiMenu(multiAnchor) }
+                UICore.ToolTip {
+                    visible: multiHover.hovered
+                    delay: 800
+                    text: "Several selected: " + multiBtn.label
+                          + "\nHow the other selected bars and keyframes follow the dragged one (the Timeline's mode)"
+                          + "\nWhile dragging: C = next mode, Up / Down = its setting"
+                }
+            }
         }
 
         Rectangle {
@@ -1191,7 +1363,7 @@ Rectangle {
             objectName: "olList"
             y: header.height + banner.height
             width: parent.width
-            height: parent.height - y - footer.height
+            height: parent.height - y - footer.height - audioPane.height
             bottomMargin: 0
             model: root.backend.rows
             reuseItems: false
@@ -1221,7 +1393,7 @@ Rectangle {
                     // its key rows), Left closes them.
                     var at = root.backend.keyNav(root.arrowKey(event), (event.modifiers & Qt.ShiftModifier) !== 0)
                     if (at >= 0)
-                        Qt.callLater(function() { list.positionViewAtIndex(at, ListView.Contain) })
+                        Qt.callLater(function() { root.rowIntoView(at) })
                     event.accepted = true
                 } else if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) {
                     root.backend.removeSelected()
@@ -1230,13 +1402,9 @@ Rectangle {
                     root.backend.selectAll()
                     event.accepted = true
                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2) {
-                    for (var i = 0; i < list.count; ++i) {
-                        var it = list.itemAtIndex(i)
-                        if (it && it.isLayer && it.st.primary) {
-                            it.startRename()
-                            break
-                        }
-                    }
+                    var primary = root.primaryRow()
+                    if (primary)
+                        primary.startRename()
                     event.accepted = true
                 }
             }
@@ -1304,6 +1472,215 @@ Rectangle {
             text: !root.backend.hasComposition ? "The project has no composition yet."
                   : (root.backend.filterText !== "" || root.backend.keyOnly ? "No layer matches the filter."
                                                                              : "This composition has no layers. Use + to add one.")
+        }
+
+        // ------------------------------------------------------------ the audio pane
+        // The tracks of the audio mix the composition plays, below the layers: rows of the same
+        // kind in a list of their own. Its head is the divider: drag it up or down for the
+        // pane's height. It holds the titles of the tracks' sections (ordered and hidden apart
+        // from the layers') and the mix's name.
+        Item {
+            id: audioPane
+            objectName: "olAudioPane"
+            visible: root.backend.hasAudio
+            y: list.y + list.height
+            width: parent.width
+            // the layers keep at least three rows
+            readonly property real most: Math.max(root.rowHeight, content.height - header.height - banner.height - footer.height
+                                                                  - audioHead.height - 3 * root.rowHeight)
+            readonly property real body: !root.backend.audioOpen ? 0
+                                         : Math.max(root.rowHeight, Math.min(most, root.backend.audioHeight * root.u))
+            height: visible ? audioHead.height + body : 0
+            clip: true
+
+            Rectangle {
+                id: audioHead
+                objectName: "olAudioHead"
+                width: parent.width
+                height: root.rowHeight
+                color: root.barColor
+                Rectangle {     // the edge that is dragged
+                    width: parent.width
+                    height: Math.max(2, Math.round(2 * root.u))
+                    color: headDrag.containsMouse || headDrag.pressed ? root.playheadColor : "#000000"
+                }
+                MouseArea {
+                    id: headDrag
+                    objectName: "olAudioDivider"
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.SplitVCursor
+                    preventStealing: true
+                    property real y0: 0
+                    property real h0: 0
+                    onPressed: function(mouse) {
+                        root.focusList()
+                        y0 = mapToItem(content, mouse.x, mouse.y).y
+                        h0 = audioPane.body
+                    }
+                    onPositionChanged: function(mouse) {
+                        if (!pressed)
+                            return
+                        var dy = mapToItem(content, mouse.x, mouse.y).y - y0
+                        if (!root.backend.audioOpen) {      // folded: dragging up opens it
+                            if (dy < -6 * root.u)
+                                root.backend.setAudioOpen(true)
+                            return
+                        }
+                        root.backend.setAudioHeight(Math.max(root.rowHeight, Math.min(audioPane.most, h0 - dy)) / root.u)
+                    }
+                    onDoubleClicked: root.backend.setAudioOpen(!root.backend.audioOpen)
+                    UICore.ToolTip {
+                        visible: headDrag.containsMouse && !headDrag.pressed
+                        delay: 1200
+                        text: "Audio tracks. Drag up or down for the height; double click folds them away"
+                    }
+                }
+                // The titles of the tracks' sections: drag to reorder, right click to show or hide.
+                ColumnBar {
+                    objectName: "olAudioSections"
+                    namePrefix: "ola"
+                    y: parent.height - height - 1
+                    width: root.treeWidth
+                    height: root.barHeight
+                    lineColor: root.lineColor
+                    columns: root.asecLayout
+                    resizable: true
+                    minWidth: 86 * root.u
+                    onResized: function(id, width) {
+                        var s = root.secOf(root.asecLayout, id), t = root.secOf(root.asecLayout, "tree")
+                        var most = s && t ? s.width + Math.max(0, t.width - 60 * root.u) : width
+                        root.backend.setAudioSectionWidth(id, Math.min(width, most) / root.u)
+                    }
+                    onMoved: function(id, to) { root.backend.moveAudioSection(id, to) }
+                    onMenuRequested: function(item, x, y) {
+                        var q = item.mapToItem(audioHead, x, y)
+                        headAnchor.x = q.x
+                        headAnchor.y = q.y
+                        listPopup.showSticky(headAnchor, root.backend.audioSectionMenu(), function(id) { return root.backend.toggleAudioSection(id) })
+                    }
+                }
+                Item { id: headAnchor; width: 1; height: 1 }
+                // strip side: fold arrow, the mix's icon and name, how many tracks
+                Tri {
+                    objectName: "olAudioFold"
+                    x: root.stripX + 2 * root.u
+                    anchors.verticalCenter: parent.verticalCenter
+                    collapsed: !root.backend.audioOpen
+                    onClicked: root.backend.setAudioOpen(!root.backend.audioOpen)
+                }
+                IconImage {
+                    x: root.stripX + 24 * root.u
+                    anchors.verticalCenter: parent.verticalCenter
+                    source: root.appIcons + "ProjectWindow/Audio_Mix"
+                    sourceSize: Qt.size(14 * root.u, 14 * root.u)
+                    color: UICore.Theme.disabledTextColor
+                }
+                UICore.Text {
+                    objectName: "olAudioTitle"
+                    x: root.stripX + 44 * root.u
+                    width: Math.max(10, parent.width - x - 8 * root.u)
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
+                    text: (root.backend.audioName ? root.backend.audioName : "Audio") + "   "
+                          + (root.backend.audioCount === 1 ? "1 track" : root.backend.audioCount + " tracks")
+                          + (root.backend.audioCount === 0 ? ": add a sound with the audio button above, or drop one here" : "")
+                    color: UICore.Theme.disabledTextColor
+                }
+            }
+
+            UICore.DesktopListView {
+                id: audioList
+                objectName: "olAudioList"
+                y: audioHead.height
+                width: parent.width
+                height: audioPane.body
+                visible: height > 0
+                bottomMargin: 0
+                model: root.backend.audioRows
+                reuseItems: false
+                cacheBuffer: scroller.active ? 200000 : 320
+                delegate: rowDelegate
+            }
+            // Below the tracks: a click clears the selection, a drag draws a rectangle.
+            MouseArea {
+                id: audioEmpty
+                x: 0
+                y: audioList.y + Math.max(0, Math.min(audioList.height, audioList.contentHeight - audioList.contentY))
+                width: parent.width
+                height: Math.max(0, audioList.y + audioList.height - y)
+                preventStealing: true
+                onPressed: function(mouse) { root.marqueeBegin(audioEmpty, mouse.x, mouse.y, (mouse.modifiers & Qt.ControlModifier) !== 0) }
+                onPositionChanged: function(mouse) { if (pressed) root.marqueeMove(audioEmpty, mouse.x, mouse.y) }
+                onReleased: root.marqueeEnd()
+                onCanceled: root.marqueeEnd()
+                onWheel: function(wheel) {
+                    if (wheel.x < root.stripX) return
+                    if (wheel.modifiers & Qt.ShiftModifier) root.pan(wheel.angleDelta.y)
+                    else root.zoomAt(wheel.x - root.stripX, wheel.angleDelta.y > 0 ? 0.8 : 1.25)
+                }
+            }
+            // strip side: before and after the composition
+            Item {
+                x: root.stripX
+                y: audioList.y
+                width: root.stripWidth
+                height: audioList.height
+                clip: true
+                Rectangle {
+                    x: root.tx(root.backend.compStart + root.backend.compDuration)
+                    width: Math.max(0, parent.width - x)
+                    height: parent.height
+                    color: Qt.rgba(0, 0, 0, 0.28)
+                }
+                Rectangle {
+                    width: Math.max(0, root.tx(root.backend.compStart))
+                    height: parent.height
+                    color: Qt.rgba(0, 0, 0, 0.28)
+                }
+            }
+            // Sounds dragged in from the Project or Sources panel: on a track's source input the
+            // sound replaces that track's, elsewhere it becomes a new track where the line is.
+            DropArea {
+                id: audioDrop
+                objectName: "olAudioDrop"
+                anchors.fill: parent
+                readonly property string projectKey: "ProjectPanelDragMimeTypeKey"
+                function check(drag) {
+                    drag.accepted = false
+                    if (drag.keys.indexOf(projectKey) < 0)
+                        return
+                    if (!root.backend.dragHasSound("" + drag.getDataAsString(projectKey))) {
+                        root.audioLineClear()
+                        root.slotHovered(-1)
+                        return
+                    }
+                    drag.accepted = true
+                    var uid = root.audioSlotAt(drag.x, drag.y)
+                    root.slotHovered(uid)
+                    if (uid < 0)
+                        root.audioLineAt(drag.y - audioList.y)
+                }
+                onEntered: function(drag) { check(drag) }
+                onPositionChanged: function(drag) { check(drag) }
+                onDropped: function(drop) {
+                    check(drop)
+                    if (drop.accepted) {
+                        var data = "" + drop.getDataAsString(projectKey)
+                        var uid = root.audioSlotAt(drop.x, drop.y)
+                        if (uid >= 0)
+                            root.backend.dropSourceOn(uid, data)
+                        else
+                            root.audioDropped(data)
+                    }
+                    root.audioLineClear()
+                    root.slotHovered(-1)
+                }
+                onExited: {
+                    root.audioLineClear()
+                    root.slotHovered(-1)
+                }
+            }
         }
 
         // strip side: end of the composition, playhead
@@ -1455,7 +1832,7 @@ Rectangle {
             x: root.stripX + px
             y: root.barHeight
             width: Math.max(1, Math.round(root.u))
-            height: list.y + list.height - y
+            height: audioPane.y + audioPane.height - y
             color: root.playheadColor
             Rectangle {
                 x: -3 * root.u
@@ -1500,7 +1877,7 @@ Rectangle {
             x: root.stripX
             y: 30 * root.u          // below the band of its tools
             width: root.stripWidth
-            height: parent.height - y
+            height: list.y + list.height - y        // the audio pane keeps its place below
             visible: root.backend.curveMode
             timelineItem: root.backend.nativeTimelineItem
             on: root.backend.curveMode
@@ -1528,6 +1905,14 @@ Rectangle {
                     Layout.preferredHeight: 22 * root.u
                     placeholderText: "Filter Layers by name"
                     onTextChanged: root.backend.setFilter(text)
+                }
+                BarButton {
+                    objectName: "olAudioToggle"
+                    visible: root.backend.hasAudio
+                    iconPath: "ProjectWindow/Audio_Mix"
+                    lit: root.backend.audioOpen
+                    tip: root.backend.audioOpen ? "Fold the audio tracks away" : "Show the audio tracks"
+                    onClicked: root.backend.setAudioOpen(!root.backend.audioOpen)
                 }
                 BarButton {
                     objectName: "olKeyOnly"
@@ -1611,16 +1996,19 @@ Rectangle {
     // switch of every layer the mouse passes the same value. The rows are told to the backend
     // by index, so rows skipped by a fast move, or scrolled past, are taken too.
     property int paintIndex: -1
+    property Item paintList: null       // the list the press was in (the layers' or the audio tracks')
     property real paintWx: 0
     property real paintWy: 0
-    function flagPaintBegin(index, uid, flag, modifiers) {
-        scroller.y = list.height / 2
+    function flagPaintBegin(view, index, uid, flag, modifiers) {
+        paintList = view ? view : layerList
+        scroller.y = paintList.height / 2
         if (root.backend.flagPaintBegin(uid, flag, (modifiers & Qt.ControlModifier) !== 0, (modifiers & Qt.AltModifier) !== 0))
             paintIndex = index
     }
     function flagPaintMove(wx, wy) {
         if (paintIndex < 0)
             return
+        var list = paintList ? paintList : layerList
         paintWx = wx
         paintWy = wy
         var p = list.mapFromItem(null, wx, wy)
@@ -1628,7 +2016,7 @@ Rectangle {
         var at = list.indexAt(list.contentX + 2, list.contentY + Math.max(0, Math.min(list.height - 1, p.y)))
         if (at < 0 || at === paintIndex)
             return
-        root.backend.flagPaintRange(paintIndex + (at > paintIndex ? 1 : -1), at)
+        root.backend.flagPaintRangeIn(list === audioList, paintIndex + (at > paintIndex ? 1 : -1), at)
         paintIndex = at
     }
     function flagPaintEnd() {
@@ -1639,7 +2027,8 @@ Rectangle {
     // The list scrolls while a layer or a switch is dragged at its upper or lower edge.
     AutoScroll {
         id: scroller
-        list: list
+        list: root.dragging ? (root.dragList ? root.dragList : root.layerList)
+                            : (root.paintList ? root.paintList : root.layerList)
         active: root.dragging || root.paintIndex >= 0
         onScrolled: {
             if (root.dragging)
@@ -1662,6 +2051,15 @@ Rectangle {
             readonly property bool isLayer: row.kind === "layer"
             // a row of a layer's parameter tree (its folder open, keyframes-only view off)
             readonly property bool isParam: row.kind === "param" || row.kind === "pgroup"
+            // a row of the audio pane: a track (isLayer too) or a row of its folder
+            readonly property bool isAudio: !!row.audio
+            // the sections of this row: the layers' or the audio tracks' (each has its own order)
+            readonly property var lay: isAudio ? root.asecLayout : root.secLayout
+            readonly property var sKeys: root.secOf(lay, "keys")
+            readonly property var sTree: root.secOf(lay, "tree")
+            readonly property var sSource: root.secOf(lay, "source")
+            readonly property var sSettings: root.secOf(lay, "settings")
+            readonly property var sSwitches: root.secOf(lay, "switches")
             readonly property bool selected: !!st.selected
             readonly property Item sourceSlotItem: sourceSlot
             // inside the tree section
@@ -1712,11 +2110,11 @@ Rectangle {
 
                 // lines between the sections
                 Repeater {
-                    model: root.secLayout.length
+                    model: r.lay.length
                     Rectangle {
                         required property int index
                         visible: index > 0 && r.isLayer
-                        x: root.secLayout[index] ? root.secLayout[index].x : 0
+                        x: r.lay[index] ? r.lay[index].x : 0
                         width: 1
                         height: parent.height
                         color: "#0a0a0a"
@@ -1725,8 +2123,8 @@ Rectangle {
 
                 // section: keys (the key folder)
                 Item {
-                    visible: r.isLayer && !!root.secKeys
-                    x: root.secKeys ? root.secKeys.x : 0
+                    visible: r.isLayer && !!r.sKeys
+                    x: r.sKeys ? r.sKeys.x : 0
                     width: 24 * root.u
                     height: parent.height
                     IconBtn {
@@ -1755,8 +2153,8 @@ Rectangle {
                 // section: tree (lines, arrow, colour dot, name, number)
                 Item {
                 id: treeCell
-                x: root.secTree ? root.secTree.x : 0
-                width: root.secTree ? root.secTree.width : parent.width
+                x: r.sTree ? r.sTree.x : 0
+                width: r.sTree ? r.sTree.width : parent.width
                 height: parent.height
                 clip: true
 
@@ -1836,9 +2234,14 @@ Rectangle {
                     property real pressY: 0
                     property bool moved: false
                     property bool menu: false
+                    // The press became a drag out of the panel (onto an input of the Attributes
+                    // panel, the Node Graph...). Its release is no click: the dragged layer is
+                    // not selected, so that the layer being worked on stays the one shown.
+                    property bool handedOver: false
                     onPressed: function(mouse) {
                         root.focusList()
                         moved = false
+                        handedOver = false
                         pressY = mouse.y
                         menu = mouse.button === Qt.RightButton
                         if (menu)
@@ -1847,26 +2250,29 @@ Rectangle {
                             root.pressUid = r.row.uid       // selected when the click is over
                     }
                     onPositionChanged: function(mouse) {
-                        if (!pressed || menu)
+                        if (!pressed || menu || handedOver)
                             return
                         if (!moved && Math.abs(mouse.y - pressY) > 6 * root.u) {
                             moved = true
                             root.dragUid = r.row.uid
+                            root.dragAudio = r.isAudio
+                            root.dragList = r.ListView.view
                             root.dropWhere = ""
                             root.dragging = true
                         }
                         if (moved) {
                             var q = nameArea.mapToItem(root, mouse.x, mouse.y)
-                            if (q.x < 0 || q.y < 0 || q.x > root.width || q.y > root.height) {
+                            if (!r.isAudio && (q.x < 0 || q.y < 0 || q.x > root.width || q.y > root.height)) {
                                 // out of the panel: hand over to a system drag (Attributes takes it)
                                 root.dragging = false
                                 root.dropWhere = ""
                                 root.pressUid = -1
                                 moved = false
+                                handedOver = true
                                 root.backend.beginExternalDrag(r.row.uid)
                                 dragProxy.Drag.active = true
                             } else {
-                                root.dragMoved(nameArea.mapToItem(list, mouse.x, mouse.y).y)
+                                root.dragMoved(nameArea.mapToItem(r.ListView.view, mouse.x, mouse.y).y)
                             }
                         }
                     }
@@ -1874,6 +2280,10 @@ Rectangle {
                         root.pressUid = -1
                         if (menu)
                             return
+                        if (handedOver) {       // the end of a drag that left the panel
+                            handedOver = false
+                            return
+                        }
                         var ctrl = (mouse.modifiers & Qt.ControlModifier) !== 0
                         if (moved)
                             root.dragDropped(ctrl)
@@ -1881,7 +2291,7 @@ Rectangle {
                             root.backend.select(r.row.uid, ctrl, (mouse.modifiers & Qt.ShiftModifier) !== 0)
                         moved = false
                     }
-                    onCanceled: { moved = false; root.pressUid = -1; root.dragging = false }
+                    onCanceled: { moved = false; handedOver = false; root.pressUid = -1; root.dragging = false }
                     onDoubleClicked: {
                         if (r.st.compId)
                             root.backend.openLayer(r.row.uid)       // go into the composition
@@ -1905,7 +2315,7 @@ Rectangle {
                     UICore.ToolTip {
                         visible: numHover.hovered
                         delay: 800
-                        text: "Place in the render order (001 renders on top)"
+                        text: (r.isAudio ? "Place in the audio mix (001 is on top)" : "Place in the render order (001 renders on top)")
                               + (r.st.differs ? (r.st.follows ? "\nParented to " + r.st.follows + ", not to the layer it is listed under"
                                                               : "\nReset Parent: follows no layer, it is only listed here")
                                               : "")
@@ -1922,8 +2332,8 @@ Rectangle {
                     Item {
                         id: sourceSlot
                         objectName: "olSource_" + r.row.uid
-                        visible: r.isLayer && !!root.secSource
-                        x: (root.secSource ? root.secSource.x : 0) + 3 * root.u
+                        visible: r.isLayer && !!r.sSource
+                        x: (r.sSource ? r.sSource.x : 0) + 3 * root.u
                         width: 22 * root.u
                         height: parent.height
                         Rectangle {
@@ -1960,20 +2370,24 @@ Rectangle {
                             enabled: !!r.st.hasSource
                             acceptedButtons: Qt.LeftButton | Qt.MiddleButton
                             onClicked: function(mouse) {
-                                effectPopup.openFor(sourceSlot, r.row.uid, "gen", mouse.button === Qt.MiddleButton ? "applied" : "add")
+                                if (r.isAudio)
+                                    root.openAudioSource(sourceSlot, r.row.uid)
+                                else
+                                    effectPopup.openFor(sourceSlot, r.row.uid, "gen", mouse.button === Qt.MiddleButton ? "applied" : "add")
                             }
                         }
                         UICore.ToolTip {
                             visible: sourceHover.hovered && !!r.st.hasSource
                             delay: 800
-                            text: "Source: click to choose a generator or a project item\nMiddle click: what is applied\nDrop a source from the Project or Sources panel here to replace it (on every selected layer)"
+                            text: r.isAudio ? "Sound" + (r.st.sourceName ? ": " + r.st.sourceName : "") + "\nClick to choose a sound of the project\nDrop a sound from the Project or Sources panel here to replace it (on every selected track)"
+                                            : "Source: click to choose a generator or a project item\nMiddle click: what is applied\nDrop a source from the Project or Sources panel here to replace it (on every selected layer)"
                         }
                     }
                 // section: settings (blend mode, opacity, 2D / 3D); the opacity box takes the
                 // width the user gives the section
                 Row {
-                    visible: r.isLayer && !!root.secSettings
-                    x: (root.secSettings ? root.secSettings.x : 0) + 4 * root.u
+                    visible: r.isLayer && !!r.sSettings
+                    x: (r.sSettings ? r.sSettings.x : 0) + 4 * root.u
                     height: parent.height
                     spacing: 2 * root.u
                     // Blend mode: the icon opens the list. The box beside it shows the mode's name
@@ -1982,6 +2396,7 @@ Rectangle {
                         id: blendBtn
                         objectName: "olBlend_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
+                        visible: !r.isAudio         // an audio track's box takes the whole section
                         shown: !!r.st.blend
                         iconPath: Qt.resolvedUrl("icons/ol_blend.svg")
                         tip: "Blend mode"
@@ -1992,15 +2407,30 @@ Rectangle {
                         id: opacityBox
                         objectName: "olOpacity_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.max(28 * root.u, (root.secSettings ? root.secSettings.width : 158 * root.u) - 58 * root.u)
-                        value: r.st.opacity >= 0 ? r.st.opacity : -1
-                        label: r.st.blend ? r.st.blend : ""
-                        onMoved: function(value) { root.backend.setOpacity(r.row.uid, value) }
-                        onTypeRequested: root.openInput(opacityBox, (r.st.opacity).toFixed(2),
-                                             function(text) { var v = parseFloat(text.replace(",", ".")); if (!isNaN(v)) root.backend.setOpacity(r.row.uid, v > 1 ? v / 100 : v) })
+                        width: Math.max(28 * root.u, (r.sSettings ? r.sSettings.width : 158 * root.u) - (r.isAudio ? 10 : 58) * root.u)
+                        // an audio track: its volume, the box filled from -48 dB (empty) to +12 dB
+                        value: r.isAudio ? (r.st.volumeShare !== undefined ? r.st.volumeShare : 0) : (r.st.opacity >= 0 ? r.st.opacity : -1)
+                        label: r.isAudio ? "Volume" : (r.st.blend ? r.st.blend : "")
+                        valueText: r.isAudio && r.st.volume !== undefined ? (r.st.volume > 0 ? "+" : "") + r.st.volume.toFixed(1) + " dB" : ""
+                        tip: r.isAudio ? "Volume. Drag to change it, click to type it in dB" : ""
+                        onMoved: function(value) {
+                            if (r.isAudio)
+                                root.backend.setVolumeShare(r.row.uid, value)
+                            else
+                                root.backend.setOpacity(r.row.uid, value)
+                        }
+                        onTypeRequested: {
+                            if (r.isAudio)
+                                root.openInput(opacityBox, (r.st.volume).toFixed(1),
+                                               function(text) { var v = parseFloat(text.replace(",", ".")); if (!isNaN(v)) root.backend.setVolume(r.row.uid, v) })
+                            else
+                                root.openInput(opacityBox, (r.st.opacity).toFixed(2),
+                                               function(text) { var v = parseFloat(text.replace(",", ".")); if (!isNaN(v)) root.backend.setOpacity(r.row.uid, v > 1 ? v / 100 : v) })
+                        }
                     }
                     IconBtn {
                         anchors.verticalCenter: parent.verticalCenter
+                        visible: !r.isAudio
                         shown: r.st.threeD !== null && r.st.threeD !== undefined
                         iconPath: r.st.threeD ? "Layer/Layer_3D" : "Layer/Layer_2D"
                         lit: !!r.st.threeD
@@ -2010,8 +2440,8 @@ Rectangle {
                 }
                 // section: switches (visible, solo, lock)
                 Row {
-                    visible: r.isLayer && !!root.secSwitches
-                    x: (root.secSwitches ? root.secSwitches.x : 0) + 5 * root.u
+                    visible: r.isLayer && !!r.sSwitches
+                    x: (r.sSwitches ? r.sSwitches.x : 0) + 5 * root.u
                     height: parent.height
                     spacing: 2 * root.u
                     IconBtn {
@@ -2019,15 +2449,18 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         // a guide layer: a yellow eye without its pupil (our own icon, not
                         // Autograph's guide icon, which is a small eye in a blue frame)
-                        iconPath: r.st.visible === false ? "Layer/Visibility_OFF"
+                        // an audio track: the speaker (on / off) in place of the eye
+                        iconPath: r.isAudio ? (r.st.visible === false ? "Layer/Audio_Off" : "Layer/Audio")
+                                : r.st.visible === false ? "Layer/Visibility_OFF"
                                                          : (r.st.guide ? Qt.resolvedUrl("icons/ol_guide.svg") : "Layer/Visibility")
                         tint: !!r.st.guide
                         lit: !!r.st.guide
-                        tip: (r.st.guide ? "Guide layer\nClick: hide or show   Alt + click: a normal layer again"
-                                         : "Visible\nAlt + click: guide layer")
+                        tip: (r.isAudio ? "On / off: an audio track that is off is not heard"
+                              : r.st.guide ? "Guide layer\nClick: hide or show   Alt + click: a normal layer again"
+                                           : "Visible\nAlt + click: guide layer")
                              + "\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
                         paint: true
-                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "visible", modifiers) }
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.ListView.view, r.index, r.row.uid, "visible", modifiers) }
                         onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
                         onPaintEnd: root.flagPaintEnd()
                     }
@@ -2038,19 +2471,20 @@ Rectangle {
                         tint: false
                         tip: "Solo\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
                         paint: true
-                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "solo", modifiers) }
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.ListView.view, r.index, r.row.uid, "solo", modifiers) }
                         onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
                         onPaintEnd: root.flagPaintEnd()
                     }
                     IconBtn {
                         objectName: "olLock_" + r.row.uid
                         anchors.verticalCenter: parent.verticalCenter
+                        visible: r.st.locked !== null && r.st.locked !== undefined   // an audio track has no lock
                         iconPath: r.st.locked ? "Layer/Lock" : "Layer/Unlock"
                         tint: false
                         opacity: r.st.locked ? 1 : 0.55
                         tip: "Lock\nCtrl + click: the layer's children too\nDrag up or down: the same for the layers there"
                         paint: true
-                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.index, r.row.uid, "locked", modifiers) }
+                        onPaintBegin: function(modifiers) { root.flagPaintBegin(r.ListView.view, r.index, r.row.uid, "locked", modifiers) }
                         onPaintMove: function(wx, wy) { root.flagPaintMove(wx, wy) }
                         onPaintEnd: root.flagPaintEnd()
                     }
@@ -2287,7 +2721,7 @@ Rectangle {
             // drop mark of a tree drag
             Rectangle {
                 visible: r.dropHere && root.dropWhere !== "into"
-                x: (root.secTree ? root.secTree.x : 0) + r.indent
+                x: (r.sTree ? r.sTree.x : 0) + r.indent
                 y: root.dropWhere === "before" ? 0 : parent.height - height
                 width: (root.extDrag ? parent.width : root.treeWidth) - x
                 height: Math.max(2, Math.round(2 * root.u))
@@ -2332,6 +2766,66 @@ Rectangle {
                             anchors.right: parent.right
                             width: Math.min(6 * root.u, parent.width / 3); height: parent.height; radius: parent.radius
                             color: Math.abs(modelData[1] - root.backend.snapTime) < 1e-4 ? "#ffd21f" : "#8a8a8a"
+                        }
+                    }
+                }
+                // The waveform of an audio track, inside its bar: the loudest of every moment as
+                // a column about the middle. Only for sounds the plugin can read itself (WAV,
+                // ol_wave.py); the backend's state says when there is one (st.wave).
+                Loader {
+                    active: r.isLayer && r.isAudio && !!r.st.wave
+                    anchors.fill: parent
+                    sourceComponent: Canvas {
+                        id: waveCanvas
+                        objectName: "olWave_" + r.row.uid
+                        property var data: null
+                        readonly property string token: r.st.wave ? r.st.wave : ""
+                        readonly property var segs: r.st.segs ? r.st.segs : []
+                        readonly property real a: r.st.a !== undefined ? r.st.a : 0
+                        readonly property real k: r.st.scale ? r.st.scale : 1
+                        readonly property real v0: root.backend.viewStart
+                        readonly property real v1: root.backend.viewEnd
+                        readonly property color ink: Qt.lighter(dot.color, 1.55)
+                        property int columns: 0         // drawn at the last paint (for the tests)
+                        function load() { data = token !== "" ? root.backend.waveform(r.row.uid) : null; requestPaint() }
+                        onTokenChanged: load()
+                        Component.onCompleted: load()
+                        onSegsChanged: requestPaint()
+                        onAChanged: requestPaint()
+                        onKChanged: requestPaint()
+                        onV0Changed: requestPaint()
+                        onV1Changed: requestPaint()
+                        onWidthChanged: requestPaint()
+                        onHeightChanged: requestPaint()
+                        opacity: r.st.visible === false ? 0.35 : 0.85
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.reset()
+                            var n = 0
+                            var peaks = data && data.peaks ? data.peaks : null
+                            if (peaks && peaks.length > 0 && data.rate > 0) {
+                                var mid = height / 2, amp = Math.max(1, height / 2 - 5 * root.u), edge = 6 * root.u
+                                ctx.fillStyle = ink
+                                for (var s = 0; s < segs.length; ++s) {
+                                    var x0 = Math.max(0, Math.ceil(root.tx(segs[s][0]) + edge))
+                                    var x1 = Math.min(width, Math.floor(root.tx(segs[s][1]) - edge))
+                                    for (var x = x0; x < x1; ++x) {
+                                        // the peaks of the sound that fall into this pixel
+                                        var i0 = Math.floor((root.xt(x) - a) / k * data.rate)
+                                        var i1 = Math.max(i0, Math.floor((root.xt(x + 1) - a) / k * data.rate) - 1)
+                                        if (i1 < 0 || i0 >= peaks.length)
+                                            continue
+                                        var p = 0
+                                        for (var i = Math.max(0, i0); i <= i1 && i < peaks.length; ++i)
+                                            if (peaks[i] > p)
+                                                p = peaks[i]
+                                        var h = Math.max(0.5, p * amp)
+                                        ctx.fillRect(x, mid - h, 1, 2 * h)
+                                        ++n
+                                    }
+                                }
+                            }
+                            columns = n
                         }
                     }
                 }
@@ -2489,7 +2983,7 @@ Rectangle {
         x: Math.min(root.mx0, root.mx1)
         y: Math.max(list.y, Math.min(root.my0, root.my1))
         width: Math.abs(root.mx1 - root.mx0)
-        height: Math.max(0, Math.min(list.y + list.height, Math.max(root.my0, root.my1)) - y)
+        height: Math.max(0, Math.min(audioPane.y + audioPane.height, Math.max(root.my0, root.my1)) - y)
         color: Qt.rgba(0.23, 0.5, 0.85, 0.18)
         border.width: 1
         border.color: root.playheadColor
