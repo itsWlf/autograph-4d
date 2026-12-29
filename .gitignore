@@ -37,6 +37,7 @@
 # the scripts that install the plugin and run the tests
 !/tools/
 /tools/*
+!/tools/README.md
 !/tools/install-plugin.ps1
 !/tools/run-in-autograph.ps1
 !/tools/run-all-factory.ps1
